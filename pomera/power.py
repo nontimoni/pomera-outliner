@@ -1,0 +1,216 @@
+"""Opt-in idle suspension, without changing desktop or machine power policy.
+
+The systemd request follows the current Linux session's normal authorization
+and inhibitors; it never powers off, logs out, or writes to kernel sysfs.
+https://www.freedesktop.org/software/systemd/man/latest/systemctl.html
+"""
+import shutil
+import sys
+import time
+
+from PyQt5.QtCore import QEvent, QObject, QProcess, QTimer, pyqtSignal
+from PyQt5.QtWidgets import QApplication, QWidget
+
+
+class SystemSleepBackend(QObject):
+    finished = pyqtSignal(bool, str)
+
+    def __init__(self, parent=None, *, platform=None, executable=None, process_factory=QProcess):
+        super().__init__(parent)
+        self.platform = sys.platform if platform is None else platform
+        self.executable = executable or shutil.which("systemctl")
+        self.process_factory = process_factory
+        self.process = None
+        self.timeout = QTimer(self)
+        self.timeout.setSingleShot(True)
+        self.timeout.setInterval(15000)
+        self.timeout.timeout.connect(self._timed_out)
+
+    @property
+    def supported(self):
+        return self.platform.startswith("linux") and bool(self.executable)
+
+    def request_suspend(self):
+        if self.process is not None:
+            return False
+        if not self.supported:
+            self.finished.emit(False, "このスリープ機能は、systemdを使うLinuxで利用できます。")
+            return False
+        process = self.process_factory(self)
+        self.process = process
+        process.finished.connect(self._finished)
+        process.errorOccurred.connect(self._process_error)
+        self.timeout.start()
+        # No shell, sudo, force, poweroff fallback, or interactive prompt.
+        process.start(self.executable, ["--no-ask-password", "--check-inhibitors=yes", "suspend"])
+        return True
+
+    def _release(self):
+        process, self.process = self.process, None
+        self.timeout.stop()
+        if process is not None:
+            process.deleteLater()
+
+    def _finished(self, code, status):
+        if self.process is None:
+            return
+        detail = bytes(self.process.readAllStandardError()).decode("utf-8", errors="replace").strip()
+        success = code == 0 and status == QProcess.NormalExit
+        self._release()
+        self.finished.emit(success, "" if success else (
+            "Linuxがスリープ要求を受け付けませんでした。原稿は保存したままです。"
+            + ("\n\n" + detail[:1500] if detail else "")))
+
+    def _process_error(self, error):
+        if self.process is None or error != QProcess.FailedToStart:
+            return
+        detail = self.process.errorString()
+        self._release()
+        self.finished.emit(False, "スリープを実行できません。\n\n" + detail)
+
+    def _timed_out(self):
+        if self.process is None:
+            return
+        # Stop only the client waiting for systemd, never the system service.
+        process = self.process
+        self.process = None
+        process.kill()
+        process.deleteLater()
+        self.finished.emit(False, "Linuxのスリープ応答を確認できませんでした。原稿は保存したままです。")
+
+    def close(self):
+        self.timeout.stop()
+        if self.process is not None:
+            process, self.process = self.process, None
+            process.kill()
+            process.waitForFinished(100)
+            process.deleteLater()
+
+
+class IdleSleepController(QObject):
+    """Count inactivity only while the writing window can safely be suspended."""
+
+    failed = pyqtSignal(str)
+    SETTING = "power/idle_minutes"
+    INPUT_EVENTS = frozenset((QEvent.KeyPress, QEvent.KeyRelease, QEvent.InputMethod,
+                             QEvent.MouseButtonPress, QEvent.MouseButtonRelease,
+                             QEvent.MouseButtonDblClick, QEvent.MouseMove, QEvent.Wheel,
+                             QEvent.TouchBegin, QEvent.TouchUpdate))
+
+    def __init__(self, window, prepare_for_sleep, *, clock=time.monotonic, backend=None):
+        super().__init__(window)
+        self.window = window
+        self.prepare_for_sleep = prepare_for_sleep
+        self.clock = clock
+        self.backend = backend if backend is not None else SystemSleepBackend(self)
+        self.backend.finished.connect(self._finished)
+        try:
+            self.minutes = max(0, int(window.settings.value(self.SETTING, "0")))
+        except (TypeError, ValueError, OverflowError):
+            self.minutes = 0
+        self.last_activity = self.clock()
+        self._attempted = False
+        self._busy = False
+        self._closed = False
+        self.timer = QTimer(self)
+        self.timer.setInterval(1000)
+        self.timer.timeout.connect(self.poll)
+        self.timer.start()
+        QApplication.instance().installEventFilter(self)
+
+    @property
+    def supported(self):
+        return self.backend.supported
+
+    def set_minutes(self, minutes):
+        if type(minutes) is not int or minutes < 0:
+            raise ValueError("スリープ時間は0以上の整数で指定してください。0は制限なしです。")
+        self.minutes = minutes
+        # Store decimal text rather than a Qt signed integer: there is no
+        # product-defined maximum duration and no QTimer interval overflow.
+        self.window.settings.setValue(self.SETTING, str(minutes))
+        self.window.settings.sync()
+        self.record_activity()
+
+    def record_activity(self):
+        self.last_activity = self.clock()
+        self._attempted = False
+
+    def _owns(self, watched):
+        if not isinstance(watched, QWidget):
+            return False
+        current = watched
+        while current is not None:
+            if current is self.window:
+                return True
+            current = current.parentWidget()
+        return False
+
+    def eventFilter(self, watched, event):
+        if self._closed:
+            return False
+        kind = event.type()
+        if watched is self.window and kind in (QEvent.WindowActivate, QEvent.WindowDeactivate):
+            self.record_activity()
+        elif kind in self.INPUT_EVENTS and self._owns(watched):
+            self.record_activity()
+        return False
+
+    def _blocked(self):
+        if (not self.window.isVisible() or not self.window.isActiveWindow()
+                or QApplication.activeModalWidget() is not None
+                or QApplication.activePopupWidget() is not None):
+            return True
+        views = [getattr(self.window, "view", None)]
+        views.extend(getattr(state, "view", None) for state in getattr(self.window, "_tab_states", ()))
+        return any(view is not None and (
+            getattr(view, "composing", False) or getattr(view, "_gesture", None)
+            or getattr(view, "_keyboard_move_group", None)) for view in views)
+
+    def poll(self):
+        if self._closed or self._busy or not self.minutes or not self.supported:
+            return
+        if self._blocked():
+            # Returning from another app, a dialog or IME starts a new idle period.
+            self.last_activity = self.clock()
+            return
+        if not self._attempted and self.clock() - self.last_activity >= self.minutes * 60:
+            self._request()
+
+    def sleep_now(self):
+        return self._request()
+
+    def _request(self):
+        if self._closed or self._busy:
+            return False
+        self._attempted = True
+        if not self.supported:
+            self.failed.emit("このスリープ機能は、systemdを使うLinuxで利用できます。")
+            return False
+        try:
+            ready = self.prepare_for_sleep()
+        except (OSError, ValueError) as error:
+            self.failed.emit("原稿を保存できないため、スリープしませんでした。\n\n" + str(error))
+            return False
+        if not ready:
+            return False
+        self._busy = True
+        started = self.backend.request_suspend()
+        if not started:
+            self._busy = False
+        return started
+
+    def _finished(self, success, message):
+        self._busy = False
+        self.last_activity = self.clock()
+        # A successful request is only an OS request, not proof of hardware
+        # sleep/resume. After either result, require fresh activity to retry.
+        self._attempted = True
+        if not success and not self._closed:
+            self.failed.emit(message)
+
+    def close(self):
+        self._closed = True
+        self.timer.stop()
+        QApplication.instance().removeEventFilter(self)
+        self.backend.close()

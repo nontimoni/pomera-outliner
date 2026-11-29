@@ -711,6 +711,7 @@ class MainWindow(QMainWindow):
         reset_font.triggered.connect(lambda: self.set_font_size(14))
         view_menu.addAction(reset_font)
         view_menu.addAction("全画面（本文のみ）", self.toggle_fullscreen)
+        view_menu.addAction("スリープ設定…", self.show_sleep_settings)
         view_menu.addSeparator()
         view_menu.addAction("すべての項目へ戻る", lambda: self.zoom(None))
         view_menu.addAction("親へ戻る", self.zoom_parent)
@@ -731,6 +732,54 @@ class MainWindow(QMainWindow):
         # An application filter reaches the focused editor before its native
         # context-menu handling. Scope it to this window and its own menus.
         QApplication.instance().installEventFilter(self)
+        # Qt calls application filters in reverse installation order: observe
+        # activity before our menu handler consumes the physical Menu key.
+        from .power import IdleSleepController
+        self.sleep_controller = IdleSleepController(self, self._prepare_for_sleep)
+        self.sleep_controller.failed.connect(self._sleep_failed)
+
+    def show_sleep_settings(self):
+        from .power_ui import choose_sleep_timeout
+        if sys.platform.startswith("linux") and not self.sleep_controller.supported:
+            QMessageBox.warning(self, "スリープを設定できません",
+                "Linuxのスリープ用コマンドが見つかりません。")
+            return
+        minutes = choose_sleep_timeout(self, self.sleep_controller.minutes)
+        if minutes is not None:
+            self.sleep_controller.set_minutes(minutes)
+
+    def _sleep_failed(self, message):
+        QMessageBox.warning(self, "スリープできません", message)
+
+    def _prepare_for_sleep(self):
+        """Persist every open manuscript before asking Linux to suspend."""
+        if self.sync_controller._pending_reloads:
+            return False
+        if any(state.view is not None and state.view.composing for state in self._tab_states):
+            return False
+        if not self._finish_input_for_file_action():
+            return False
+        if self.dirty and not self.save(show_error=True):
+            return False
+        self._capture_tab()
+        for state in self._tab_states:
+            if not state.dirty:
+                continue
+            try:
+                state.store.save(state.outline)
+                state.dirty, state.last_error = False, None
+            except (OSError, ValueError) as error:
+                state.last_error = error
+                QMessageBox.critical(self, "保存できないためスリープを中止しました",
+                    self.document_name(state.store, state.session) + "\n\n" + str(error))
+                return False
+        try:
+            self.workspace.remember_current()
+        except (OSError, ValueError) as error:
+            QMessageBox.critical(self, "スリープを中止しました",
+                "原稿の再開情報を保存できません。\n\n" + str(error))
+            return False
+        return True
 
     def _create_command_menu(self, source_menus):
         self.command_menu = QMenu("操作メニュー", self)
@@ -1425,6 +1474,7 @@ class MainWindow(QMainWindow):
                     event.ignore()
                     return
         self.sync_controller.close()
+        self.sleep_controller.close()
         self.workspace.close()
         self.command_menu.close()
         self.menu_key.close()

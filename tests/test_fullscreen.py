@@ -62,25 +62,29 @@ class FullscreenTests(unittest.TestCase):
     def assert_writing_only(self):
         self.assertTrue(self.window.isFullScreen())
         for widget in (self.window.menuBar(), self.window.toolbar,
-                       self.window.tab_strip, self.window.footer,
-                       self.window.canvas_tools, self.window.tabs,
+                       self.window.footer, self.window.canvas_tools,
                        self.window.status, self.window.sentence_button):
             self.assertFalse(widget.isVisible(), widget.objectName() or type(widget).__name__)
+        self.assertTrue(self.window.tab_strip.isVisible())
+        self.assertTrue(self.window.tabs.isVisible())
         self.assertTrue(self.window.view.isVisible())
-        self.assertEqual(self.window.stack.geometry(), self.window.centralWidget().rect())
+        self.assertEqual(self.window.stack.geometry().top(), self.window.tab_strip.geometry().bottom() + 1)
+        self.assertEqual(self.window.stack.geometry().bottom(), self.window.centralWidget().rect().bottom())
+        self.assertEqual(self.window.stack.width(), self.window.centralWidget().width())
         self.assertEqual(self.window.view.horizontalScrollBarPolicy(), Qt.ScrollBarAlwaysOff)
         self.assertEqual(self.window.view.verticalScrollBarPolicy(), Qt.ScrollBarAlwaysOff)
 
-    def test_direct_fullscreen_start_hides_chrome_and_normal_restores_it(self):
+    def test_direct_fullscreen_and_normal_keep_only_tabs_and_editor(self):
         # This is the same entry point used by --fullscreen, not the menu toggle.
         self.window.showFullScreen()
         self.app.processEvents()
         self.assert_writing_only()
         self.window.showNormal()
         self.app.processEvents()
-        for widget in (self.window.menuBar(), self.window.toolbar,
-                       self.window.tab_strip):
-            self.assertTrue(widget.isVisible())
+        self.assertTrue(self.window.tab_strip.isVisible())
+        self.assertTrue(self.window.tabs.isVisible())
+        for widget in (self.window.menuBar(), self.window.toolbar):
+            self.assertFalse(widget.isVisible())
         for mode in ("horizontal", "vertical"):
             self.window.set_writing_mode(mode)
             self.window.set_sentence_nesting(True)
@@ -89,8 +93,8 @@ class FullscreenTests(unittest.TestCase):
                            self.window.sentence_button, self.window.hint):
                 self.assertFalse(widget.isVisible())
         self.assertFalse(self.window.canvas_tools.isVisible())
-        self.assertEqual(self.window.view.horizontalScrollBarPolicy(), Qt.ScrollBarAsNeeded)
-        self.assertEqual(self.window.view.verticalScrollBarPolicy(), Qt.ScrollBarAsNeeded)
+        self.assertEqual(self.window.view.horizontalScrollBarPolicy(), Qt.ScrollBarAlwaysOff)
+        self.assertEqual(self.window.view.verticalScrollBarPolicy(), Qt.ScrollBarAlwaysOff)
 
     def test_f11_preserves_outline_editor_selection_and_note_mode(self):
         for mode in ("horizontal", "vertical"):
@@ -138,7 +142,7 @@ class FullscreenTests(unittest.TestCase):
         self.assertEqual(view.selection, {node})
         self.key(view, Qt.Key_F11)
         self.assertFalse(self.window.isFullScreen())
-        self.assertTrue(self.window.canvas_tools.isVisible())
+        self.assertFalse(self.window.canvas_tools.isVisible())
         view._start_edit(node_id=node)
         cursor = view.editor.textCursor()
         cursor.setPosition(1)
@@ -179,7 +183,7 @@ class FullscreenTests(unittest.TestCase):
         self.assertFalse(self.window.canvas_tools.isVisible())
         self.window.tabs.setCurrentIndex(1)
         self.app.processEvents()
-        self.assertTrue(self.window.canvas_tools.isVisible())
+        self.assertFalse(self.window.canvas_tools.isVisible())
         self.assertFalse(self.window.writing_button.isVisible())
         self.assertFalse(self.window.sentence_button.isVisible())
 

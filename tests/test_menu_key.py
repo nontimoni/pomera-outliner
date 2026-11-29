@@ -64,11 +64,13 @@ class MenuKeyTests(unittest.TestCase):
 
     def assert_writing_only(self):
         self.assertTrue(self.window.isFullScreen())
-        for widget in (self.window.menuBar(), self.window.tab_strip,
-                       self.window.toolbar, self.window.footer,
+        for widget in (self.window.menuBar(), self.window.toolbar, self.window.footer,
                        self.window.canvas_tools):
             self.assertFalse(widget.isVisible())
-        self.assertEqual(self.window.stack.geometry(), self.window.centralWidget().rect())
+        self.assertTrue(self.window.tab_strip.isVisible())
+        self.assertTrue(self.window.tabs.isVisible())
+        self.assertEqual(self.window.stack.geometry().top(), self.window.tab_strip.geometry().bottom() + 1)
+        self.assertEqual(self.window.stack.geometry().bottom(), self.window.centralWidget().rect().bottom())
 
     def open_menu(self, editor, key=Qt.Key_Menu, modifiers=Qt.NoModifier):
         editor.setFocus()

@@ -1,9 +1,11 @@
 import argparse
 from contextlib import contextmanager
 import fcntl
+import os
 import sys
 from pathlib import Path
 
+from PyQt5.QtCore import QEvent
 from PyQt5.QtWidgets import QApplication, QMessageBox
 
 @contextmanager
@@ -29,16 +31,35 @@ def main():
     app = QApplication(sys.argv[:1])
     app.setApplicationName("Pomera Outliner")
     app_directory = Path(__file__).resolve().parent.parent
-    # Load the application's modules only after taking the update guard.
-    try:
-        with application_update_lock(app_directory):
-            return run_window(args, app)
-    except BlockingIOError:
-        QMessageBox.warning(None, "アプリを更新しています", "更新が完了してから、もう一度起動してください。")
-        return 1
-    except OSError as error:
-        QMessageBox.critical(None, "アプリを起動できません", str(error))
-        return 1
+    return run_application(args, app, app_directory)
+
+
+def run_application(args, app, app_directory):
+    while True:
+        # Load the application's modules only after taking the update guard.
+        try:
+            with application_update_lock(app_directory):
+                result = run_window(args, app)
+                if isinstance(result, dict):
+                    from .relaunch import build_helper_command
+                    command = build_helper_command(app_directory, **result)
+        except BlockingIOError:
+            QMessageBox.warning(None, "アプリを更新しています", "更新が完了してから、もう一度起動してください。")
+            return 1
+        except OSError as error:
+            QMessageBox.critical(None, "アプリを起動できません", str(error))
+            return 1
+        if not isinstance(result, dict):
+            return result
+        # All file locks and the shared update guard are released. Replace this
+        # process (including its '-m pomera' argv) before invoking the updater.
+        try:
+            os.execv(command[0], command)
+        except OSError as error:
+            QMessageBox.critical(None, "再起動できません", "保存した原稿を開き直します。\n\n" + str(error))
+            args.file = None
+            args.state_dir = Path(result["state_dir"])
+            args.fullscreen = result["fullscreen"]
 
 
 def run_window(args, app):
@@ -58,9 +79,12 @@ def run_window(args, app):
     window = MainWindow(outline, session.store, session=session, workspace=workspace)
     window.showFullScreen() if args.fullscreen else window.show()
     try:
-        return app.exec_()
+        result = app.exec_()
+        return window.relaunch_request or result
     finally:
         workspace.close()
+        window.deleteLater()
+        app.sendPostedEvents(None, QEvent.DeferredDelete)
 
 
 if __name__ == "__main__":

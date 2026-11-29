@@ -1,0 +1,228 @@
+"""Standalone update/restart window, executed after the editor releases its locks.
+
+This file deliberately imports no other Pomera modules. The updater may replace
+those files while this small, already-loaded program remains on screen.
+"""
+import argparse
+import codecs
+import os
+from pathlib import Path
+import sys
+
+from PyQt5.QtCore import QProcess, QTimer, Qt
+from PyQt5.QtGui import QColor, QPalette
+from PyQt5.QtWidgets import (
+    QApplication, QDialog, QHBoxLayout, QLabel, QPlainTextEdit, QProgressBar,
+    QPushButton, QVBoxLayout,
+)
+
+
+LOG_LIMIT = 12000
+THEMES = {
+    "dark": ("#131b29", "#1c2b40", "#344b68", "#245c91"),
+    "black": ("#000000", "#000000", "#414141", "#484848"),
+    "green": ("#141d19", "#213029", "#3d5447", "#345f49"),
+}
+
+
+def build_app_command(app_dir, state_dir, fullscreen=False, python=None):
+    """Keep the running interpreter and workspace; never replay an old --file."""
+    command = [python or sys.executable, "-m", "pomera", "--state-dir",
+               str(Path(state_dir).expanduser().resolve())]
+    if fullscreen:
+        command.append("--fullscreen")
+    return command
+
+
+def build_helper_command(app_dir, state_dir, fullscreen=False, theme="dark",
+                         update=False, python=None):
+    directory = Path(app_dir).expanduser().resolve()
+    command = [python or sys.executable, str(directory / "pomera/relaunch.py"),
+               "--app-dir", str(directory), "--state-dir",
+               str(Path(state_dir).expanduser().resolve()), "--theme", theme]
+    if fullscreen:
+        command.append("--fullscreen")
+    if update:
+        command.append("--update")
+    return command
+
+
+class RelaunchDialog(QDialog):
+    def __init__(self, app_dir, state_dir, fullscreen=False, theme="dark", update=False):
+        super().__init__()
+        self.app_dir = Path(app_dir).expanduser().resolve()
+        self.state_dir = Path(state_dir).expanduser().resolve()
+        self.fullscreen = fullscreen
+        self.update = update
+        self.busy = True
+        self.started = False
+        self.update_finished = False
+        self.log_text = ""
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.setWindowTitle("Pomera Outliner")
+        self.setObjectName("relaunchWindow")
+        self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 22, 24, 22)
+        layout.setSpacing(14)
+        self.heading = QLabel("更新しています…" if update else "アプリを再起動しています…")
+        self.heading.setObjectName("relaunchHeading")
+        layout.addWidget(self.heading)
+        self.description = QLabel("原稿は保存しました。更新が終わると自動で開き直します。"
+                                  if update else "保存した原稿を開き直します。")
+        self.description.setWordWrap(True)
+        self.description.setTextFormat(Qt.PlainText)
+        layout.addWidget(self.description)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)
+        self.progress.setTextVisible(False)
+        layout.addWidget(self.progress)
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setAccessibleName("更新の詳細")
+        self.log.setMinimumHeight(100)
+        self.log.setMaximumHeight(180)
+        self.log.setVisible(update)
+        layout.addWidget(self.log)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        self.close_button = QPushButton("閉じる")
+        self.close_button.clicked.connect(self.reject)
+        buttons.addWidget(self.close_button)
+        self.restart_button = QPushButton("アプリを開き直す")
+        self.restart_button.clicked.connect(self.restart_app)
+        self.restart_button.setDefault(True)
+        buttons.addWidget(self.restart_button)
+        layout.addLayout(buttons)
+        self.close_button.hide()
+        self.restart_button.hide()
+        self.process = QProcess(self)
+        self.process.setProcessChannelMode(QProcess.MergedChannels)
+        self.process.setWorkingDirectory(str(self.app_dir))
+        self.process.readyReadStandardOutput.connect(self.read_output)
+        self.process.errorOccurred.connect(self.process_error)
+        self.process.finished.connect(self.process_finished)
+        self.apply_theme(theme)
+        self.resize(560, 330 if update else 170)
+
+    def apply_theme(self, theme):
+        background, active, border, selected = THEMES.get(theme, THEMES["dark"])
+        palette = QPalette()
+        for role, color in ((QPalette.Window, background), (QPalette.Base, active),
+                            (QPalette.Button, active), (QPalette.WindowText, "#ffffff"),
+                            (QPalette.Text, "#ffffff"), (QPalette.ButtonText, "#ffffff"),
+                            (QPalette.Highlight, selected), (QPalette.HighlightedText, "#ffffff")):
+            palette.setColor(role, QColor(color))
+        self.setPalette(palette)
+        self.setStyleSheet("""
+            QDialog, QLabel { background: %s; color: #ffffff; }
+            QLabel#relaunchHeading { font-size: 20px; font-weight: 600; }
+            QPlainTextEdit { background: %s; color: #ffffff; border: 1px solid %s; }
+            QPushButton { background: %s; color: #ffffff; border: 1px solid %s;
+                          border-radius: 4px; padding: 7px 12px; }
+            QPushButton:focus, QPushButton:hover { background: %s; }
+            QProgressBar { background: %s; border: 1px solid %s; max-height: 6px; }
+            QProgressBar::chunk { background: #b8c7da; }
+        """ % (background, active, border, active, border, selected, active, border))
+
+    def start(self):
+        if self.started:
+            return
+        self.started = True
+        if not self.update:
+            self.restart_app()
+            return
+        updater = self.app_dir / "update.py"
+        if not updater.is_file():
+            self.update_failed("更新プログラムが見つかりません: " + str(updater))
+            return
+        self.process.start(sys.executable, [str(updater), "--app-dir", str(self.app_dir),
+                                           "--state-dir", str(self.state_dir)])
+
+    def append_output(self, text):
+        self.log_text = (self.log_text + text)[-LOG_LIMIT:]
+        self.log.setPlainText(self.log_text)
+        self.log.verticalScrollBar().setValue(self.log.verticalScrollBar().maximum())
+
+    def read_output(self):
+        self.append_output(self.decoder.decode(bytes(self.process.readAllStandardOutput())))
+
+    def process_error(self, error):
+        if error == QProcess.FailedToStart:
+            self.update_failed("更新プログラムを起動できません。\n" + self.process.errorString())
+
+    def process_finished(self, exit_code, exit_status):
+        if self.update_finished:
+            return
+        self.read_output()
+        self.append_output(self.decoder.decode(b"", final=True))
+        if exit_status == QProcess.NormalExit and exit_code == 0:
+            self.update_finished = True
+            self.heading.setText("更新が完了しました")
+            self.restart_app()
+        else:
+            self.update_failed("更新処理が正常に完了しませんでした。")
+
+    def update_failed(self, message):
+        if self.update_finished:
+            return
+        self.update_finished = True
+        self.busy = False
+        self.heading.setText("更新できませんでした")
+        self.description.setText("保存した原稿を開き直せます。\n" + message)
+        self.progress.hide()
+        self.log.show()
+        self.close_button.show()
+        self.restart_button.show()
+        self.restart_button.setFocus()
+
+    def restart_app(self):
+        # A button is never available while the updater is replacing files.
+        if self.update and not self.update_finished:
+            return
+        self.busy = True
+        self.close_button.hide()
+        self.restart_button.hide()
+        command = build_app_command(self.app_dir, self.state_dir, self.fullscreen)
+        try:
+            os.chdir(self.app_dir)
+            os.execv(command[0], command)
+        except OSError as error:
+            self.busy = False
+            self.heading.setText("アプリを再起動できません")
+            self.description.setText("原稿は保存されています。下の詳細を確認し、再試行できます。")
+            self.append_output("\n再起動エラー: " + str(error) + "\n起動スクリプト: "
+                               + str(self.app_dir / "launch.sh") + "\n原稿の保存領域: " + str(self.state_dir))
+            self.log.show()
+            self.progress.hide()
+            self.close_button.show()
+            self.restart_button.setText("再試行")
+            self.restart_button.show()
+            self.restart_button.setFocus()
+
+    def reject(self):
+        if not self.busy:
+            super().reject()
+
+    def closeEvent(self, event):
+        event.ignore() if self.busy else event.accept()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Pomera Outlinerの更新・再起動")
+    parser.add_argument("--app-dir", type=Path, required=True)
+    parser.add_argument("--state-dir", type=Path, required=True)
+    parser.add_argument("--fullscreen", action="store_true")
+    parser.add_argument("--theme", choices=tuple(THEMES), default="dark")
+    parser.add_argument("--update", action="store_true")
+    args = parser.parse_args(argv)
+    application = QApplication(sys.argv[:1])
+    application.setApplicationName("Pomera Outliner")
+    dialog = RelaunchDialog(args.app_dir, args.state_dir, args.fullscreen, args.theme, args.update)
+    dialog.show()
+    QTimer.singleShot(0, dialog.start)
+    return application.exec_()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

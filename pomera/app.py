@@ -483,6 +483,7 @@ class MainWindow(QMainWindow):
         self.workspace = workspace or WorkspaceSession.from_current(outline, self.session)
         self._active_index = self.workspace.active_index
         self._tab_states = []
+        self.relaunch_request = None
         self.settings = QSettings(str(self.session.directory / "pomera-settings.ini"), QSettings.IniFormat)
         self.theme = self.settings.value("appearance/theme", "dark")
         if self.theme not in THEMES:
@@ -674,6 +675,9 @@ class MainWindow(QMainWindow):
             action.triggered.connect(lambda checked=False, step=step: self.tabs.setCurrentIndex((self._active_index + step) % self.tabs.count()))
             file_menu.addAction(action)
         file_menu.addAction("保存先を表示", lambda: QMessageBox.information(self, "原稿の保存先", str(self.store.path)))
+        file_menu.addSeparator()
+        file_menu.addAction("更新して再起動", lambda: self.restart_application(update=True))
+        file_menu.addAction("アプリを再起動", self.restart_application)
         file_menu.addAction("終了", self.close)
         edit_menu = self.menuBar().addMenu("編集(&E)")
         edit_menu.addAction("元に戻す", lambda: self.mutate(self.outline.undo))
@@ -737,6 +741,44 @@ class MainWindow(QMainWindow):
         from .power import IdleSleepController
         self.sleep_controller = IdleSleepController(self, self._prepare_for_sleep)
         self.sleep_controller.failed.connect(self._sleep_failed)
+
+    def _check_relaunch_available(self, update):
+        directory = Path(__file__).resolve().parent.parent
+        paths = [directory / "pomera/relaunch.py"]
+        if update:
+            paths.append(directory / "update.py")
+        for path in paths:
+            with path.open("rb") as source:
+                if not source.read(1):
+                    raise OSError("再起動に必要なファイルが空です: " + str(path))
+
+    def restart_application(self, update=False):
+        """Request a handoff only after all manuscripts have safely closed."""
+        if self.relaunch_request is not None:
+            return False
+        try:
+            self._check_relaunch_available(update)
+        except OSError as error:
+            QMessageBox.critical(self, "再起動できません", str(error))
+            return False
+        if self.sync_controller._pending_reloads:
+            QMessageBox.information(self, "同期を確認してください",
+                "同期した原稿の読み込みを終えてから、もう一度実行してください。")
+            return False
+        if any(state.view is not None and state.view.composing
+               for state in self._tab_states if state.view is not self.view):
+            QMessageBox.information(self, "変換を確定してください",
+                "別のタブの入力中の変換を確定してから、もう一度実行してください。")
+            return False
+        self.relaunch_request = {
+            "state_dir": str(self.workspace.directory.resolve()),
+            "fullscreen": self.isFullScreen(), "theme": self.theme,
+            "update": bool(update),
+        }
+        if not self.close():
+            self.relaunch_request = None
+            return False
+        return True
 
     def show_sleep_settings(self):
         from .power_ui import choose_sleep_timeout
@@ -1473,6 +1515,18 @@ class MainWindow(QMainWindow):
                     QMessageBox.critical(self, "保存できません", "編集中のタブを保持しています。\n\n" + str(error))
                     event.ignore()
                     return
+        if self.relaunch_request is not None:
+            try:
+                self.workspace.active_index = self._active_index
+                self.workspace.remember_current()
+                self.settings.sync()
+                if self.settings.status() != QSettings.NoError:
+                    raise OSError("表示設定を保存できません。")
+            except (OSError, ValueError) as error:
+                QMessageBox.critical(self, "再起動を中止しました",
+                    "原稿の再開情報を保存できません。\n\n" + str(error))
+                event.ignore()
+                return
         self.sync_controller.close()
         self.sleep_controller.close()
         self.workspace.close()

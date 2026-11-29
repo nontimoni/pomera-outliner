@@ -138,6 +138,20 @@ class CandidateTheme:
         return changes, True
 
     def apply(self):
+        # 1.5.32 can leave the GTK candidate paging buttons mapped after
+        # commit (ibus/ibus#2757, fixed upstream in 1.5.33). Switching Mozc
+        # away from its own renderer exposes that popup on affected systems.
+        # Check before even an idempotent reapply; restore never uses this gate.
+        version_text = self.run("ibus", "version")
+        version = re.fullmatch(r"IBus\s+(\d+)\.(\d+)\.(\d+)(?:[-~+][\w.+~-]+)?", version_text.strip())
+        if version is None:
+            raise ThemeError("IBusのバージョンを確認できないため、候補の表示方式を変更しませんでした。")
+        if tuple(map(int, version.groups())) == (1, 5, 32):
+            raise ThemeError(
+                "IBus 1.5.32系には、変換後も候補の矢印と背景が残る既知の不具合があります。\n"
+                "黒い候補への切り替えは行いませんでした。\n\n"
+                "既に設定した場合は「表示 → 変換候補の配色 → 元の配色に戻す」を選んでください。\n"
+                "黒い候補を使うには、IBus側の修正版への更新が必要です。")
         if self.state.exists():
             state = json.loads(self.state.read_text(encoding="utf-8"))
             if not state.get("applied"):

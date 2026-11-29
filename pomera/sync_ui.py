@@ -6,11 +6,12 @@ from uuid import uuid4
 
 from PyQt5.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QFontDatabase, QPalette
-from PyQt5.QtWidgets import (QApplication, QDialog, QFileDialog, QFormLayout, QHBoxLayout,
+from PyQt5.QtWidgets import (QApplication, QDialog, QFormLayout, QHBoxLayout,
                              QLabel, QLineEdit, QListWidget, QListWidgetItem,
                              QMessageBox, QPushButton, QTabWidget, QVBoxLayout, QWidget)
 
 from .session import store_for_path
+from .file_dialog import AppFileDialog as QFileDialog
 
 
 class _NetworkTask(QThread):
@@ -460,10 +461,14 @@ class SyncDialog(QDialog):
         executable.clicked.connect(self.choose_executable)
         bottom.addWidget(executable)
         bottom.addStretch(1)
-        close = QPushButton("閉じる")
+        close = QPushButton("閉じる（Esc）")
         close.clicked.connect(self.hide)
         bottom.addWidget(close)
         layout.addLayout(bottom)
+        keys = QLabel("Tab / Shift+Tab：移動　 Enter：決定　 Esc：閉じる\n"
+                      "Alt+E：接続　 Alt+I：相手のIDへ移動　 Alt+P：登録")
+        keys.setWordWrap(True)
+        layout.addWidget(keys)
         controller.changed.connect(self.refresh)
 
     def start(self):
@@ -479,13 +484,17 @@ class SyncDialog(QDialog):
             c = controller.window.colors
             self.setPalette(controller.window.palette())
             self.setStyleSheet(f"""
-                QDialog#syncDialog {{ background: {c['background']}; color: {c['text']}; }}
+                QDialog#syncDialog, QWidget {{ background: {c['background']}; color: {c['text']}; }}
                 QLabel {{ color: {c['text']}; }}
                 QLineEdit, QListWidget {{ background: {c['active']}; color: {c['text']};
                     border: 1px solid {c['border']}; padding: 4px;
                     selection-background-color: {c['selection']}; selection-color: {c['selection_text']}; }}
                 QLineEdit:focus, QListWidget:focus {{ border: 1px solid {c['accent']}; }}
-                QTabWidget::pane {{ border: 1px solid {c['border']}; }}
+                QTabWidget::pane {{ background: {c['background']}; border: 1px solid {c['border']}; }}
+                QTabBar::tab {{ background: {c['active']}; color: {c['muted']};
+                    border: 1px solid {c['border']}; padding: 6px 12px; }}
+                QTabBar::tab:selected {{ background: {c['background']}; color: {c['text']}; border-top-color: {c['accent']}; }}
+                QTabBar::tab:hover:!selected {{ background: {c['hover']}; }}
                 QPushButton {{ color: {c['link']}; background: {c['active']}; border-radius: 4px; padding: 6px 10px; }}
                 QPushButton:hover, QPushButton:focus {{ background: {c['hover']}; }}
                 QPushButton:disabled {{ color: {c['muted']}; background: {c['background']}; }}

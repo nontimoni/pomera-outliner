@@ -827,6 +827,8 @@ class MainWindow(QMainWindow):
         self.desktop_controller = LinuxDesktopController(self)
         self.desktop_controller.failed.connect(self._desktop_failed)
         self.desktop_controller.resumed.connect(self._resume_after_system_sleep)
+        from .pointer import PointerVisibilityController
+        self.pointer_controller = PointerVisibilityController(self)
 
     def _resume_after_system_sleep(self):
         self.sleep_controller.record_activity()
@@ -1253,7 +1255,19 @@ class MainWindow(QMainWindow):
             palette.setColor(role, QColor(color))
         self.setPalette(palette)
         self.setStyleSheet(f"""
-            QMainWindow, QWidget#shell, QMessageBox {{ background: {c['background']}; color: {c['text']}; }}
+            QMainWindow, QWidget#shell, QDialog, QDialog QWidget {{ background: {c['background']}; color: {c['text']}; }}
+            QDialog QLineEdit, QDialog QPlainTextEdit, QDialog QTextEdit,
+            QDialog QAbstractItemView, QDialog QComboBox, QDialog QSpinBox {{
+                background: {c['active']}; color: {c['text']};
+                border: 1px solid {c['border']}; padding: 4px;
+                selection-background-color: {c['selection']}; selection-color: {c['selection_text']}; }}
+            QDialog QLineEdit:focus, QDialog QPlainTextEdit:focus, QDialog QTextEdit:focus,
+            QDialog QAbstractItemView:focus, QDialog QComboBox:focus, QDialog QSpinBox:focus {{ border-color: {c['accent']}; }}
+            QDialog QPushButton {{ background: {c['active']}; color: {c['text']};
+                border: 1px solid {c['border']}; border-radius: 4px; padding: 6px 10px; }}
+            QDialog QPushButton:hover {{ background: {c['hover']}; }}
+            QDialog QPushButton:focus, QDialog QPushButton:default {{ border-color: {c['accent']}; }}
+            QDialog QPushButton:disabled {{ color: {c['muted']}; }}
             QPushButton {{ border: none; color: {c['link']}; padding: 6px 10px; }}
             QPushButton:hover, QPushButton:focus {{ background: {c['hover']}; border-radius: 5px; }}
             QPushButton:checked {{ background: {c['selection']}; color: {c['selection_text']}; border-radius: 5px; }}
@@ -1293,6 +1307,9 @@ class MainWindow(QMainWindow):
         self.update_status()
         if self.is_canvas():
             self.view.apply_theme()
+        controller = getattr(self, "sync_controller", None)
+        if controller is not None and controller.dialog is not None:
+            controller.dialog.refresh()
         self.view.viewport().update()
 
     def set_theme(self, theme):
@@ -1741,6 +1758,7 @@ class MainWindow(QMainWindow):
         self.sleep_controller.close()
         self.brightness_controller.close()
         self.desktop_controller.close()
+        self.pointer_controller.close()
         self.workspace.close()
         self.command_menu.close()
         self.menu_key.close()

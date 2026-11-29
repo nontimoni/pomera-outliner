@@ -27,6 +27,7 @@ class CandidateThemeTests(unittest.TestCase):
         self.values = {"custom-theme": "'Adwaita'", "use-custom-theme": "false"}
         self.calls = []
         self.fail_next_set = False
+        self.ibus_version = "IBus 1.5.33"
         self.theme = CandidateTheme(home=self.home, config_home=self.home / ".config",
                                     data_home=self.home / ".local/share", components=self.components, run=self.run_command)
 
@@ -35,6 +36,8 @@ class CandidateThemeTests(unittest.TestCase):
 
     def run_command(self, *args):
         self.calls.append(args)
+        if args == ("ibus", "version"):
+            return self.ibus_version
         self.assertEqual(args[0], "gsettings")
         action = args[1]
         if action == "list-keys":
@@ -73,6 +76,41 @@ class CandidateThemeTests(unittest.TestCase):
         self.theme.apply()
         self.assertEqual(self.theme.state.read_bytes(), state)
         self.theme.restore()
+        self.assertEqual(self.theme.xinitrc.read_text(), self.original)
+
+    def test_known_stuck_candidate_version_is_blocked_before_writes(self):
+        for version in ("IBus 1.5.32", "IBus 1.5.32~beta1", "IBus 1.5.32-2"):
+            with self.subTest(version=version):
+                self.ibus_version = version
+                with self.assertRaisesRegex(ThemeError, "1.5.32"):
+                    self.theme.apply()
+                self.assertFalse(self.theme.state.exists())
+                self.assertFalse(self.theme.css.exists())
+                self.assertEqual(self.theme.xinitrc.read_text(), self.original)
+                self.assertEqual(self.values, {"custom-theme": "'Adwaita'", "use-custom-theme": "false"})
+
+    def test_blocked_reapply_preserves_backup_and_restore_remains_available(self):
+        self.theme.apply()
+        backup = self.theme.state.read_bytes()
+        self.ibus_version = "IBus 1.5.32"
+        with self.assertRaises(ThemeError):
+            self.theme.apply()
+        self.assertEqual(self.theme.state.read_bytes(), backup)
+        self.assertTrue(self.theme.restore())
+        self.assertEqual(self.theme.xinitrc.read_text(), self.original)
+        self.assertFalse(self.theme.state.exists())
+
+    def test_unknown_version_does_not_modify_settings(self):
+        self.ibus_version = "unrecognized output"
+        with self.assertRaises(ThemeError):
+            self.theme.apply()
+        self.assertFalse(self.theme.state.exists())
+        self.assertEqual(self.theme.xinitrc.read_text(), self.original)
+
+    def test_pre_regression_version_can_apply_and_restore(self):
+        self.ibus_version = "IBus 1.5.31"
+        self.assertTrue(self.theme.apply())
+        self.assertTrue(self.theme.restore())
         self.assertEqual(self.theme.xinitrc.read_text(), self.original)
 
     def test_external_edits_are_not_clobbered_on_restore(self):

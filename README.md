@@ -134,6 +134,18 @@ Cmd+Option+←（LinuxはAlt+Shift+←）で、現在の項目を子孫ごと原
 
 日本語変換中のEnter・Tab・矢印はIME操作を優先する設計です。変換確定のEnterで意図せず項目が増えないことを実際のIMEで確認してください。ポメラLinuxの日本語切替と重なる `Ctrl+Space` は、折りたたみ用には使用しません。
 
+## 無操作時のスリープ
+
+ポメラのメニューキー（またはShift+F10）で操作メニューを開き、**「表示 → スリープ設定…」** を選びます。「無操作でスリープ」と時間・分を指定して保存します。例えば2時間0分なら、最後のキー・マウス操作から2時間経つと、開いているすべての原稿と再開情報を保存してLinuxへスリープを要求します。
+
+**「制限なし」** を選ぶと、このアプリからの自動スリープを行いません。初期値も制限なしです。設定は端末ごとに記録し、アプリを再起動しても維持します。通常表示・本文のみの全画面の両方で利用でき、設定画面を閉じると普段のシンプルな執筆画面に戻ります。画面例は [preview-sleep-settings.png](preview-sleep-settings.png) です。
+
+アウトライナーが手前にあるときだけ無操作時間を数えます。別のアプリを操作中、メニューやファイル選択画面を表示中、日本語の変換中、キャンバスの項目を動かしている途中にはスリープしません。保存・再開情報の書き込みに失敗した場合はスリープせず原稿を保持し、Linuxに要求を拒否された場合は案内を表示します。復帰後は新しい操作から再び数えます。
+
+この機能はsystemdを使うLinux用です。Macでは設定画面を確認できますが、自動スリープは実行しません。OS独自の電源設定や画面消灯、蓋・電源ボタンの設定は変更しません。「制限なし」はこれらのOS側の設定を無効にするものではありません。
+
+DM200の上流環境が使う [systemctl suspend](https://github.com/ichinomoto/dm200_tools/blob/v2/rootfs_script/files/usr/local/bin/sus2ram) を利用します。[上流のsleep設定](https://github.com/ichinomoto/dm200_tools/blob/v2/rootfs_script/files/etc/systemd/sleep.conf.d/60-pomera-sleep.conf) はs2idleです。電源オフや休止状態への切り替えは行いません。DM200実機でのスリープ復帰と待機中の消費電力は未検証で、[上流でも確認事項が残っています](https://www.ekesete.net/log/?p=9565)。
+
 ## ThinkDrawキャンバス
 
 **借用・参考元：ThinkDraw — [Yurii7812/bresuto](https://github.com/Yurii7812/bresuto)（旧リポジトリ名：Yurii7812/ThinkDraw）**

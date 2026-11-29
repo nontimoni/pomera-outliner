@@ -197,6 +197,8 @@ class VerticalOutlineTests(unittest.TestCase):
         self.app.processEvents()
 
     def tearDown(self):
+        for editor in (self.window.view.title_edit, self.window.view.note_edit):
+            QApplication.sendEvent(editor, QInputMethodEvent())
         self.window.timer.stop()
         self.window.dirty = False
         self.window.close()
@@ -271,12 +273,12 @@ class VerticalOutlineTests(unittest.TestCase):
         editor.insert("あ" * 20000)
         self.app.processEvents()
         self.assertEqual(view.title_layouts[self.first].columns, 1)
-        self.assertGreater(view.verticalScrollBar().value(), 100000)
+        self.assertGreater(view.item_scroll(), 100000)
         self.assert_caret_visible(editor)
         self.assertEqual(editor.cursorPositionAt(editor.caret_rect().center()), editor.cursorPosition())
         editor.setCursorPosition(0)
         self.app.processEvents()
-        self.assertLess(view.verticalScrollBar().value(), 100)
+        self.assertLess(view.item_scroll(), 100)
         self.assert_caret_visible(editor)
         editor.setCursorPosition(20000)
         self.window.set_font_size(30)
@@ -291,10 +293,10 @@ class VerticalOutlineTests(unittest.TestCase):
         editor = view.title_edit
         editor.insert("文" * 200)
         self.app.processEvents()
-        previous = view.verticalScrollBar().value()
+        previous = view.item_scroll()
         QApplication.sendEvent(editor, QInputMethodEvent("みかくてい" * 30, []))
         self.app.processEvents()
-        self.assertGreater(view.verticalScrollBar().value(), previous)
+        self.assertGreater(view.item_scroll(), previous)
         self.assertEqual(editor._layout().columns, 1)
         self.assertEqual(self.outline.nodes[self.first].text, "文" * 200)
         self.assert_caret_visible(editor)
@@ -314,7 +316,7 @@ class VerticalOutlineTests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(view.note_layouts[self.first].columns, 50)
         self.assertGreater(view.horizontalScrollBar().maximum(), 0)
-        self.assertGreater(view.verticalScrollBar().value(), 0)
+        self.assertGreater(view.item_scroll(), 0)
         self.assert_caret_visible(editor)
         editor.setCursorPosition(0)
         self.app.processEvents()
@@ -322,7 +324,7 @@ class VerticalOutlineTests(unittest.TestCase):
         self.assertEqual(editor.cursorPositionAt(editor.caret_rect().center()), 0)
         self.assertEqual(self.outline.nodes[self.first].note, text)
 
-    def test_thousand_levels_keep_extending_downward(self):
+    def test_thousand_levels_rebase_without_changing_structure(self):
         parent = self.first
         for depth in range(1, 1001):
             node = Node("depth-" + str(depth), text="深", parent=parent)
@@ -333,7 +335,8 @@ class VerticalOutlineTests(unittest.TestCase):
         view.rebuild(selected=parent)
         self.app.processEvents()
         self.assertEqual(view.rows[-1], (parent, 1000))
-        self.assertGreater(view.verticalScrollBar().value(), 1000 * view.indent - view.viewport().height())
+        self.assertEqual(view.field_rects(view.row_lookup[parent])[0].top(), 48)
+        self.assertEqual(view.verticalScrollBar().value(), 0)
         self.assertGreater(view.horizontalScrollBar().maximum(), 0)
         self.assert_caret_visible(view.title_edit)
         self.assertEqual(view.title_layouts[parent].columns, 1)

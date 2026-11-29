@@ -54,7 +54,7 @@ class InputScrollStabilityTests(unittest.TestCase):
         self.app.sendPostedEvents(None, QEvent.DeferredDelete)
         self.temp.cleanup()
 
-    def test_each_character_scrolls_once_at_document_bottom(self):
+    def test_each_character_scrolls_locally_without_resizing_or_global_pan(self):
         # A shorter note would otherwise keep a larger scroll range available
         # and mask the intermediate clamp at the previous document maximum.
         node = self.window.outline.nodes[self.view.edit_id]
@@ -63,9 +63,20 @@ class InputScrollStabilityTests(unittest.TestCase):
         editor = self.view.title_edit
         for _ in range(4):
             changes = QSignalSpy(self.view.verticalScrollBar().valueChanged)
-            editor.insert("あ")
+            geometry = editor.geometry()
+            before = self.view.item_scroll()
+            positions = []
+            original = editor.set_content_view
+            def position(*args):
+                original(*args)
+                positions.append((editor.geometry(), self.view.item_scroll()))
+            with patch.object(editor, "set_content_view", side_effect=position):
+                editor.insert("あ")
             self.app.processEvents()
-            self.assertEqual(len(changes), 1, list(changes))
+            self.assertEqual(len(changes), 0, list(changes))
+            self.assertEqual(editor.geometry(), geometry)
+            self.assertEqual(self.view.item_scroll() - before, editor._layout().cell_height)
+            self.assertEqual(positions, [(geometry, self.view.item_scroll())])
             self.assertTrue(self.view.viewport().rect().contains(
                 editor.caret_rect().translated(editor.pos())))
 

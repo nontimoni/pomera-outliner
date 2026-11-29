@@ -93,7 +93,9 @@ class BoundaryScrollTests(unittest.TestCase):
             self.key(Qt.Key_Down)
             self.assertGreaterEqual(bar.value(), previous)
             previous = bar.value()
-        self.assertEqual(bar.value(), bar.maximum())
+        self.assertEqual((bar.value(), bar.maximum()), (0, 0))
+        self.assertGreater(self.view.item_scroll(), 0)
+        self.assertLessEqual(self.view.item_scroll(), self.view.item_scroll_maximum())
         self.assertEqual(self.outline.to_dict(), before)
         self.assertEqual(editor.cursorPosition(), 300)
         editor.insert("続")
@@ -139,7 +141,8 @@ class BoundaryScrollTests(unittest.TestCase):
         self.key(Qt.Key_Down, count=2)
         self.assertEqual(editor.cursorPosition(), end)
         self.assertGreaterEqual(bar.value(), initial)
-        self.assertEqual(bar.value(), bar.maximum())
+        self.assertEqual((bar.value(), bar.maximum()), (0, 0))
+        self.assertGreater(self.view.item_scroll(), 0)
         self.assertEqual(self.outline.nodes[self.first].note, note)
 
     def test_vertical_shift_and_selection_remain_text_operations(self):
@@ -288,12 +291,14 @@ class BoundaryScrollTests(unittest.TestCase):
                 self.view.title_edit.selectAll()
                 self.text("文章" * 200)
                 bar = self.view.verticalScrollBar() if mode == "vertical" else self.view.horizontalScrollBar()
-                self.assertGreater(bar.maximum(), 0)
+                self.assertGreater(self.view.item_scroll_maximum() if mode == "vertical" else bar.maximum(), 0)
                 bar.setValue(bar.maximum())
                 self.view.title_edit.selectAll()
                 self.text("短文")
                 self.assertEqual((bar.minimum(), bar.maximum(), bar.value()), (0, 0, 0))
                 self.assertEqual(self.outline.nodes[self.first].text, "短文")
+                if mode == "vertical":
+                    self.assertEqual((self.view.item_scroll(), self.view.item_scroll_maximum()), (0, 0))
 
     def test_large_font_empty_field_does_not_create_fake_vertical_overflow(self):
         self.window.set_font_size(72)
@@ -307,7 +312,8 @@ class BoundaryScrollTests(unittest.TestCase):
         editor.insert("長い補足" * 100)
         self.app.processEvents()
         bar = self.view.verticalScrollBar()
-        self.assertGreater(bar.value(), 0)
+        self.assertGreater(self.view.item_scroll(), 0)
+        self.assertEqual(bar.value(), 0)
         editor.selectAll()
         editor.insert("")
         self.app.processEvents()
@@ -316,10 +322,11 @@ class BoundaryScrollTests(unittest.TestCase):
     def test_ime_preedit_extent_shrinks_back_on_cancel(self):
         editor = self.view.title_edit
         self.app.sendEvent(editor, QInputMethodEvent("変換" * 100, []))
-        self.assertGreater(self.view.verticalScrollBar().maximum(), 0)
+        self.assertGreater(self.view.item_scroll_maximum(), 0)
         self.app.sendEvent(editor, QInputMethodEvent())
         self.app.processEvents()
         self.assertEqual(self.outline.nodes[self.first].text, "")
+        self.assertEqual((self.view.item_scroll_maximum(), self.view.item_scroll()), (0, 0))
         self.assertEqual((self.view.verticalScrollBar().maximum(), self.view.verticalScrollBar().value()), (0, 0))
 
 

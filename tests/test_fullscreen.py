@@ -219,9 +219,12 @@ class FullscreenTests(unittest.TestCase):
                 self.app.processEvents()
                 self.assert_writing_only()
                 bar = view.horizontalScrollBar() if mode == "horizontal" else view.verticalScrollBar()
-                self.assertGreater(bar.maximum(), 1000)
+                self.assertGreater(view.item_scroll_maximum() if mode == "vertical" else bar.maximum(), 1000)
                 self.key(view.title_edit, Qt.Key_End)
-                self.assertGreater(bar.value(), 0)
+                self.assertGreater(view.item_scroll() if mode == "vertical" else bar.value(), 0)
+                if mode == "vertical":
+                    self.assertEqual(bar.value(), 0)
+                    self.assertTrue(view.title_edit.rect().contains(view.title_edit.caret_rect()))
                 self.assertEqual(view.title_edit.cursorPosition(), len(self.outline.nodes[self.first].text))
 
     def test_f11_does_not_interrupt_ime_composition(self):

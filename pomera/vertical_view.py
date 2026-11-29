@@ -1,8 +1,8 @@
 """A vertically written outline: glyphs downward, branches right to left."""
 import bisect
 
-from PyQt5.QtCore import QPoint, QRect, Qt
-from PyQt5.QtGui import QColor, QFont, QPainter, QPolygon
+from PyQt5.QtCore import QEvent, QPoint, QRect, Qt
+from PyQt5.QtGui import QColor, QFont, QKeyEvent, QPainter, QPolygon
 from PyQt5.QtWidgets import QApplication
 
 from .app import OutlineView, python_position, utf16_position
@@ -15,6 +15,12 @@ class VerticalOutlineView(OutlineView):
         self.note_layouts = {}
         self._row_bottoms = []
         self._in_layout = False
+        self._stair_anchor = None
+        self._item_scroll = {}
+        self._cursor_positions = {}
+        self._loaded_field = None
+        self._tab_held = False
+        self._tab_used = False
         super().__init__(window)
 
     def create_editors(self):
@@ -54,10 +60,36 @@ class VerticalOutlineView(OutlineView):
                 return editor._layout()
         return VerticalLayout(text, font, wrap_height=self.wrap_height(self.rows[self.row_lookup[node_id]][1]))
 
+    def display_depth(self, depth):
+        anchor_row = self.row_lookup.get(self._stair_anchor)
+        base = self.rows[anchor_row][1] if anchor_row is not None else 0
+        # An ancestor encountered after a deep anchor stays on the top step.
+        # Stored parentage/depth is never modified by viewport navigation.
+        return max(0, depth - base)
+
+    def frame_height(self, depth):
+        return max(self.metrics.height() * 2 + 10,
+                   self.viewport().height() - 48 - self.display_depth(depth) * self.indent - 24)
+
     def wrap_height(self, depth):
-        if not (self.outline.appearance or {}).get("wrap_lines", False):
-            return None
-        return max(self.metrics.height() * 2 + 10, self.viewport().height() - 48 - depth * self.indent - 24)
+        return self.frame_height(depth) if (self.outline.appearance or {}).get("wrap_lines", False) else None
+
+    def item_scroll(self, node_id=None, field=None):
+        return self._item_scroll.get((node_id or self.edit_id, field or self.edit_field), 0)
+
+    def item_scroll_maximum(self, node_id=None, field=None):
+        node_id, field = node_id or self.edit_id, field or self.edit_field
+        depth = self.rows[self.row_lookup[node_id]][1]
+        layout = (self.title_layouts if field == "text" else self.note_layouts)[node_id]
+        if node_id == self.edit_id and field == self.edit_field:
+            layout = (self.title_edit if field == "text" else self.note_edit)._layout()
+        return max(0, layout.height - self.frame_height(depth))
+
+    def _clamp_item_scroll(self, node_id):
+        for field in ("text", "note"):
+            key = (node_id, field)
+            self._item_scroll[key] = min(self._item_scroll.get(key, 0),
+                                         self.item_scroll_maximum(node_id, field))
 
     def row_extent(self, node_id, depth):
         title = self.title_layouts[node_id]
@@ -75,22 +107,19 @@ class VerticalOutlineView(OutlineView):
         width = title_width + (note_width + 10 if has_note else 0) + 28
         height = max(title_height, note_height) if has_note else title_height
         # The larger clickable empty field is not manuscript content.
-        return width, 48 + depth * self.indent + height
+        return width, 48 + self.display_depth(depth) * self.indent + min(height, self.frame_height(depth))
 
     def field_sizes(self, node_id):
         title = self.title_layouts[node_id]
         note = self.note_layouts[node_id]
-        title_width, title_height = title.width, max(self.metrics.height() * 6, title.height)
-        note_width, note_height = note.width, max(self.note_metrics.height() * 6, note.height)
-        # IME composition grows the scrollable area before it is committed.
+        title_width, note_width = title.width, note.width
         if node_id == self.edit_id:
             if self.edit_field == "text":
                 title_width = max(title_width, self.title_edit.needed_width())
-                title_height = max(title_height, self.title_edit.needed_height())
             else:
                 note_width = max(note_width, self.note_edit.needed_width())
-                note_height = max(note_height, self.note_edit.needed_height())
-        return title_width, title_height, note_width, note_height
+        height = self.frame_height(self.rows[self.row_lookup[node_id]][1])
+        return title_width, height, note_width, height
 
     def recalculate_offsets(self):
         if self._in_layout:
@@ -101,9 +130,12 @@ class VerticalOutlineView(OutlineView):
             # for every keystroke. Drop caches for hidden/deleted items too.
             self.title_layouts = {key: value for key, value in self.title_layouts.items() if key in self.row_lookup}
             self.note_layouts = {key: value for key, value in self.note_layouts.items() if key in self.row_lookup}
+            self._item_scroll = {key: value for key, value in self._item_scroll.items() if key[0] in self.outline.nodes}
+            self._cursor_positions = {key: value for key, value in self._cursor_positions.items() if key[0] in self.outline.nodes}
             self.widths, self._row_bottoms = [], []
             for node_id, depth in self.rows:
                 self.node_width(node_id, depth)
+                self._clamp_item_scroll(node_id)
                 width, bottom = self.row_extent(node_id, depth)
                 self.widths.append(width)
                 self._row_bottoms.append(bottom)
@@ -121,7 +153,12 @@ class VerticalOutlineView(OutlineView):
         try:
             self.horizontalScrollBar().setPageStep(self.viewport().width())
             self.horizontalScrollBar().setSingleStep(max(28, self.metrics.height() + 12))
-            self.horizontalScrollBar().setRange(0, max(0, self.offsets[-1] + 16 - self.viewport().width()))
+            # Reading distance increases to the left. The last item can be
+            # placed on the right edge even when the final page is short.
+            last_start = self.offsets[-2] - 16 if self.rows else 0
+            last_width = self.widths[-1] if self.rows else 0
+            self.horizontalScrollBar().setRange(0, max(0, last_start + last_width - self.viewport().width() + 48,
+                                                     last_start))
             self.verticalScrollBar().setPageStep(self.viewport().height())
             self.verticalScrollBar().setSingleStep(self.indent)
             self.set_vertical_pan_range(max(self._row_bottoms, default=0) + 24)
@@ -140,9 +177,8 @@ class VerticalOutlineView(OutlineView):
 
     def field_rects(self, row):
         node_id, depth = self.rows[row]
-        content_width = max(self.viewport().width(), self.offsets[-1] + 16)
-        right = content_width - self.offsets[row] - self.horizontalScrollBar().value() - 12
-        top = 48 + depth * self.indent - self.verticalScrollBar().value()
+        right = self.viewport().width() - 24 - (self.offsets[row] - 16) + self.horizontalScrollBar().value()
+        top = 48 + self.display_depth(depth) * self.indent - self.verticalScrollBar().value()
         title_width, title_height, note_width, note_height = self.field_sizes(node_id)
         title = QRect(int(right - title_width), int(top), int(title_width), int(title_height))
         note = QRect(int(title.left() - 10 - note_width), int(top), int(note_width), int(note_height))
@@ -153,8 +189,8 @@ class VerticalOutlineView(OutlineView):
             return
         title, note = self.field_rects(self.row_lookup[self.edit_id])
         with self.title_edit.input_update_batch(), self.note_edit.input_update_batch():
-            self.title_edit.set_content_view(title, self.viewport().rect())
-            self.note_edit.set_content_view(note, self.viewport().rect())
+            self.title_edit.set_content_view(title, self.viewport().rect(), self.item_scroll(self.edit_id, "text"))
+            self.note_edit.set_content_view(note, self.viewport().rect(), self.item_scroll(self.edit_id, "note"))
 
     def scrollContentsBy(self, dx, dy):
         if not self._in_layout:
@@ -170,6 +206,7 @@ class VerticalOutlineView(OutlineView):
             row = self.row_lookup[self.edit_id]
             depth = self.rows[row][1]
             self.node_width(self.edit_id, depth)
+            self._clamp_item_scroll(self.edit_id)
             width, bottom = self.row_extent(self.edit_id, depth)
             delta = width - self.widths[row]
             self.widths[row] = width
@@ -191,33 +228,60 @@ class VerticalOutlineView(OutlineView):
             self._in_layout = False
         self.ensure_caret()
 
-    def begin_edit(self, node_id, field="text", cursor=None):
+    def remember_cursor(self):
+        if self._loaded_field is None:
+            return
+        node_id, field = self._loaded_field
+        if node_id in self.outline.nodes:
+            editor = self.title_edit if field == "text" else self.note_edit
+            self._cursor_positions[(node_id, field)] = python_position(editor.text(), editor.cursorPosition())
+
+    def begin_edit(self, node_id, field="text", cursor=None, *, reanchor=False, page_offset=0):
         if node_id not in self.row_lookup:
             return
+        self.remember_cursor()
         selection_changed = self.outline.selected_id != node_id
         if self.edit_id != node_id or self.edit_field != field:
             self.outline.boundary()
+        depth = self.rows[self.row_lookup[node_id]][1]
+        if (reanchor or self._stair_anchor not in self.row_lookup
+                or 48 + self.display_depth(depth) * self.indent > self.viewport().height() - self.metrics.height() * 3 - 24):
+            self._stair_anchor = node_id
         self.edit_id, self.edit_field = node_id, field
         self.outline.selected_id = node_id
         self.composing = False
         self.loading = True
-        self.title_edit.hide()
-        self.note_edit.hide()
-        node = self.outline.nodes[node_id]
-        font = QFont(self.font_body)
-        font.setStrikeOut(node.completed)
-        self.title_edit.setFont(font)
-        self.title_edit.setText(node.text)
-        self.note_edit.setPlainText(node.note)
-        self.loading = False
-        self.recalculate_offsets()
-        editor = self.title_edit if field == "text" else self.note_edit
-        self.position_editor()
-        editor.show()
-        editor.setFocus(Qt.OtherFocusReason)
-        text = node.text if field == "text" else node.note
-        editor.setCursorPosition(utf16_position(text, len(text) if cursor is None else cursor))
-        self.ensure_caret()
+        with self.title_edit.input_update_batch(), self.note_edit.input_update_batch():
+            self.title_edit.hide()
+            self.note_edit.hide()
+            node = self.outline.nodes[node_id]
+            font = QFont(self.font_body)
+            font.setStrikeOut(node.completed)
+            self.title_edit.setFont(font)
+            self.title_edit.setText(node.text)
+            self.note_edit.setPlainText(node.note)
+            editor = self.title_edit if field == "text" else self.note_edit
+            text = node.text if field == "text" else node.note
+            if cursor is None:
+                cursor = self._cursor_positions.get((node_id, field), len(text))
+            editor.setCursorPosition(utf16_position(text, max(0, min(len(text), cursor))))
+            self._loaded_field = (node_id, field)
+            self.recalculate_offsets()
+            if reanchor:
+                self.horizontalScrollBar().setValue(self.offsets[self.row_lookup[node_id]] - 16 + page_offset)
+                self.verticalScrollBar().setValue(0)
+                # Keep the remembered vertical reading position, but choose a
+                # caret in this page's rightmost column. A remembered caret in
+                # a distant column must not pull the new page straight back.
+                frame = self.field_rects(self.row_lookup[node_id])[0 if field == "text" else 1]
+                layout = editor._layout()
+                x = layout.width - (frame.right() - self.viewport().width() + 24) - layout.column_width / 2
+                editor.setCursorPosition(layout.position_at(QPoint(int(x), editor.content_caret_rect().top())))
+            self.loading = False
+            self.ensure_caret()
+            self.position_editor()
+            editor.show()
+            editor.setFocus(Qt.OtherFocusReason)
         self.viewport().update()
         self.window.update_status()
         if selection_changed:
@@ -241,20 +305,102 @@ class VerticalOutlineView(OutlineView):
         editor = self.title_edit if self.edit_field == "text" else self.note_edit
         title, note = self.field_rects(self.row_lookup[self.edit_id])
         field = title if self.edit_field == "text" else note
-        origin = field.topLeft() + QPoint(field.width() - editor._layout().width, 0)
-        caret = editor.content_caret_rect().translated(origin)
-        horizontal = self.horizontalScrollBar()
-        vertical = self.verticalScrollBar()
-        previous = (horizontal.value(), vertical.value())
+        layout = editor._layout()
+        horizontal, vertical = self.horizontalScrollBar(), self.verticalScrollBar()
+        previous = (horizontal.value(), vertical.value(), self.item_scroll())
+        # Whole-view vertical movement is only needed to recover an off-screen
+        # frame after explicit panning. Long text scrolls within its own frame.
+        if field.top() < 0 or field.top() > self.viewport().height() - 40:
+            vertical.setValue(vertical.value() + field.top() - 48)
+            title, note = self.field_rects(self.row_lookup[self.edit_id])
+            field = title if self.edit_field == "text" else note
+        caret = editor.content_caret_rect()
+        scroll = self.item_scroll()
+        if caret.top() - scroll < 0:
+            scroll = max(0, caret.top() - layout.padding)
+        elif caret.bottom() - scroll >= field.height():
+            scroll = caret.bottom() - field.height() + 1
+        self._item_scroll[(self.edit_id, self.edit_field)] = max(0, min(self.item_scroll_maximum(), scroll))
+        caret.translate(field.topLeft() + QPoint(field.width() - layout.width, -self.item_scroll()))
         if caret.right() > self.viewport().width() - 24:
-            horizontal.setValue(horizontal.value() + caret.right() - self.viewport().width() + 24)
+            horizontal.setValue(horizontal.value() - (caret.right() - self.viewport().width() + 24))
         elif caret.left() < 24:
-            horizontal.setValue(horizontal.value() + caret.left() - 24)
-        if caret.bottom() > self.viewport().height() - 20:
-            vertical.setValue(vertical.value() + caret.bottom() - self.viewport().height() + 20)
-        elif caret.top() < 40:
-            vertical.setValue(vertical.value() + caret.top() - 40)
-        return previous != (horizontal.value(), vertical.value())
+            horizontal.setValue(horizontal.value() + 24 - caret.left())
+        return previous != (horizontal.value(), vertical.value(), self.item_scroll())
+
+    def scroll_item_at_edge(self, direction, editor):
+        """Consume an outward arrow only at the visible text boundary."""
+        if editor.hasSelectedText() or editor.preedit:
+            return False
+        layout = editor._layout()
+        position = editor.cursorPosition()
+        target = editor._grapheme_neighbor(direction)
+        if target == position:
+            return True  # True document edge: no blank-space/global panning.
+        column, _ = layout.position_location(position)
+        if layout.position_location(target)[0] != column:
+            return False  # Normal movement across a newline/wrapped column.
+        frame = self.field_rects(self.row_lookup[self.edit_id])[0 if self.edit_field == "text" else 1]
+        scroll = self.item_scroll()
+        caret, next_caret = layout.caret(position), layout.caret(target)
+        if not (0 <= caret.top() - scroll and caret.bottom() - scroll < frame.height()):
+            return False
+        outside = next_caret.top() - scroll < 0 if direction < 0 else next_caret.bottom() - scroll >= frame.height()
+        if not outside:
+            return False
+        maximum = self.item_scroll_maximum()
+        if (direction < 0 and scroll <= 0) or (direction > 0 and scroll >= maximum):
+            return False
+        previous = self._in_layout
+        self._in_layout = True
+        try:
+            with editor.input_update_batch():
+                self._item_scroll[(self.edit_id, self.edit_field)] = max(0, min(maximum, scroll + next_caret.top() - caret.top()))
+                editor.setCursorPosition(target)
+                self.position_editor()
+        finally:
+            self._in_layout = previous
+        self.viewport().update(frame)
+        return True
+
+    def page_items(self, direction):
+        if self.composing or not self.rows:
+            return
+        self.remember_cursor()
+        bar = self.horizontalScrollBar()
+        step = max(1, self.viewport().width() - 48)
+        wanted = max(0, min(bar.maximum(), bar.value() + direction * step))
+        if wanted == bar.value():
+            return
+        row = max(0, min(len(self.rows) - 1, bisect.bisect_right(self.offsets, wanted + 16) - 1))
+        node_id = self.rows[row][0]
+        start = self.offsets[row] - 16
+        # If a single item is wider than a page, traverse its visible columns
+        # before leaving it. Otherwise snap the new page to an item boundary.
+        inside_wide_item = (self.widths[row] > step and wanted > start
+                            and start <= bar.value() < start + self.widths[row])
+        field = "note" if (inside_wide_item and self.outline.nodes[node_id].note
+                           and wanted - start >= self.title_layouts[node_id].width + 10) else "text"
+        cursor = self._cursor_positions.get((node_id, field), 0)
+        self.begin_edit(node_id, field, cursor=cursor, reanchor=True,
+                        page_offset=wanted - start if inside_wide_item else 0)
+
+    def jump_item_edge(self, direction):
+        if self.composing or self.edit_id not in self.row_lookup:
+            return
+        editor = self.title_edit if self.edit_field == "text" else self.note_edit
+        previous = self._in_layout
+        self._in_layout = True
+        try:
+            with editor.input_update_batch():
+                position = 0 if direction < 0 else utf16_position(editor.text(), len(editor.text()))
+                editor.setCursorPosition(position)
+                self._item_scroll[(self.edit_id, self.edit_field)] = 0 if direction < 0 else self.item_scroll_maximum()
+                self._scroll_to_caret()
+                self.position_editor()
+        finally:
+            self._in_layout = previous
+        self.viewport().update()
 
     def edited(self, field, text):
         if self.loading or self.edit_id not in self.outline.nodes:
@@ -269,7 +415,7 @@ class VerticalOutlineView(OutlineView):
     def visible_row_indices(self):
         # Columns run right to left. Search the cumulative widths instead of
         # calculating field rectangles for every off-screen outline item.
-        right = max(self.viewport().width(), self.offsets[-1] + 16) - self.horizontalScrollBar().value() - 12
+        right = self.viewport().width() - 8 + self.horizontalScrollBar().value()
         start = max(0, bisect.bisect_right(self.offsets, right - self.viewport().width() - 32) - 1)
         stop = min(len(self.rows), bisect.bisect_left(self.offsets, right + 32) + 1)
         return range(start, stop)
@@ -309,9 +455,9 @@ class VerticalOutlineView(OutlineView):
             if not (active and self.edit_field == "text"):
                 font = QFont(self.font_body)
                 font.setStrikeOut(node.completed)
-                draw_vertical_text(painter, title, node.text, font, QColor(c["completed"] if node.completed else c["text"]), layout=self.title_layouts[node_id] if node.text else None)
+                draw_vertical_text(painter, title, node.text, font, QColor(c["completed"] if node.completed else c["text"]), layout=self.title_layouts[node_id] if node.text else None, offset_y=self.item_scroll(node_id, "text"))
             if node.note and not (active and self.edit_field == "note"):
-                draw_vertical_text(painter, note, node.note, self.font_note, QColor(c["note"]), layout=self.note_layouts[node_id])
+                draw_vertical_text(painter, note, node.note, self.font_note, QColor(c["note"]), layout=self.note_layouts[node_id], offset_y=self.item_scroll(node_id, "note"))
 
     def mousePressEvent(self, event):
         if event.button() != Qt.LeftButton:
@@ -336,7 +482,7 @@ class VerticalOutlineView(OutlineView):
                 text = self.outline.nodes[node_id].text if field == "text" else self.outline.nodes[node_id].note
                 font = self.font_body if field == "text" else self.font_note
                 layout = self.title_layouts[node_id] if field == "text" else self.note_layouts[node_id]
-                position = layout.position_at(event.pos() - rect.topLeft())
+                position = layout.position_at(event.pos() - rect.topLeft() + QPoint(0, self.item_scroll(node_id, field)))
                 self.begin_edit(node_id, field, cursor=python_position(text, position))
                 return
         if self.rows:
@@ -353,25 +499,65 @@ class VerticalOutlineView(OutlineView):
         self.recalculate_offsets()
         self.ensure_caret()
 
+    def eventFilter(self, editor, event):
+        # Tab is a physical key, not a Qt modifier. Defer its normal indent
+        # until release so Tab+Up/Down never indents before the jump.
+        if event.type() == QEvent.FocusOut:
+            self._tab_held = self._tab_used = False
+        elif event.type() == QEvent.KeyPress and not self.composing and not editor.preedit:
+            if event.key() == Qt.Key_Tab and event.modifiers() == Qt.NoModifier:
+                if not event.isAutoRepeat():
+                    self._tab_held, self._tab_used = True, False
+                event.accept()
+                return True
+            if self._tab_held and event.key() in (Qt.Key_Up, Qt.Key_Down) and event.modifiers() == Qt.NoModifier:
+                self._tab_used = True
+                self.jump_item_edge(-1 if event.key() == Qt.Key_Up else 1)
+                event.accept()
+                return True
+            if self._tab_held and not self._tab_used and event.key() not in (Qt.Key_Shift, Qt.Key_Control, Qt.Key_Alt, Qt.Key_Meta):
+                self._tab_used = True
+                super().handle_key(QKeyEvent(QEvent.KeyPress, Qt.Key_Tab, Qt.NoModifier), editor)
+        elif event.type() == QEvent.KeyRelease and event.key() == Qt.Key_Tab and self._tab_held:
+            if not event.isAutoRepeat():
+                indent = not self._tab_used and not self.composing and not editor.preedit
+                self._tab_held = self._tab_used = False
+                if indent:
+                    super().handle_key(QKeyEvent(QEvent.KeyPress, Qt.Key_Tab, Qt.NoModifier), editor)
+            event.accept()
+            return True
+        return super().eventFilter(editor, event)
+
     def handle_key(self, event, editor):
         key, mods = event.key(), event.modifiers()
-        # Plain arrows belong to the vertical caret. At the outer edge, move
-        # between outline items in reading order (left = next, right = previous).
+        if self.composing or editor.preedit:
+            return False
+        if key in (Qt.Key_Left, Qt.Key_Right) and mods == Qt.ShiftModifier:
+            self.page_items(1 if key == Qt.Key_Left else -1)
+            return True
+        if key in (Qt.Key_Left, Qt.Key_Right) and mods == (Qt.ControlModifier | Qt.ShiftModifier):
+            # Keep column-wise text selection available alongside page keys.
+            target = editor._layout().adjacent_column(editor.cursorPosition(), 1 if key == Qt.Key_Left else -1)
+            if target == editor.cursorPosition():
+                editor._engine.process_key(event)
+            else:
+                editor._move(target, True)
+            return True
+        if key in (Qt.Key_Up, Qt.Key_Down) and mods == Qt.AltModifier:
+            self.pan_vertical(-1 if key == Qt.Key_Up else 1)
+            return True
         if key in (Qt.Key_Up, Qt.Key_Down, Qt.Key_Left, Qt.Key_Right) and mods in (Qt.NoModifier, Qt.ShiftModifier):
-            if mods == Qt.NoModifier and key in (Qt.Key_Up, Qt.Key_Down) and not editor.hasSelectedText():
-                direction = -1 if key == Qt.Key_Up else 1
-                edge = 0 if direction < 0 else utf16_position(editor.text(), len(editor.text()))
-                if editor.cursorPosition() == edge:
-                    self.pan_vertical(direction)
-                    return True
-            if mods == Qt.NoModifier and editor is self.title_edit and key in (Qt.Key_Left, Qt.Key_Right):
+            if mods == Qt.NoModifier and key in (Qt.Key_Up, Qt.Key_Down):
+                return self.scroll_item_at_edge(-1 if key == Qt.Key_Up else 1, editor)
+            if mods == Qt.NoModifier and not editor.hasSelectedText() and editor is self.title_edit and key in (Qt.Key_Left, Qt.Key_Right):
                 layout = editor._layout()
                 column, _ = layout.position_location(editor.cursorPosition())
                 at_edge = column == layout.columns - 1 if key == Qt.Key_Left else column == 0
                 if at_edge:
                     row = self.row_lookup[self.edit_id] + (1 if key == Qt.Key_Left else -1)
                     if 0 <= row < len(self.rows):
-                        self.begin_edit(self.rows[row][0], cursor=0)
+                        node_id = self.rows[row][0]
+                        self.begin_edit(node_id, cursor=self._cursor_positions.get((node_id, "text"), 0))
                         return True
             return False
         return super().handle_key(event, editor)

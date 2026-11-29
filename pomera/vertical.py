@@ -194,13 +194,13 @@ def _draw_glyph(painter, glyph, font, color):
     painter.restore()
 
 
-def draw_vertical_text(painter, rect, text, font, color, layout=None):
+def draw_vertical_text(painter, rect, text, font, color, layout=None, offset_y=0):
     """Paint plain text, aligned to rect's right edge; return its layout."""
     rect = QRectF(rect)
     layout = layout or VerticalLayout(text, font, rect.height())
     painter.save()
     painter.setClipRect(rect, Qt.IntersectClip)
-    painter.translate(rect.right() - layout.width, rect.top())
+    painter.translate(rect.right() - layout.width, rect.top() - offset_y)
     for glyph in layout.glyphs_in_rect(painter.clipBoundingRect()):
         _draw_glyph(painter, glyph, font, color)
     painter.restore()
@@ -329,13 +329,13 @@ class VerticalEditor(QWidget):
     def needed_height(self):
         return self._layout().height
 
-    def set_content_view(self, content_rect, viewport_rect):
+    def set_content_view(self, content_rect, viewport_rect, offset_y=0):
         """Show a clipped part of a field without allocating a content-sized widget."""
         visible = content_rect.intersected(viewport_rect)
         if visible.isEmpty():
             visible = QRect(0, 0, 0, 0)
         self._content_width = content_rect.width()
-        self._content_offset = content_rect.topLeft() - visible.topLeft()
+        self._content_offset = content_rect.topLeft() - visible.topLeft() - QPoint(0, offset_y)
         self.setGeometry(visible)
         self.update()
         self._update_input_method()

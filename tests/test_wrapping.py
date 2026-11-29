@@ -70,7 +70,8 @@ class WrappingTests(unittest.TestCase):
         self.assertLess(view.title_edit._layout().columns, old_columns)
         self.window.set_wrap_lines(False)
         self.assertEqual(self.window.view.title_edit._layout().columns, 1)
-        self.assertGreater(self.window.view.verticalScrollBar().maximum(), 0)
+        self.assertGreater(self.window.view.item_scroll_maximum(), 0)
+        self.assertEqual(self.window.view.verticalScrollBar().maximum(), 0)
 
     def test_horizontal_title_note_resize_and_native_caret_navigation(self):
         self.window.set_wrap_lines(True)

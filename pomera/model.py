@@ -382,6 +382,32 @@ class Outline:
         self.selected_id = target if target in self.nodes else self.roots[0]
         return self.selected_id
 
+    def merge_empty_parent(self, node_id: str) -> Optional[Tuple[str, int]]:
+        """Reverse Enter at text start by filling its now-empty parent.
+
+        Only the first child of an empty-text parent is eligible. Splice the
+        child's descendants into its place, retaining other children, notes
+        and the parent's identity. A zoom root never crosses its boundary.
+        """
+        node = self.nodes[node_id]
+        if node_id == self.focus_id or node.parent is None:
+            return None
+        parent = self.nodes[node.parent]
+        if parent.text or not parent.children or parent.children[0] != node_id:
+            return None
+        self._record()
+        parent.text = node.text
+        if node.note:
+            parent.note += ("\n" if parent.note else "") + node.note
+        for child_id in node.children:
+            self.nodes[child_id].parent = parent.id
+        parent.children[0:1] = node.children
+        parent.completed = parent.completed or node.completed
+        parent.collapsed = False
+        del self.nodes[node_id]
+        self.selected_id = parent.id
+        return parent.id, 0
+
     def merge_previous(self, node_id: str) -> Optional[Tuple[str, int]]:
         """Join a previous sibling; preserve both notes and every descendant.
 

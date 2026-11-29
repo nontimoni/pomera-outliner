@@ -79,8 +79,15 @@ class FullscreenTests(unittest.TestCase):
         self.window.showNormal()
         self.app.processEvents()
         for widget in (self.window.menuBar(), self.window.toolbar,
-                       self.window.tab_strip, self.window.footer):
+                       self.window.tab_strip):
             self.assertTrue(widget.isVisible())
+        for mode in ("horizontal", "vertical"):
+            self.window.set_writing_mode(mode)
+            self.window.set_sentence_nesting(True)
+            self.window.update_status()
+            for widget in (self.window.footer, self.window.status,
+                           self.window.sentence_button, self.window.hint):
+                self.assertFalse(widget.isVisible())
         self.assertFalse(self.window.canvas_tools.isVisible())
         self.assertEqual(self.window.view.horizontalScrollBarPolicy(), Qt.ScrollBarAsNeeded)
         self.assertEqual(self.window.view.verticalScrollBarPolicy(), Qt.ScrollBarAsNeeded)
@@ -257,17 +264,21 @@ class FullscreenTests(unittest.TestCase):
         self.assertIs(self.app.focusWidget(), self.window.view)
 
     def test_autosave_failure_is_visible_with_status_hidden_and_keeps_text(self):
-        self.window.showFullScreen()
-        self.app.processEvents()
-        self.window.view.title_edit.insert("保存したい文章")
-        expected = self.outline.nodes[self.first].text
-        with patch.object(self.store, "save", side_effect=OSError("disk full")):
-            self.assertFalse(self.window.save())
-            self.errors.assert_called_once()
-            self.assertTrue(self.window.dirty)
-            self.assertEqual(self.outline.nodes[self.first].text, expected)
-        self.assertTrue(self.window.save())
-        self.assertEqual(self.store.load().nodes[self.first].text, expected)
+        for fullscreen in (False, True):
+            with self.subTest(fullscreen=fullscreen):
+                self.window.showFullScreen() if fullscreen else self.window.showNormal()
+                self.app.processEvents()
+                self.errors.reset_mock()
+                self.window.view.title_edit.insert("保存したい文章")
+                expected = self.outline.nodes[self.first].text
+                with patch.object(self.store, "save", side_effect=OSError("disk full")):
+                    self.assertFalse(self.window.save())
+                    self.assertFalse(self.window.save())
+                    self.errors.assert_called_once()
+                    self.assertTrue(self.window.dirty)
+                    self.assertEqual(self.outline.nodes[self.first].text, expected)
+                self.assertTrue(self.window.save())
+                self.assertEqual(self.store.load().nodes[self.first].text, expected)
 
 
 if __name__ == "__main__":

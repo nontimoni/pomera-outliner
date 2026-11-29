@@ -1,0 +1,194 @@
+"""Temporary X11 writing focus, without changing desktop configuration.
+
+Use the native QWindow grab, not QWidget.grabKeyboard: native events still
+pass through Qt's normal focused-widget and input-method routing. Qt manages
+its own popup grabs. X11 drops the grab when our connection/window disappears,
+so a crash cannot leave persistent desktop shortcuts disabled.
+
+Primary references:
+https://doc.qt.io/archives/qt-5.15/qwindow.html#setKeyboardGrabEnabled
+https://github.com/qt/qtbase/blob/5.15/src/plugins/platforms/xcb/qxcbwindow.cpp
+https://github.com/xfce-mirror/xfwm4/blob/master/src/stacking.c
+"""
+import sys
+
+from PyQt5.QtCore import QEvent, QObject, Qt, QTimer, pyqtSignal
+from PyQt5.QtWidgets import QApplication, QWidget
+
+
+class LinuxDesktopController(QObject):
+    failed = pyqtSignal(str)
+
+    def __init__(self, window, *, platform=None, qt_platform=None):
+        super().__init__(window)
+        self.window = window
+        self.application = QApplication.instance()
+        self.supported = ((sys.platform if platform is None else platform).startswith("linux")
+                          and (self.application.platformName() if qt_platform is None
+                               else qt_platform) == "xcb")
+        self._closed = False
+        self._enabled = True
+        self._suspended = False
+        self._left_after_release = False
+        self._held = None
+        self._above_handle = None
+        self._above_before = False
+        self._reported_failure = False
+        self._fullscreen_override = None
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.refresh)
+        if self.supported:
+            self.application.installEventFilter(self)
+            self.application.aboutToQuit.connect(self.close)
+            self._queue_refresh()
+
+    def _owns(self, widget):
+        if not isinstance(widget, QWidget):
+            return False
+        while widget is not None:
+            if widget is self.window:
+                return True
+            widget = widget.parentWidget()
+        return False
+
+    def _queue_refresh(self):
+        if self.supported and not self._closed:
+            self.timer.start(0)
+
+    def _handle_for(self, widget):
+        return widget.window().windowHandle()
+
+    def _drop_grab(self):
+        handle, self._held = self._held, None
+        if handle is not None:
+            try:
+                handle.setKeyboardGrabEnabled(False)
+            except RuntimeError:
+                # Destroying the native window also releases the X11 grab.
+                pass
+
+    def _restore_above(self):
+        handle, self._above_handle = self._above_handle, None
+        if handle is not None:
+            try:
+                # Restore only our own added hint. No desktop/panel settings
+                # are changed, and an originally-topmost window stays so.
+                if not self._above_before:
+                    handle.setFlag(Qt.WindowStaysOnTopHint, False)
+            except RuntimeError:
+                pass
+
+    def _set_fullscreen_above(self, enabled):
+        handle = self._handle_for(self.window) if enabled else None
+        if handle is self._above_handle:
+            return
+        self._restore_above()
+        if handle is not None:
+            self._above_before = bool(handle.flags() & Qt.WindowStaysOnTopHint)
+            self._above_handle = handle
+            if not self._above_before:
+                handle.setFlag(Qt.WindowStaysOnTopHint, True)
+            handle.raise_()
+
+    def refresh(self):
+        if not self.supported or self._closed:
+            return
+        active = self.application.activeWindow()
+        popup = self.application.activePopupWidget()
+        modal = self.application.activeModalWidget()
+        owns_popup = self._owns(popup)
+        owns_active = self._owns(active) or owns_popup or self._owns(modal)
+        visible = self.window.isVisible() and not self.window.isMinimized()
+        if (not self._enabled or self._suspended or not visible or not owns_active
+                or self.application.applicationState() != Qt.ApplicationActive):
+            self._drop_grab()
+            self._restore_above()
+            return
+        fullscreen = (self.window.isFullScreen() if self._fullscreen_override is None
+                      else self._fullscreen_override)
+        self._set_fullscreen_above(fullscreen)
+        if owns_popup:
+            # QMenu/QComboBox have already replaced the native grab. Ungrabbing
+            # here would release *their* grab on the same X connection. Forget
+            # ours and let Qt restore normal delivery when the popup closes.
+            self._held = None
+            return
+        target = modal if self._owns(modal) else active
+        handle = self._handle_for(target)
+        if handle is None or handle is self._held:
+            return
+        try:
+            acquired = handle.setKeyboardGrabEnabled(True)
+        except RuntimeError:
+            acquired = False
+        if acquired:
+            # Replacing an active grab on our own X connection is atomic.
+            self._held = handle
+            self._reported_failure = False
+        else:
+            self._drop_grab()
+            if not self._reported_failure:
+                self._reported_failure = True
+                self.failed.emit("Linux側のショートカットを一時停止できませんでした。"
+                                 "本文の編集は続けられます。")
+
+    def set_active(self, active):
+        self._enabled = bool(active)
+        if active:
+            self._suspended = False
+            self._left_after_release = False
+        self.refresh()
+
+    def set_fullscreen(self, fullscreen):
+        self._fullscreen_override = bool(fullscreen)
+        self.refresh()
+
+    def release(self):
+        """Allow an explicit terminal/desktop handoff until we return to it."""
+        self._suspended = True
+        self._left_after_release = False
+        self._drop_grab()
+        self._restore_above()
+
+    def eventFilter(self, watched, event):
+        if self._closed or not self.supported:
+            return False
+        kind = event.type()
+        if kind == QEvent.ApplicationDeactivate:
+            self._drop_grab()
+            self._restore_above()
+            if self._suspended:
+                self._left_after_release = True
+        if self._owns(watched):
+            if kind in (QEvent.WindowDeactivate, QEvent.Hide) and watched is self.window:
+                if self._suspended:
+                    self._left_after_release = True
+            elif kind == QEvent.WindowActivate and watched is self.window:
+                if self._suspended and self._left_after_release:
+                    self._suspended = False
+                    self._left_after_release = False
+            if kind == QEvent.WindowStateChange and watched is self.window:
+                self._fullscreen_override = None
+            if kind in (QEvent.WindowActivate, QEvent.WindowDeactivate, QEvent.Show,
+                        QEvent.Hide, QEvent.FocusIn, QEvent.FocusOut,
+                        QEvent.WindowStateChange, QEvent.WinIdChange):
+                self._queue_refresh()
+        elif kind in (QEvent.ApplicationActivate, QEvent.ApplicationStateChange):
+            self._queue_refresh()
+        # Never consume/rewrite text, IME, menu or editor shortcut events.
+        return False
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        self.timer.stop()
+        self._drop_grab()
+        self._restore_above()
+        if self.supported:
+            self.application.removeEventFilter(self)
+            try:
+                self.application.aboutToQuit.disconnect(self.close)
+            except (TypeError, RuntimeError):
+                pass

@@ -5,11 +5,12 @@ Qt provides text selection, clipboard integration and platform input methods.
 """
 import bisect
 import html
+import shutil
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-from PyQt5.QtCore import Qt, QEvent, QRect, QSettings, QTimer
+from PyQt5.QtCore import Qt, QEvent, QProcess, QRect, QSettings, QTimer
 from PyQt5.QtGui import QColor, QContextMenuEvent, QFont, QFontMetrics, QPainter, QPolygon, QKeySequence, QPalette
 from PyQt5.QtCore import QPoint
 from PyQt5.QtWidgets import (
@@ -98,6 +99,7 @@ class OutlineView(QAbstractScrollArea):
         self.title_edit.textEdited.connect(lambda text: self.edited("text", text))
         self.note_edit.textChanged.connect(lambda: self.edited("note", self.note_edit.toPlainText()))
         self.title_edit.cursorPositionChanged.connect(self.ensure_caret)
+        self.note_edit.cursorPositionChanged.connect(self.ensure_caret)
         self.rebuild()
 
     def create_editors(self):
@@ -175,9 +177,26 @@ class OutlineView(QAbstractScrollArea):
         self.verticalScrollBar().setRange(0, max(0, self.offsets[-1] + 48 - self.viewport().height()))
         self.horizontalScrollBar().setPageStep(self.viewport().width())
         self.horizontalScrollBar().setSingleStep(self.indent)
-        self.horizontalScrollBar().setRange(0, max(0, max(self.widths, default=0) + 24 - self.viewport().width()))
+        margin = max(1, self.viewport().width() - self.indent)
+        maximum = max(0, max(self.widths, default=0) + 24 - self.viewport().width()) + margin
+        self.horizontalScrollBar().setRange(-margin, maximum)
         self.position_editor()
         self.viewport().update()
+
+    def set_vertical_pan_range(self, content_bottom):
+        # Empty items and the first/last item can still move the page. The
+        # extra space is viewport-sized, never stored as blank outline nodes.
+        margin = max(1, self.viewport().height() - self.title_height)
+        maximum = max(0, content_bottom - self.viewport().height()) + margin
+        self.verticalScrollBar().setRange(-margin, maximum)
+
+    def pan_vertical(self, direction):
+        bar = self.verticalScrollBar()
+        bar.setValue(bar.value() + direction * max(1, bar.singleStep()))
+
+    def pan_horizontal(self, direction):
+        bar = self.horizontalScrollBar()
+        bar.setValue(bar.value() + direction * max(1, bar.singleStep()))
 
     def begin_edit(self, node_id, field="text", cursor=None):
         if node_id not in self.row_lookup:
@@ -238,17 +257,30 @@ class OutlineView(QAbstractScrollArea):
         self.note_edit.setGeometry(x, y + self.title_height, width, self.node_height(self.edit_id) - self.title_height)
 
     def ensure_caret(self, *_):
-        if self.loading or self.edit_id not in self.row_lookup or self.edit_field != "text":
+        if self.loading or self.edit_id not in self.row_lookup:
             return
         row = self.row_lookup[self.edit_id]
-        text = self.title_edit.text()
-        cursor = python_position(text, self.title_edit.cursorPosition())
-        x = 48 + self.rows[row][1] * self.indent + self.metrics.horizontalAdvance(text[:cursor])
+        if self.edit_field == "text":
+            text = self.title_edit.text()
+            cursor = python_position(text, self.title_edit.cursorPosition())
+            x = 48 + self.rows[row][1] * self.indent + self.metrics.horizontalAdvance(text[:cursor])
+            top = self.offsets[row] + 3
+            bottom = top + self.title_height - 6
+        else:
+            caret = self.note_edit.cursorRect().translated(self.note_edit.pos())
+            x = caret.x() + self.horizontalScrollBar().value()
+            top = caret.top() + self.verticalScrollBar().value()
+            bottom = caret.bottom() + self.verticalScrollBar().value()
         bar = self.horizontalScrollBar()
         if x > bar.value() + self.viewport().width() - 40:
             bar.setValue(x - self.viewport().width() + 40)
         elif x < bar.value() + 24:
             bar.setValue(max(0, x - 24))
+        vertical = self.verticalScrollBar()
+        if top < vertical.value() + 12:
+            vertical.setValue(top - 12)
+        elif bottom > vertical.value() + self.viewport().height() - 12:
+            vertical.setValue(bottom - self.viewport().height() + 12)
 
     def edited(self, field, text):
         if self.loading or self.edit_id not in self.outline.nodes:
@@ -450,6 +482,19 @@ class OutlineView(QAbstractScrollArea):
             self.window.mutate(lambda: self.outline.set_collapsed(node_id, key == Qt.Key_Up), node_id)
         elif key in (Qt.Key_Period, Qt.Key_Comma) and ((sys.platform == "darwin" and primary) or (sys.platform != "darwin" and alt)):
             self.window.zoom(node_id if key == Qt.Key_Period else self.outline.nodes[self.outline.focus_id].parent if self.outline.focus_id else None)
+        elif key in (Qt.Key_Left, Qt.Key_Right) and mods == Qt.NoModifier:
+            direction = -1 if key == Qt.Key_Left else 1
+            if editor is self.title_edit:
+                selected = editor.hasSelectedText()
+                text, position = editor.text(), editor.cursorPosition()
+            else:
+                cursor = editor.textCursor()
+                selected = cursor.hasSelection()
+                text, position = editor.toPlainText(), cursor.position()
+            edge = 0 if direction < 0 else utf16_position(text, len(text))
+            if selected or position != edge:
+                return False
+            self.pan_horizontal(direction)
         elif key in (Qt.Key_Up, Qt.Key_Down) and mods == Qt.NoModifier and editor is self.title_edit:
             row = self.row_lookup[node_id] + (-1 if key == Qt.Key_Up else 1)
             if 0 <= row < len(self.rows):
@@ -716,10 +761,27 @@ class MainWindow(QMainWindow):
         view_menu.addAction(reset_font)
         view_menu.addAction("全画面（本文のみ）", self.toggle_fullscreen)
         view_menu.addAction("スリープ設定…", self.show_sleep_settings)
+        self.brightness_actions = []
+        for label, keys, delta in (("画面を明るくする（約10%）", "Ctrl+Alt+Up", 10),
+                                   ("画面を暗くする（約10%）", "Ctrl+Alt+Down", -10)):
+            action = QAction(label, self)
+            action.setShortcut(QKeySequence(keys))
+            action.triggered.connect(lambda checked=False, delta=delta: self.change_brightness(delta))
+            action.setVisible(sys.platform.startswith("linux"))
+            action.setEnabled(sys.platform.startswith("linux"))
+            view_menu.addAction(action)
+            self.brightness_actions.append(action)
         view_menu.addSeparator()
         view_menu.addAction("すべての項目へ戻る", lambda: self.zoom(None))
         view_menu.addAction("親へ戻る", self.zoom_parent)
-        self._create_command_menu((file_menu, edit_menu, view_menu))
+        linux_menu = QMenu("Linux", self)
+        self.linux_terminal_action = linux_menu.addAction("端末を開く", self.open_linux_terminal)
+        self.linux_desktop_action = linux_menu.addAction("デスクトップへ", self.open_linux_desktop)
+        linux = sys.platform.startswith("linux")
+        for action in (self.linux_terminal_action, self.linux_desktop_action):
+            action.setVisible(linux)
+        self._create_command_menu((file_menu, edit_menu, view_menu, linux_menu) if linux
+                                  else (file_menu, edit_menu, view_menu))
         # Menu-only shortcuts are disabled when the menu bar is hidden.
         # Associate them with the window too, so saving and tab navigation
         # remain available in the writing-only fullscreen view.
@@ -741,6 +803,62 @@ class MainWindow(QMainWindow):
         from .power import IdleSleepController
         self.sleep_controller = IdleSleepController(self, self._prepare_for_sleep)
         self.sleep_controller.failed.connect(self._sleep_failed)
+        from .brightness import BrightnessController
+        self.brightness_controller = BrightnessController(self)
+        self._last_brightness_error = None
+        self.brightness_controller.failed.connect(self._brightness_failed)
+        self.brightness_controller.changed.connect(self._brightness_changed)
+        from .linux_desktop import LinuxDesktopController
+        self.desktop_controller = LinuxDesktopController(self)
+        self.desktop_controller.failed.connect(self._desktop_failed)
+
+    def change_brightness(self, delta):
+        if not self.view.composing:
+            self.brightness_controller.change(delta)
+
+    def _brightness_changed(self, percent):
+        self._last_brightness_error = None
+
+    def _brightness_failed(self, message):
+        if message != self._last_brightness_error:
+            self._last_brightness_error = message
+            QMessageBox.warning(self, "画面の明るさを変更できません", message)
+
+    def _desktop_failed(self, message):
+        QMessageBox.warning(self, "Linux画面の制御を確認してください", message)
+
+    def _prepare_linux_escape(self):
+        if not sys.platform.startswith("linux"):
+            return False
+        if not self._finish_input_for_file_action():
+            return False
+        return not self.dirty or self.save(show_error=True)
+
+    def open_linux_terminal(self):
+        if not self._prepare_linux_escape():
+            return False
+        terminal = shutil.which("xfce4-terminal")
+        if not terminal:
+            QMessageBox.warning(self, "端末を開けません", "xfce4-terminal が見つかりません。")
+            return False
+        self.desktop_controller.release()
+        result = QProcess.startDetached(terminal, [], str(self.workspace.directory))
+        started = result[0] if isinstance(result, tuple) else result
+        if not started:
+            self.desktop_controller.set_active(True)
+            QMessageBox.warning(self, "端末を開けません", "Linuxの端末を起動できませんでした。")
+            return False
+        self.command_menu.close()
+        self.showMinimized()
+        return True
+
+    def open_linux_desktop(self):
+        if not self._prepare_linux_escape():
+            return False
+        self.desktop_controller.release()
+        self.command_menu.close()
+        self.showMinimized()
+        return True
 
     def _check_relaunch_available(self, update):
         directory = Path(__file__).resolve().parent.parent
@@ -1529,6 +1647,8 @@ class MainWindow(QMainWindow):
                 return
         self.sync_controller.close()
         self.sleep_controller.close()
+        self.brightness_controller.close()
+        self.desktop_controller.close()
         self.workspace.close()
         self.command_menu.close()
         self.menu_key.close()

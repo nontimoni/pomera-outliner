@@ -23,7 +23,6 @@ class VerticalOutlineView(OutlineView):
         self.note_edit.setPlaceholderText("ノートを書く…")
         self.title_edit.layoutChanged.connect(self.editor_layout_changed)
         self.note_edit.layoutChanged.connect(self.editor_layout_changed)
-        self.note_edit.cursorPositionChanged.connect(self.ensure_caret)
 
     def node_width(self, node_id, depth):
         node = self.outline.nodes[node_id]
@@ -82,7 +81,7 @@ class VerticalOutlineView(OutlineView):
             has_note = self.outline.nodes[node_id].note or (node_id == self.edit_id and self.edit_field == "note")
             height = max(title_height, note_height) if has_note else title_height
             content_bottom = max(content_bottom, 48 + depth * self.indent + height)
-        self.verticalScrollBar().setRange(0, max(0, content_bottom + 24 - self.viewport().height()))
+        self.set_vertical_pan_range(content_bottom + 24)
         self.position_editor()
         self.viewport().update()
 
@@ -249,6 +248,12 @@ class VerticalOutlineView(OutlineView):
         # Plain arrows belong to the vertical caret. At the outer edge, move
         # between outline items in reading order (left = next, right = previous).
         if key in (Qt.Key_Up, Qt.Key_Down, Qt.Key_Left, Qt.Key_Right) and mods in (Qt.NoModifier, Qt.ShiftModifier):
+            if mods == Qt.NoModifier and key in (Qt.Key_Up, Qt.Key_Down) and not editor.hasSelectedText():
+                direction = -1 if key == Qt.Key_Up else 1
+                edge = 0 if direction < 0 else utf16_position(editor.text(), len(editor.text()))
+                if editor.cursorPosition() == edge:
+                    self.pan_vertical(direction)
+                    return True
             if mods == Qt.NoModifier and editor is self.title_edit and key in (Qt.Key_Left, Qt.Key_Right):
                 layout = editor._layout()
                 column, _ = layout.position_location(editor.cursorPosition())

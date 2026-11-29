@@ -39,7 +39,7 @@ def _is_canvas_store(store):
     return store.path.name == "root.md"
 
 
-def _fresh_document(kind, appearance=None, sentence_nesting=False):
+def _fresh_document(kind, appearance=None):
     if kind == "thinkdraw":
         from .canvas_model import CanvasDocument
         document = CanvasDocument()
@@ -51,9 +51,6 @@ def _fresh_document(kind, appearance=None, sentence_nesting=False):
         raise ValueError("不明な原稿の種類です。")
     document = Outline()
     document.appearance = deepcopy(appearance)
-    if type(sentence_nesting) is not bool:
-        raise TypeError("sentence_nesting must be boolean")
-    document.sentence_nesting = sentence_nesting
     return document
 
 
@@ -208,6 +205,47 @@ class DocumentSession:
         if self.workspace is not None:
             self.workspace._validate_save_target(self, target)
 
+    def save_named(self, document, target):
+        """Give a draft a public name without replacing its model or undo history."""
+        target = document_path(target)
+        self._validate_save_target(target)
+        same_current = self._same_file(target, self.store.path)
+        canvas = _is_canvas_store(self.store)
+        if canvas != (target.name == "root.md"):
+            raise ValueError("原稿と同じ種類の保存先を指定してください。")
+        if canvas and not same_current:
+            source_dir, target_dir = self.store.path.parent.resolve(), target.parent
+            if target_dir.exists():
+                raise ValueError("既存のフォルダーには保存できません。新しい名前を指定してください。")
+            if source_dir in target_dir.parents or target_dir in source_dir.parents:
+                raise ValueError("元のThinkDrawフォルダーと重ならない保存先を指定してください。")
+        (target.parent.parent if canvas else target.parent).mkdir(parents=True, exist_ok=True)
+        new_lock = None
+        adopted = False
+        try:
+            if not (same_current and self.lock is not None and self.lock.isLocked()):
+                new_lock = self._acquire_lock(target)
+            # Keep the recovery draft current if naming or the restart pointer fails.
+            self.store.save(document)
+            new_store = self.store if same_current else store_for_path(target)
+            if not same_current:
+                if canvas:
+                    self.store.copy_to(target, document)
+                else:
+                    new_store.save(document)
+            self._write_pointer(target)
+            old_lock = self.lock
+            self.store = new_store
+            if new_lock is not None:
+                self.lock = new_lock
+                if old_lock is not None:
+                    old_lock.unlock()
+            adopted = True
+            return new_store
+        finally:
+            if new_lock is not None and not adopted:
+                new_lock.unlock()
+
     def save_as(self, outline, target):
         """Save a named copy, then atomically move this session to a blank draft.
 
@@ -236,7 +274,7 @@ class DocumentSession:
                     break
             draft_lock = self._acquire_lock(draft_path)
             draft_store = AtomicStore(draft_path)
-            fresh = _fresh_document("outline", outline.appearance, outline.sentence_nesting)
+            fresh = _fresh_document("outline", outline.appearance)
             draft_store.save(fresh)
             AtomicStore(target).save(outline)
             try:
@@ -495,8 +533,8 @@ class WorkspaceSession:
         self.active_index = len(self.sessions) - 1
         return self.active_index, outline, session
 
-    def new_document(self, appearance=None, kind="outline", sentence_nesting=False):
-        document = _fresh_document(kind, appearance, sentence_nesting)
+    def new_document(self, appearance=None, kind="outline"):
+        document = _fresh_document(kind, appearance)
         path = _new_draft_path(self.directory, kind)
         lock = DocumentSession._acquire_lock(path)
         session = DocumentSession(self.directory, store_for_path(path), lock)

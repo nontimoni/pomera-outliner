@@ -34,7 +34,6 @@ class Outline:
         # None marks legacy/new documents whose display preferences have not
         # yet been initialized by the editor. Preferences travel with the file.
         self.appearance: Optional[dict] = None
-        self.sentence_nesting = False
         self._undo: List[dict] = []
         self._redo: List[dict] = []
         self._edit_key = None
@@ -60,8 +59,6 @@ class Outline:
         }
         if self.appearance is not None:
             data["appearance"] = dict(self.appearance)
-        if self.sentence_nesting:
-            data["sentence_nesting"] = True
         return data
 
     @classmethod
@@ -73,9 +70,8 @@ class Outline:
             invalid("document must be an object")
         if type(data.get("version")) is not int or data["version"] != 1:
             invalid("unsupported format version")
-        sentence_nesting = data.get("sentence_nesting", False)
-        if type(sentence_nesting) is not bool:
-            invalid("sentence_nesting must be boolean")
+        # Older documents may carry sentence_nesting; the retired input mode
+        # is ignored while all existing manuscript nodes remain unchanged.
         appearance = data.get("appearance")
         if "appearance" in data:
             if not isinstance(appearance, dict):
@@ -154,7 +150,6 @@ class Outline:
         outline.focus_id = focus
         outline.selected_id = selected
         outline.appearance = appearance
-        outline.sentence_nesting = sentence_nesting
         outline._undo = []
         outline._redo = []
         outline._edit_key = None
@@ -194,7 +189,7 @@ class Outline:
         self.roots = restored.roots
         self.focus_id = restored.focus_id
         self.selected_id = restored.selected_id
-        # Undo/redo changes manuscript editing, not display or input settings.
+        # Undo/redo changes manuscript editing, not display settings.
         self.boundary()
 
     def undo(self) -> bool:

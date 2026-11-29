@@ -13,12 +13,13 @@ from PyQt5.QtCore import Qt, QEvent, QRect, QSettings, QTimer
 from PyQt5.QtGui import QColor, QContextMenuEvent, QFont, QFontMetrics, QPainter, QPolygon, QKeySequence, QPalette
 from PyQt5.QtCore import QPoint
 from PyQt5.QtWidgets import (
-    QAbstractScrollArea, QAction, QActionGroup, QApplication, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
+    QAbstractScrollArea, QAction, QActionGroup, QApplication, QHBoxLayout, QLabel, QLineEdit,
     QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSizePolicy, QSpinBox, QStackedWidget, QStyleFactory, QTabBar, QVBoxLayout, QWidget,
 )
 
 from .session import DocumentSession, WorkspaceSession, SaveAsTransitionError, default_save_name
 from .menu_key import BareMenuKey
+from .file_dialog import AppFileDialog as QFileDialog
 
 
 INDENT = 28
@@ -75,7 +76,6 @@ class OutlineView(QAbstractScrollArea):
         self.edit_field = "text"
         self.composing = False
         self.loading = False
-        self._sentence_pending = None
         self.font_body = QFont(QApplication.font())
         self.font_body.setPointSize(window.font_size)
         self.font_note = QFont(self.font_body)
@@ -182,7 +182,6 @@ class OutlineView(QAbstractScrollArea):
     def begin_edit(self, node_id, field="text", cursor=None):
         if node_id not in self.row_lookup:
             return
-        self._sentence_pending = None
         selection_changed = self.outline.selected_id != node_id
         if self.edit_id != node_id or self.edit_field != field:
             self.outline.boundary()
@@ -386,69 +385,15 @@ class OutlineView(QAbstractScrollArea):
     def eventFilter(self, editor, event):
         if event.type() == QEvent.InputMethod:
             self.composing = bool(event.preeditString())
-            if editor is self.title_edit and self.outline.sentence_nesting and not self.loading:
-                return self.sentence_input(editor, event, event.commitString(), ime=True)
-            self._sentence_pending = None
         if event.type() == QEvent.FocusOut:
             self.outline.boundary()
         if event.type() == QEvent.KeyPress:
             if self.composing:
                 return False
-            if (editor is self.title_edit and self.outline.sentence_nesting
-                    and event.text() == "。"
-                    and not event.modifiers() & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)):
-                return self.sentence_input(editor, event, event.text())
             if self.handle_key(event, editor):
                 event.accept()
                 return True
         return super().eventFilter(editor, event)
-
-    def sentence_input(self, editor, event, committed, ime=False):
-        """Let Qt finish its input transaction before changing outline structure."""
-        node_id = self.edit_id
-        before = editor.text()
-        pending = list(self._sentence_pending[1]) if self._sentence_pending and self._sentence_pending[0] == node_id else []
-        if ime:
-            editor.inputMethodEvent(event)
-        else:
-            editor.keyPressEvent(event)
-        after = editor.text()
-        end = python_position(after, editor.cursorPosition())
-        start = end - len(committed)
-        removed = len(before) + len(committed) - len(after)
-        exact_insert = (0 <= start <= end and 0 <= removed <= len(before) - start
-                        and before[:start] + committed + before[start + removed:] == after)
-        if exact_insert:
-            old_end = start + removed
-            new_end = end
-        else:
-            # Cursor attributes or platform normalization can change the native
-            # insertion range. Remap pending boundaries using the actual edit.
-            start = 0
-            while start < min(len(before), len(after)) and before[start] == after[start]:
-                start += 1
-            old_end, new_end = len(before), len(after)
-            while old_end > start and new_end > start and before[old_end - 1] == after[new_end - 1]:
-                old_end -= 1
-                new_end -= 1
-        delta = new_end - old_end
-        pending = [position if position <= start else position + delta
-                   for position in pending if position <= start or position > old_end]
-        if committed:
-            pending.extend(index + 1 for index in range(start, new_end) if after[index] == "。")
-        self._sentence_pending = (node_id, sorted(set(pending)))
-        if not self.composing:
-            self._sentence_pending = None
-            positions = sorted({position for position in pending if 0 < position <= len(after) and after[position - 1] == "。"})
-            if positions:
-                offset = 0
-                for position in positions:
-                    node_id = self.outline.split_to_child(node_id, position - offset)
-                    offset = position
-                self.rebuild(node_id, cursor=max(0, end - offset))
-                self.window.changed()
-        event.accept()
-        return True
 
     def handle_key(self, event, editor):
         key, mods = event.key(), event.modifiers()
@@ -463,7 +408,7 @@ class OutlineView(QAbstractScrollArea):
         elif event.matches(QKeySequence.Redo) or (primary and key == Qt.Key_Y):
             self.window.mutate(self.outline.redo)
         elif primary and key == Qt.Key_S:
-            self.window.save_as() if shift else self.window.save(show_error=True)
+            self.window.save_as() if shift else self.window.explicit_save()
         elif key == Qt.Key_F11:
             self.window.toggle_fullscreen()
         elif key == Qt.Key_F1:
@@ -585,7 +530,7 @@ class MainWindow(QMainWindow):
         parent.clicked.connect(self.zoom_parent)
         top.addWidget(parent)
         save_button = QPushButton("上書き保存")
-        save_button.clicked.connect(lambda: self.save(show_error=True))
+        save_button.clicked.connect(self.explicit_save)
         top.addWidget(save_button)
         save_as_button = QPushButton("名前をつけて保存")
         save_as_button.clicked.connect(self.save_as)
@@ -635,11 +580,11 @@ class MainWindow(QMainWindow):
         new_button = QPushButton("＋")
         new_button.setFixedWidth(44)
         new_button.setStyleSheet("padding: 0 16px 0 4px;")
-        new_button.setToolTip("新しいタブ")
-        new_button.setAccessibleName("新しいタブ")
+        new_button.setToolTip("New")
+        new_button.setAccessibleName("New")
         new_menu = QMenu(new_button)
-        new_menu.addAction("アウトライン", lambda: self.new_document(kind="outline"))
-        new_menu.addAction("ThinkDraw キャンバス", lambda: self.new_document(kind="thinkdraw"))
+        new_menu.addAction("New Outline", lambda: self.new_document(kind="outline"))
+        new_menu.addAction("New ThinkDraw", lambda: self.new_document(kind="thinkdraw"))
         new_button.setMenu(new_menu)
         tab_row.addWidget(new_button)
         tab_row.addStretch(1)
@@ -687,13 +632,6 @@ class MainWindow(QMainWindow):
         self.status.setStyleSheet("font-size: 11px;")
         self.status.setTextFormat(Qt.PlainText)
         bottom.addWidget(self.status, 1)
-        self.sentence_button = QPushButton("句点で子項目")
-        self.sentence_button.setCheckable(True)
-        self.sentence_button.setFocusPolicy(Qt.NoFocus)
-        self.sentence_button.setAccessibleName("句点で子項目")
-        self.sentence_button.setToolTip("オンにすると、本文の「。」を確定するたびに一段深い子項目へ進みます（この原稿のみ）")
-        self.sentence_button.toggled.connect(self.set_sentence_nesting)
-        bottom.addWidget(self.sentence_button)
         self.hint = QLabel("Enter 子項目   ·   Tab 階層   ·   Shift+Enter ノート")
         self.hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.hint.setMinimumWidth(180)
@@ -701,11 +639,11 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.footer)
         self.setCentralWidget(shell)
         file_menu = self.menuBar().addMenu("ファイル(&F)")
-        new_action = QAction("新しいアウトラインタブ", self)
+        new_action = QAction("New Outline", self)
         new_action.setShortcut(QKeySequence.New)
         new_action.triggered.connect(lambda: self.new_document(kind="outline"))
         file_menu.addAction(new_action)
-        canvas_action = QAction("新しいThinkDrawタブ", self)
+        canvas_action = QAction("New ThinkDraw", self)
         canvas_action.setShortcut(QKeySequence("Ctrl+Shift+N"))
         canvas_action.triggered.connect(lambda: self.new_document(kind="thinkdraw"))
         file_menu.addAction(canvas_action)
@@ -716,7 +654,7 @@ class MainWindow(QMainWindow):
         file_menu.addAction(open_action)
         save_action = QAction("上書き保存", self)
         save_action.setShortcut(QKeySequence.Save)
-        save_action.triggered.connect(lambda: self.save(show_error=True))
+        save_action.triggered.connect(self.explicit_save)
         file_menu.addAction(save_action)
         save_as_action = QAction("名前をつけて保存…", self)
         save_as_action.setShortcut(QKeySequence.SaveAs)
@@ -742,10 +680,6 @@ class MainWindow(QMainWindow):
         edit_menu.addAction("やり直す", lambda: self.mutate(self.outline.redo))
         edit_menu.addAction("選択項目を削除", self.delete_selection)
         edit_menu.addSeparator()
-        self.sentence_action = QAction("「。」で子項目を作る", self)
-        self.sentence_action.setCheckable(True)
-        self.sentence_action.triggered.connect(self.set_sentence_nesting)
-        edit_menu.addAction(self.sentence_action)
         view_menu = self.menuBar().addMenu("表示(&V)")
         theme_menu = view_menu.addMenu("背景色")
         self.theme_group = QActionGroup(self)
@@ -928,13 +862,6 @@ class MainWindow(QMainWindow):
 
     def update_writing_controls(self):
         canvas = self.is_canvas()
-        self.sentence_button.setVisible(not canvas)
-        self.sentence_action.setEnabled(not canvas)
-        nesting = not canvas and self.outline.sentence_nesting
-        self.sentence_button.blockSignals(True)
-        self.sentence_button.setChecked(nesting)
-        self.sentence_button.blockSignals(False)
-        self.sentence_action.setChecked(nesting)
         self.writing_button.setEnabled(not canvas)
         self.writing_button.setVisible(not canvas)
         self.vertical_action.setEnabled(not canvas)
@@ -974,15 +901,6 @@ class MainWindow(QMainWindow):
             event.accept()
             return
         super().keyPressEvent(event)
-
-    def set_sentence_nesting(self, enabled):
-        if self.is_canvas() or self.outline.sentence_nesting == bool(enabled):
-            return
-        self.outline.sentence_nesting = bool(enabled)
-        self.outline.boundary()
-        self.view._sentence_pending = None
-        self.update_writing_controls()
-        self.changed()
 
     def set_writing_mode(self, mode):
         if self.is_canvas() or mode not in ("horizontal", "vertical") or mode == self.writing_mode:
@@ -1174,17 +1092,23 @@ class MainWindow(QMainWindow):
         self.status.setStyleSheet("font-size: 11px; color: " + (self.colors["error"] if self.last_error else self.colors["muted"]) + ";")
         self.setWindowTitle(("● " if self.dirty else "") + name + " — Pomera Outliner")
 
+    def is_draft_document(self, store=None, session=None):
+        store, session = store or self.store, session or self.session
+        if store.path.name == "root.md":
+            return store.path.parent.parent == session.directory / "drafts"
+        return store.path.parent == session.directory / "drafts" or store.path == session.directory / "outline.json"
+
     def document_name(self, store, session):
+        if self.is_draft_document(store, session):
+            return "New"
         controller = getattr(self, "sync_controller", None)
         if controller is not None and controller.engine is not None:
             title = controller.engine.title_for_path(store.path)
             if title:
                 return title
         if store.path.name == "root.md":
-            is_draft = store.path.parent.parent == session.directory / "drafts"
-            return "新しいキャンバス" if is_draft else store.path.parent.name
-        is_draft = store.path.parent == session.directory / "drafts" or store.path == session.directory / "outline.json"
-        return "新しい原稿" if is_draft else store.path.name
+            return store.path.parent.name
+        return store.path.name
 
     def _add_tab_close_button(self, index):
         button = QPushButton("×")
@@ -1274,8 +1198,7 @@ class MainWindow(QMainWindow):
             appearance = dict(self.outline.appearance)
             if kind == "thinkdraw":
                 appearance["writing_mode"] = "horizontal"
-            index, outline, session = self.workspace.new_document(appearance, kind=kind,
-                sentence_nesting=kind == "outline" and getattr(self.outline, "sentence_nesting", False))
+            index, outline, session = self.workspace.new_document(appearance, kind=kind)
             self._append_tab(outline, session)
             self._show_tab(index)
             return True
@@ -1334,6 +1257,7 @@ class MainWindow(QMainWindow):
         if self.is_canvas():
             finished = self.view.finish_input()
             if not finished:
+                QMessageBox.information(self, "変換を確定してください", "入力中の変換を確定してから、もう一度保存・読み込みを行ってください。")
                 self.timer.start()
             return finished
         if self.view.composing:
@@ -1345,7 +1269,18 @@ class MainWindow(QMainWindow):
         self.timer.stop()
         return True
 
+    def explicit_save(self):
+        """Name a new draft once; subsequent Ctrl+S updates that same file."""
+        if self.is_draft_document():
+            return self._save_named(start_fresh=False)
+        if not self._finish_input_for_file_action():
+            return False
+        return self.save(show_error=True)
+
     def save_as(self):
+        return self._save_named(start_fresh=True)
+
+    def _save_named(self, start_fresh):
         if not self._finish_input_for_file_action():
             return False
         try:
@@ -1377,9 +1312,15 @@ class MainWindow(QMainWindow):
                 )
                 if answer != QMessageBox.Yes:
                     return False
-            outline, store = self.session.save_as(self.outline, target)
+            if start_fresh:
+                outline, store = self.session.save_as(self.outline, target)
+                self._replace_document(outline, store)
+            else:
+                self.store = self.session.save_named(self.outline, target)
+                self.dirty = False
+                self.last_error = None
+                self._capture_tab()
             self.sync_controller.register_path(target, target.parent.name if canvas else target.name)
-            self._replace_document(outline, store)
             self.notice = (target.parent.name if canvas else target.name) + " を保存しました"
             self.update_status()
             self.status.setToolTip(str(target))
@@ -1446,6 +1387,7 @@ class MainWindow(QMainWindow):
                 self.timer.start()
                 return False
             if self.view.composing:
+                QMessageBox.information(self, "変換を確定してください", "入力中の変換を確定してから、もう一度保存してください。")
                 self.timer.start()
                 return False
         try:
@@ -1517,4 +1459,4 @@ class MainWindow(QMainWindow):
         move = "Command+Shift" if sys.platform == "darwin" else "Alt+Shift"
         zoom = "Command" if sys.platform == "darwin" else "Alt"
         root_move = "Command+Option+←" if sys.platform == "darwin" else "Alt+Shift+←"
-        QMessageBox.information(self, "キーボードで使う", f"Enter：子項目を追加・カーソル以降を子へ移す\nTab / Shift+Tab：子にする / 一段上の階層へ戻す\n{root_move}：最上位の階層へ移す\n{move}+↑↓：子孫ごと上下へ移動\n{cmd}+↑↓：折りたたみ / 展開\n{zoom}+. / ,：ズーム / 親へ戻る\nShift+Enter：ノートを書く（Escで本文へ）\n{cmd}+Enter：完了の切り替え\n{cmd}+Shift+Backspace：枝を削除\n{cmd}+Z / Shift+Z：元に戻す / やり直す\n{cmd}+S：上書き保存\n{cmd}+Shift+S：名前をつけて保存 → 空の原稿\n{cmd}+O：原稿をタブで開く\n{cmd}+N：新しいタブ　{cmd}+W：タブを閉じる\nCtrl+Tab / Ctrl+Shift+Tab：タブ切替　 F11：全画面\nメニューキー／Shift+F10：操作メニュー（矢印・Enter、Escで閉じる）\n\n丸い点：ズーム　三角：折りたたみ\n横方向は深い階層・長い行に合わせてスクロールできます。\n\n日本語の変換中は、変換操作を優先します。")
+        QMessageBox.information(self, "キーボードで使う", f"Enter：子項目を追加・カーソル以降を子へ移す\nTab / Shift+Tab：子にする / 一段上の階層へ戻す\n{root_move}：最上位の階層へ移す\n{move}+↑↓：子孫ごと上下へ移動\n{cmd}+↑↓：折りたたみ / 展開\n{zoom}+. / ,：ズーム / 親へ戻る\nShift+Enter：ノートを書く（Escで本文へ）\n{cmd}+Enter：完了の切り替え\n{cmd}+Shift+Backspace：枝を削除\n{cmd}+Z / Shift+Z：元に戻す / やり直す\n{cmd}+S：保存（Newは名前を指定、以後は上書き）\n{cmd}+Shift+S：名前をつけて保存 → 空の原稿\n{cmd}+O：原稿をタブで開く\n{cmd}+N：新しいタブ　{cmd}+W：タブを閉じる\nCtrl+Tab / Ctrl+Shift+Tab：タブ切替　 F11：全画面\nメニューキー／Shift+F10：操作メニュー（矢印・Enter、Escで閉じる）\n\n丸い点：ズーム　三角：折りたたみ\n横方向は深い階層・長い行に合わせてスクロールできます。\n\n日本語の変換中は、変換操作を優先します。")

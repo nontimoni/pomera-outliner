@@ -112,7 +112,6 @@ class VerticalOutlineView(OutlineView):
     def begin_edit(self, node_id, field="text", cursor=None):
         if node_id not in self.row_lookup:
             return
-        self._sentence_pending = None
         selection_changed = self.outline.selected_id != node_id
         if self.edit_id != node_id or self.edit_field != field:
             self.outline.boundary()

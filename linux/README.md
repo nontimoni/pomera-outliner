@@ -97,6 +97,37 @@ IBusへ接続できない場合や変数が空の場合は、実際の `~/.xinit
 
 「日本語の長文入力」「候補の移動」「Enterで変換確定しても項目が増えない」「確定後のEnterで項目が増える」「変換中のTab・矢印」「保存後の再起動」を確認してください。純正ATOKを再利用する構成ではありません。
 
+## 電源投入から執筆画面を開く
+
+手動でLinuxへのログイン、`startx`、日本語入力、アプリの保存ができているDM200向けです。設定すると、起動完了後はユーザー名・パスワードや `startx` を入力せず、前回の原稿を執筆専用の全画面で開きます。Linux自体の起動時間は残ります。SDカードは挿したまま使用します。[SD環境の作者による起動手順](https://www.ekesete.net/log/?p=9565)
+
+アプリをGitHubから更新した後、**ポメラの黒い端末で、普段のユーザーのまま**実行します。コマンド全体に `sudo` は付けません。
+
+```sh
+python3 ~/Applications/pomera-outliner/pomera/autostart.py enable
+```
+
+必要な箇所だけ `sudo` が呼ばれ、Linuxのパスワードを求められる場合があります。自動ログインするため、次回以降は本体を操作できる人がパスワードなしで原稿を開ける状態になります。[Debianの自動ログイン仕様](https://manpages.debian.org/trixie/util-linux/agetty.8.en.html)
+
+既定の保存領域は `~/Documents/pomera-outliner` です。いつも別の保存領域を使う場合は、設定時に `--state-dir /実際の保存領域` を付けてください。原稿をコピー・削除する処理はありません。
+
+設定完了の表示を確認してから原稿を保存し、再起動してください。
+
+```sh
+sudo reboot
+```
+
+アプリを閉じるとXfceのデスクトップへ戻ります。F11で通常表示へ切り替えられます。初回の自動起動後に、日本語入力と前回の原稿が戻っていることを確認してください。実機での起動完了確認は別途必要です。
+
+設定状態の表示と解除は次のコマンドです。解除後の次回起動から、従来のログインと `startx` に戻ります。
+
+```sh
+python3 ~/Applications/pomera-outliner/pomera/autostart.py status
+python3 ~/Applications/pomera-outliner/pomera/autostart.py disable
+```
+
+設定はtty1の自動ログイン、Bashのログイン時の `startx`、[Xfceのアプリ自動起動](https://docs.xfce.org/xfce/xfce4-session/preferences)に分けて追加します。既存の `.xinitrc` と日本語入力設定は保持します。現在のセッションを終了させる操作や、再起動を自動実行する操作はありません。GUIが開かない場合はCtrl+Alt+F2で別のコンソールへ切り替えてログインし、上の解除コマンドを実行できます。
+
 ## 自動起動の例
 
 手動起動・日本語入力・保存が正常に動くことを確認後、同梱の `pomera-outliner.desktop.example` を編集します。すべてのパス中にある `USER` を実際のLinuxユーザー名に置き換え、`--state-dir` の保存領域も確認してください。

@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+data/
+runtime/
+*.lock
+*.bak
+.github-update.json
+.pomera-stage-*/
+.pomera-outliner-updates/

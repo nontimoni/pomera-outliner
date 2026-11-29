@@ -13,7 +13,7 @@ try:
     from PyQt5.QtCore import QSettings, Qt
     from PyQt5.QtGui import QInputMethodEvent
     from PyQt5.QtTest import QTest
-    from PyQt5.QtWidgets import QApplication
+    from PyQt5.QtWidgets import QApplication, QDialog
     from pomera.app import MainWindow
     from pomera.power import IdleSleepController
     from pomera.session import WorkspaceSession
@@ -52,6 +52,44 @@ class PowerGuiTests(unittest.TestCase):
         self.window.sleep_controller.timer.stop()
         self.window.show()
         self.app.processEvents()
+
+    def test_resume_resets_idle_and_restores_editor_without_changing_text(self):
+        self.window.view.title_edit.insert("復帰前の原稿")
+        self.window.timer.stop()
+        before = self.window.outline.to_dict()
+        self.window.view.title_edit.clearFocus()
+        with patch.object(self.window.sleep_controller, "record_activity") as activity, \
+                patch.object(self.window, "activateWindow") as activate, \
+                patch.object(self.window, "raise_") as raise_window:
+            self.window.desktop_controller.resumed.emit()
+            self.app.processEvents()
+            activity.assert_called_once()
+            activate.assert_not_called()
+            raise_window.assert_not_called()
+        self.assertTrue(self.window.view.title_edit.hasFocus())
+        self.assertEqual(self.window.outline.to_dict(), before)
+        QTest.keyClick(self.window.view.title_edit, Qt.Key_A)
+        self.assertIn("a", self.window.view.title_edit.text())
+
+    def test_resume_does_not_move_focus_from_dialog_or_inactive_window(self):
+        dialog = QDialog(self.window)
+        for blocker in (patch.object(QApplication, "activeModalWidget", return_value=dialog),
+                        patch.object(self.window, "isActiveWindow", return_value=False)):
+            with blocker, patch.object(self.window.view, "focus_editor") as focus:
+                self.window.desktop_controller.resumed.emit()
+                self.app.processEvents()
+                focus.assert_not_called()
+        dialog.deleteLater()
+
+    def test_resume_preserves_uncommitted_japanese_input(self):
+        editor = self.window.view.title_edit
+        editor.setFocus()
+        self.app.sendEvent(editor, QInputMethodEvent("へんかん", []))
+        before = self.window.outline.to_dict()
+        self.window.desktop_controller.resumed.emit()
+        self.app.processEvents()
+        self.assertTrue(self.window.view.composing)
+        self.assertEqual(self.window.outline.to_dict(), before)
 
     def tearDown(self):
         self.window.sync_controller._pending_reloads.clear()

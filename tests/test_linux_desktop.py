@@ -5,10 +5,23 @@ from contextlib import ExitStack
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PyQt5.QtCore import QEvent, Qt
+from PyQt5.QtCore import QEvent, QObject, Qt, pyqtSignal
 from PyQt5.QtGui import QInputMethodEvent, QKeyEvent
+from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QDialog, QLineEdit, QMenu, QWidget
 from pomera.linux_desktop import LinuxDesktopController
+
+
+class FakeSuspendMonitor(QObject):
+    sleepingChanged = pyqtSignal(bool)
+
+    def __init__(self):
+        super().__init__()
+        self.available = True
+        self.closed = False
+
+    def close(self):
+        self.closed = True
 
 
 class NativeHandle:
@@ -44,7 +57,9 @@ class LinuxDesktopTests(unittest.TestCase):
         self.window.show()
         self.app.processEvents()
         self.handle = NativeHandle()
-        self.guard = LinuxDesktopController(self.window, platform="linux", qt_platform="xcb")
+        self.monitor = FakeSuspendMonitor()
+        self.guard = LinuxDesktopController(self.window, platform="linux", qt_platform="xcb",
+                                            sleep_monitor=self.monitor)
         self.guard.timer.stop()
         self.stack = ExitStack()
         self.handles = self.stack.enter_context(patch.object(self.guard, "_handle_for", return_value=self.handle))
@@ -163,6 +178,91 @@ class LinuxDesktopTests(unittest.TestCase):
             self.assertFalse(self.guard.eventFilter(editor, event))
         self.assertEqual(events[0].preeditString(), "へんかん")
 
+    def test_sleep_releases_without_window_events_and_resume_waits_for_input(self):
+        editor = QLineEdit(self.window)
+        editor.show()
+        editor.setFocus()
+        resumed = []
+        self.guard.resumed.connect(lambda: resumed.append(True))
+        self.guard.set_fullscreen(True)
+        # Neither activeWindow nor applicationState changes over this suspend.
+        self.monitor.sleepingChanged.emit(True)
+        self.guard.refresh()
+        self.assertEqual(self.handle.grabs, [True, False])
+        self.assertFalse(self.handle.flags() & Qt.WindowStaysOnTopHint)
+        QTest.keyClick(editor, Qt.Key_Shift)  # A queued key during suspend.
+        self.guard.refresh()
+        self.assertEqual(self.handle.grabs, [True, False])
+        self.monitor.sleepingChanged.emit(False)
+        self.guard.set_active(True)
+        self.guard.set_fullscreen(True)
+        self.guard.eventFilter(self.window, QEvent(QEvent.WindowActivate))
+        self.guard.refresh()
+        self.assertEqual(resumed, [True])
+        self.assertEqual(self.handle.grabs, [True, False])
+        # Synthetic messages and key repeats do not prove the OS returned input.
+        self.app.sendEvent(editor, QKeyEvent(QEvent.KeyPress, Qt.Key_A, Qt.NoModifier, ""))
+        with patch.object(QKeyEvent, "spontaneous", return_value=True):
+            self.guard.eventFilter(editor, QKeyEvent(QEvent.KeyPress, Qt.Key_A,
+                                                   Qt.NoModifier, "", True))
+        self.guard.refresh()
+        self.assertEqual(self.handle.grabs, [True, False])
+        # QTest sends a spontaneous Qt key event; the first character is retained.
+        QTest.keyClick(editor, Qt.Key_A)
+        self.guard.refresh()
+        self.assertEqual(editor.text(), "a")
+        self.assertEqual(self.handle.grabs, [True, False, True])
+
+    def test_resume_does_not_capture_input_from_an_unrelated_window(self):
+        self.guard.refresh()
+        self.monitor.sleepingChanged.emit(True)
+        self.monitor.sleepingChanged.emit(False)
+        other = QLineEdit()
+        QTest.keyClick(other, Qt.Key_A)
+        self.guard.refresh()
+        self.assertEqual(self.handle.grabs, [True, False])
+        self.assertTrue(self.guard._awaiting_input)
+        other.close()
+
+    def test_resume_preserves_explicit_desktop_handoff(self):
+        self.guard.refresh()
+        self.guard.release()
+        self.monitor.sleepingChanged.emit(True)
+        self.monitor.sleepingChanged.emit(False)
+        QTest.keyClick(self.window, Qt.Key_Shift)
+        self.guard.refresh()
+        self.assertEqual(self.handle.grabs, [True, False])
+        self.assertTrue(self.guard._suspended)
+
+    def test_sleep_closes_owned_popup_and_leaves_other_windows_alone(self):
+        self.guard.refresh()
+        menu = QMenu(self.window)
+        self.popup.return_value = menu
+        self.guard.refresh()
+        with patch.object(menu, "close") as close:
+            self.monitor.sleepingChanged.emit(True)
+            close.assert_called_once()
+        self.assertIsNone(self.guard._held)
+        other = QMenu()
+        self.popup.return_value = other
+        with patch.object(other, "close") as close:
+            self.monitor.sleepingChanged.emit(False)
+            close.assert_not_called()
+        self.popup.return_value = None
+        other.close()
+
+    def test_no_sleep_subscription_means_no_exclusive_input_or_above_hint(self):
+        self.monitor.available = False
+        self.guard.set_fullscreen(True)
+        self.assertEqual(self.handle.grabs, [])
+        self.assertEqual(self.handle.flag_changes, [])
+
+    def test_native_window_recreation_invalidates_cached_grab(self):
+        self.guard.refresh()
+        self.guard.eventFilter(self.window, QEvent(QEvent.WinIdChange))
+        self.guard.refresh()
+        self.assertEqual(self.handle.grabs, [True, False, True])
+
     def test_close_is_idempotent_and_restores_without_showing_window(self):
         self.guard.set_fullscreen(True)
         self.window.hide()
@@ -172,6 +272,9 @@ class LinuxDesktopTests(unittest.TestCase):
         self.assertEqual(self.handle.grabs, [True, False])
         self.assertFalse(self.handle.flags() & Qt.WindowStaysOnTopHint)
         self.assertFalse(self.window.isVisible())
+        self.assertTrue(self.monitor.closed)
+        self.monitor.sleepingChanged.emit(False)
+        self.assertEqual(self.handle.grabs, [True, False])
 
     def test_macos_and_wayland_do_not_touch_keyboard_or_flags(self):
         for platform, qt_platform in (("darwin", "cocoa"), ("linux", "wayland"), ("linux", "offscreen")):

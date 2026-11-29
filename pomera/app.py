@@ -808,6 +808,14 @@ class MainWindow(QMainWindow):
         from .linux_desktop import LinuxDesktopController
         self.desktop_controller = LinuxDesktopController(self)
         self.desktop_controller.failed.connect(self._desktop_failed)
+        self.desktop_controller.resumed.connect(self._resume_after_system_sleep)
+
+    def _resume_after_system_sleep(self):
+        self.sleep_controller.record_activity()
+        self.menu_key.cancel()
+        # Restore the editor only if this is still the active application.
+        # Do not activate/raise a window over a lock screen or another app.
+        QTimer.singleShot(0, self._restore_menu_focus)
 
     def change_brightness(self, delta):
         if not self.view.composing:

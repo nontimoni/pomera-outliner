@@ -18,8 +18,9 @@ from PyQt5.QtWidgets import QApplication, QWidget
 
 class LinuxDesktopController(QObject):
     failed = pyqtSignal(str)
+    resumed = pyqtSignal()
 
-    def __init__(self, window, *, platform=None, qt_platform=None):
+    def __init__(self, window, *, platform=None, qt_platform=None, sleep_monitor=None):
         super().__init__(window)
         self.window = window
         self.application = QApplication.instance()
@@ -35,10 +36,17 @@ class LinuxDesktopController(QObject):
         self._above_before = False
         self._reported_failure = False
         self._fullscreen_override = None
+        self._sleeping = False
+        self._awaiting_input = False
+        self.sleep_monitor = None
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.refresh)
         if self.supported:
+            from .power import SuspendMonitor
+            self.sleep_monitor = (sleep_monitor if sleep_monitor is not None
+                                  else SuspendMonitor(self))
+            self.sleep_monitor.sleepingChanged.connect(self._system_sleep_changed)
             self.application.installEventFilter(self)
             self.application.aboutToQuit.connect(self.close)
             self._queue_refresh()
@@ -100,7 +108,8 @@ class LinuxDesktopController(QObject):
         owns_popup = self._owns(popup)
         owns_active = self._owns(active) or owns_popup or self._owns(modal)
         visible = self.window.isVisible() and not self.window.isMinimized()
-        if (not self._enabled or self._suspended or not visible or not owns_active
+        if (not self.sleep_monitor.available or self._sleeping or self._awaiting_input
+                or not self._enabled or self._suspended or not visible or not owns_active
                 or self.application.applicationState() != Qt.ApplicationActive):
             self._drop_grab()
             self._restore_above()
@@ -133,6 +142,28 @@ class LinuxDesktopController(QObject):
                 self.failed.emit("Linux側のショートカットを一時停止できませんでした。"
                                  "本文の編集は続けられます。")
 
+    def _system_sleep_changed(self, sleeping):
+        if self._closed:
+            return
+        self._sleeping = sleeping
+        # Resume does not necessarily generate Qt WindowDeactivate/Activate.
+        # Keep native input released until an input event actually reaches us;
+        # stale activeWindow state must not grab keys away from a lock screen.
+        self._awaiting_input = True
+        self.timer.stop()
+        self._drop_grab()
+        self._restore_above()
+        # Qt popups own their own grabs. Close only our popups so those grabs
+        # cannot survive sleep either. Never close another application's UI.
+        seen = set()
+        popup = self.application.activePopupWidget()
+        while self._owns(popup) and id(popup) not in seen:
+            seen.add(id(popup))
+            popup.close()
+            popup = self.application.activePopupWidget()
+        if not sleeping:
+            self.resumed.emit()
+
     def set_active(self, active):
         self._enabled = bool(active)
         if active:
@@ -155,6 +186,12 @@ class LinuxDesktopController(QObject):
         if self._closed or not self.supported:
             return False
         kind = event.type()
+        if (self._awaiting_input and not self._sleeping and self._owns(watched)
+                and kind in (QEvent.KeyPress, QEvent.MouseButtonPress)
+                and event.spontaneous()
+                and not (kind == QEvent.KeyPress and event.isAutoRepeat())):
+            self._awaiting_input = False
+            self._queue_refresh()
         if kind == QEvent.ApplicationDeactivate:
             self._drop_grab()
             self._restore_above()
@@ -170,6 +207,9 @@ class LinuxDesktopController(QObject):
                     self._left_after_release = False
             if kind == QEvent.WindowStateChange and watched is self.window:
                 self._fullscreen_override = None
+            if kind == QEvent.WinIdChange and watched is self.window:
+                # QWindow may be the same Python object with a new native XID.
+                self._drop_grab()
             if kind in (QEvent.WindowActivate, QEvent.WindowDeactivate, QEvent.Show,
                         QEvent.Hide, QEvent.FocusIn, QEvent.FocusOut,
                         QEvent.WindowStateChange, QEvent.WinIdChange):
@@ -186,6 +226,9 @@ class LinuxDesktopController(QObject):
         self.timer.stop()
         self._drop_grab()
         self._restore_above()
+        if self.sleep_monitor is not None:
+            self.sleep_monitor.sleepingChanged.disconnect(self._system_sleep_changed)
+            self.sleep_monitor.close()
         if self.supported:
             self.application.removeEventFilter(self)
             try:

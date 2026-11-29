@@ -8,8 +8,49 @@ import shutil
 import sys
 import time
 
-from PyQt5.QtCore import QEvent, QObject, QProcess, QTimer, pyqtSignal
+from PyQt5.QtCore import QEvent, QObject, QProcess, QTimer, pyqtSignal, pyqtSlot
 from PyQt5.QtWidgets import QApplication, QWidget
+
+
+class SuspendMonitor(QObject):
+    """Observe logind, including lid-triggered sleep, without requesting power actions.
+
+    No blocking D-Bus method calls, helper processes, or polling are needed.
+    QtDBus is optional: callers must avoid exclusive input if subscription fails.
+    """
+    sleepingChanged = pyqtSignal(bool)
+    ADDRESS = ("org.freedesktop.login1", "/org/freedesktop/login1",
+               "org.freedesktop.login1.Manager", "PrepareForSleep")
+
+    def __init__(self, parent=None, *, platform=None, bus=None):
+        super().__init__(parent)
+        self.available = False
+        self._closed = False
+        self.bus = None
+        if not (sys.platform if platform is None else platform).startswith("linux"):
+            return
+        if bus is None:
+            try:
+                from PyQt5.QtDBus import QDBusConnection
+                bus = QDBusConnection.systemBus()
+            except (ImportError, RuntimeError):
+                return
+        self.bus = bus
+        self.available = bool(bus.isConnected() and bus.connect(
+            *self.ADDRESS, self._prepare_for_sleep))
+
+    @pyqtSlot(bool)
+    def _prepare_for_sleep(self, sleeping):
+        if not self._closed:
+            self.sleepingChanged.emit(sleeping)
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        if self.available:
+            self.bus.disconnect(*self.ADDRESS, self._prepare_for_sleep)
+        self.available = False
 
 
 class SystemSleepBackend(QObject):

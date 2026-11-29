@@ -16,6 +16,8 @@ from PyQt5.QtCore import Qt, QPoint, QRect, QRectF, QTextBoundaryFinder, QTimer,
 from PyQt5.QtGui import QColor, QFont, QFontMetricsF, QInputMethodEvent, QPainter, QPalette, QTextCharFormat, QTextCursor
 from PyQt5.QtWidgets import QApplication, QPlainTextEdit, QWidget
 
+from .ime import themed_preedit_event
+
 
 def utf16_length(text):
     return len(text.encode("utf-16-le")) // 2
@@ -222,6 +224,9 @@ class VerticalEditor(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setAttribute(Qt.WA_InputMethodEnabled, True)
+        # paintEvent fills every exposed pixel. Do not also paint the outline
+        # underneath this editor on each keystroke or caret blink.
+        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setCursor(Qt.IBeamCursor)
         self._engine = _TextEngine(self)
@@ -515,6 +520,8 @@ class VerticalEditor(QWidget):
             self._engine.process_key(event)
 
     def inputMethodEvent(self, event):
+        original = event
+        event = themed_preedit_event(event, self.palette())
         self.preedit = event.preeditString()
         self.composing = bool(self.preedit)
         self._preedit_attributes = event.attributes()
@@ -535,7 +542,7 @@ class VerticalEditor(QWidget):
             self._processing_input_method = False
         # Commit/cursor/preedit notifications describe one atomic IME event.
         self._text_changed()
-        event.accept()
+        original.accept()
 
     def inputMethodQuery(self, query):
         cursor = self.textCursor()
@@ -567,14 +574,18 @@ class VerticalEditor(QWidget):
         return super().inputMethodQuery(query)
 
     def _preedit_format(self, start, end):
+        result = None
         for attribute in self._preedit_attributes:
             if attribute.type == QInputMethodEvent.TextFormat and attribute.start < end and attribute.start + attribute.length > start:
                 value = attribute.value
+                if not isinstance(value, QTextCharFormat) and hasattr(value, "toCharFormat"):
+                    value = value.toCharFormat()
                 if isinstance(value, QTextCharFormat):
-                    return value
-                if hasattr(value, "toCharFormat"):
-                    return value.toCharFormat()
-        return None
+                    if result is None:
+                        result = QTextCharFormat(value)
+                    else:
+                        result.merge(value)
+        return result
 
     def paintEvent(self, event):
         painter = QPainter(self)

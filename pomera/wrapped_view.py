@@ -7,9 +7,10 @@ from PyQt5.QtGui import QColor, QFont, QPainter, QPolygon, QTextCursor, QTextDoc
 from PyQt5.QtWidgets import QPlainTextEdit
 
 from .app import OutlineView
+from .ime import ThemedPlainTextEdit
 
 
-class WrappedEditor(QPlainTextEdit):
+class WrappedEditor(ThemedPlainTextEdit):
     """QPlainTextEdit with the title editor's small QLineEdit interface."""
     textEdited = pyqtSignal(str)
     layoutChanged = pyqtSignal()

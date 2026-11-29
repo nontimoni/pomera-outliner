@@ -114,9 +114,10 @@ class VerticalOutlineView(OutlineView):
         finally:
             self._in_layout = False
 
-    def update_scrollbars(self):
+    def update_scrollbars(self, damage=None):
         previous = self._in_layout
         self._in_layout = True
+        old_view = (self.horizontalScrollBar().value(), self.verticalScrollBar().value(), self.viewport().size())
         try:
             self.horizontalScrollBar().setPageStep(self.viewport().width())
             self.horizontalScrollBar().setSingleStep(max(28, self.metrics.height() + 12))
@@ -131,7 +132,11 @@ class VerticalOutlineView(OutlineView):
             self.position_editor()
         finally:
             self._in_layout = previous
-        self.viewport().update()
+        new_view = (self.horizontalScrollBar().value(), self.verticalScrollBar().value(), self.viewport().size())
+        if damage is None or old_view != new_view:
+            self.viewport().update()
+        else:
+            self.viewport().update(damage)
 
     def field_rects(self, row):
         node_id, depth = self.rows[row]
@@ -172,7 +177,16 @@ class VerticalOutlineView(OutlineView):
             if delta:
                 for index in range(row + 1, len(self.offsets)):
                     self.offsets[index] += delta
-            self.update_scrollbars()
+            # Unchanged column widths leave every other item in place. Limit
+            # parent painting to this column, including its old/new height and
+            # decorations. Scrolling or a new column still repaints the view.
+            damage = None
+            if not delta:
+                title, note = self.field_rects(row)
+                has_note = self.outline.nodes[self.edit_id].note or self.edit_field == "note"
+                left = note.left() if has_note else title.left()
+                damage = QRect(left - 8, 0, title.right() - left + 20, self.viewport().height())
+            self.update_scrollbars(damage)
         finally:
             self._in_layout = False
         self.ensure_caret()

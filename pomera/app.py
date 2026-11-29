@@ -21,6 +21,7 @@ from PyQt5.QtWidgets import (
 
 from .session import DocumentSession, WorkspaceSession, SaveAsTransitionError, default_save_name
 from .menu_key import BareMenuKey
+from .ime import ThemedLineEdit, ThemedPlainTextEdit
 from .file_dialog import AppFileDialog as QFileDialog
 from . import __version__
 
@@ -105,13 +106,13 @@ class OutlineView(QAbstractScrollArea):
         self.rebuild()
 
     def create_editors(self):
-        self.title_edit = QLineEdit(self.viewport())
+        self.title_edit = ThemedLineEdit(self.viewport())
         self.title_edit.setMaxLength(2147483647)
         self.title_edit.setFrame(False)
         self.title_edit.setFont(self.font_body)
         self.title_edit.setTextMargins(0, 0, 0, 0)
         self.title_edit.setPlaceholderText("")
-        self.note_edit = QPlainTextEdit(self.viewport())
+        self.note_edit = ThemedPlainTextEdit(self.viewport())
         self.note_edit.setFont(self.font_note)
         self.note_edit.setFrameShape(QPlainTextEdit.NoFrame)
         self.note_edit.setLineWrapMode(QPlainTextEdit.NoWrap)

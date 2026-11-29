@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PyQt5.QtCore import QEvent, Qt
+from PyQt5.QtCore import QEvent, QObject, QRect, Qt
 from PyQt5.QtGui import QInputMethodEvent
 from PyQt5.QtTest import QSignalSpy, QTest
 from PyQt5.QtWidgets import QApplication
@@ -14,6 +14,18 @@ from PyQt5.QtWidgets import QApplication
 from pomera.app import MainWindow
 from pomera.model import Outline
 from pomera.storage import AtomicStore
+
+
+class PaintProbe(QObject):
+    def __init__(self, widget):
+        super().__init__(widget)
+        self.regions = []
+        widget.installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Paint:
+            self.regions.append(event.region())
+        return False
 
 
 class InputScrollStabilityTests(unittest.TestCase):
@@ -115,6 +127,49 @@ class InputScrollStabilityTests(unittest.TestCase):
                 self.assertEqual(len(geometries), 1, geometries)
                 self.assertEqual(geometries[0], editor.geometry().getRect())
                 self.assertEqual(positions, [editor.caret_rect().translated(editor.pos()).getRect()])
+
+    def test_stationary_typing_does_not_repaint_unrelated_columns(self):
+        node = self.window.outline.nodes[self.view.edit_id]
+        node.text, node.note = "短文", ""
+        self.view.rebuild()
+        editor = self.view.title_edit
+        editor.insert("追")  # Settle the saved -> dirty status transition first.
+        self.app.processEvents()
+        probe = PaintProbe(self.view.viewport())
+        unrelated = QRect(0, 0, 200, self.view.viewport().height())
+        for preedit in ("か", "き", "く", ""):
+            probe.regions.clear()
+            self.app.sendEvent(editor, QInputMethodEvent(preedit, []))
+            self.app.processEvents()
+            self.assertFalse(any(region.intersects(unrelated) for region in probe.regions),
+                             [region.boundingRect().getRect() for region in probe.regions])
+        probe.regions.clear()
+        editor.insert("文")
+        self.app.processEvents()
+        self.assertFalse(any(region.intersects(unrelated) for region in probe.regions))
+
+    def test_partial_paint_matches_full_paint_after_growth_scroll_and_cancel(self):
+        node = self.window.outline.nodes[self.view.edit_id]
+        node.text, node.note = "短文", "補足"
+        self.view.rebuild()
+        self.app.processEvents()
+        for field in ("text", "note"):
+            self.view.begin_edit(self.view.edit_id, field)
+            editor = self.view.title_edit if field == "text" else self.view.note_edit
+            editor._blink.stop()
+            for text in ("か", "あ" * 10, "あ" * 60, "列\n次", "短", ""):
+                with self.subTest(field=field, preedit=text):
+                    self.app.sendEvent(editor, QInputMethodEvent(text, []))
+                    self.app.processEvents()
+                    # grabWindow reads the backing store without asking the
+                    # widget to repaint (unlike QWidget.grab/render).
+                    partial = self.window.screen().grabWindow(self.window.winId()).toImage()
+                    self.assertFalse(partial.isNull())
+                    self.view.viewport().update()
+                    editor.update()
+                    self.app.processEvents()
+                    full = self.window.screen().grabWindow(self.window.winId()).toImage()
+                    self.assertEqual(partial, full)
 
 
 if __name__ == "__main__":

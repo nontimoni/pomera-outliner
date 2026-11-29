@@ -1,7 +1,7 @@
 """Coarse LCD backlight steps for Pomera's Linux environment.
 
-Prefer the image's backlight command, preserving its device checks and flock.
-The upstream LCD minimum is 41/255, not zero:
+The image's command rejects values below 41/255. Pomera's backlight uses
+the same checked sysfs device and inode lock, adding an explicit off step:
 https://github.com/ichinomoto/dm200_tools/blob/v2/rootfs_script/files/usr/local/bin/backlight
 Only /sys/class/backlight is considered by the fallback; LEDs are never used.
 """
@@ -49,12 +49,12 @@ def find_backlight(root):
     return candidates[0]
 
 
-def adjust_direct(root, delta_percent):
+def _update_direct(root, target_value):
     device = find_backlight(root)
     maximum = int((device / "max_brightness").read_text(encoding="ascii").strip())
     if not 1 <= maximum <= 2147483647:
         raise ValueError("明るさの上限が不正です。")
-    # Pomera's image uses this exact device name. Other backlights keep 10%.
+    # Keep the existing minimum lit level; off is a separate Pomera step.
     minimum = (min(POMERA_MINIMUM, maximum) if device.name == "backlight"
                else max(1, (maximum + 9) // 10))
     path = device / "brightness"
@@ -62,11 +62,29 @@ def adjust_direct(root, delta_percent):
         # Share the image's inode lock, but never block the GUI on another tool.
         fcntl.flock(locked, fcntl.LOCK_EX | fcntl.LOCK_NB)
         current = int(locked.read().strip())
-        target = stepped_value(current, maximum, delta_percent, minimum)
+        if not 0 <= current <= maximum:
+            raise ValueError("明るさの現在値が不正です。")
+        target = target_value(current, maximum, minimum, device.name == "backlight")
         if target != current:
             with path.open("w", encoding="ascii") as destination:
                 destination.write(str(target) + "\n")
     return target, maximum
+
+
+def adjust_direct(root, delta_percent):
+    def target(current, maximum, minimum, pomera):
+        # One more Down at the lowest lit level turns the LCD backlight off.
+        # Up from zero returns to the lowest visible level, never a dim 1..40.
+        if pomera and delta_percent < 0 and current <= minimum:
+            return 0
+        return stepped_value(current, maximum, delta_percent, minimum)
+    return _update_direct(root, target)
+
+
+def restore_direct(root, *, was_blank=False):
+    def target(current, maximum, minimum, pomera):
+        return max(minimum, (maximum + 1) // 2) if was_blank or current == 0 else current
+    return _update_direct(root, target)
 
 
 class BrightnessController(QObject):
@@ -86,6 +104,7 @@ class BrightnessController(QObject):
         self.process = None
         self.pending = deque()
         self._closed = False
+        self._blanked = False
         self._phase = None
         self._delta = 0
         self._target = self._maximum = 0
@@ -121,18 +140,48 @@ class BrightnessController(QObject):
         if not self.supported:
             self.failed.emit("画面の明るさ調整は、LCDバックライトを利用できるLinuxで使えます。")
             return False
-        if not self.executable:
+        if self._uses_direct():
             try:
                 value, maximum = adjust_direct(self.sysfs_root, delta_percent)
             except (OSError, ValueError) as error:
                 self.failed.emit("画面の明るさを変更できません。\n" + str(error))
                 return False
-            self.changed.emit(round(value * 100 / maximum))
+            self._publish_value(value, maximum)
             return True
         # A bounded queue preserves direction changes and endpoint clamping.
         if len(self.pending) >= MAX_PENDING:
             return False
         self.pending.append(delta_percent)
+        self._next()
+        return True
+
+    def _uses_direct(self):
+        if not self.executable:
+            return True
+        try:
+            return find_backlight(self.sysfs_root).name == "backlight"
+        except OSError:
+            return False
+
+    def _publish_value(self, value, maximum):
+        self._blanked = value == 0
+        self.changed.emit(round(value * 100 / maximum))
+
+    def restore_after_wake(self):
+        """Restore a blanked display to half brightness; leave a lit one alone."""
+        if self._closed or not self.supported:
+            return False
+        if self._uses_direct():
+            try:
+                value, maximum = restore_direct(self.sysfs_root, was_blank=self._blanked)
+            except (OSError, ValueError) as error:
+                self.failed.emit("画面の明るさを復帰できません。\n" + str(error))
+                return False
+            self._publish_value(value, maximum)
+            return True
+        # None denotes a conditional restore, serialized with brightness keys.
+        if None not in self.pending:
+            self.pending.append(None)
         self._next()
         return True
 
@@ -173,14 +222,18 @@ class BrightnessController(QObject):
         if phase == "status":
             try:
                 current, self._maximum = parse_status(output)
-                self._target = stepped_value(current, self._maximum, self._delta, POMERA_MINIMUM)
+                if self._delta is None:
+                    self._target = (max(POMERA_MINIMUM, (self._maximum + 1) // 2)
+                                    if self._blanked or current == 0 else current)
+                else:
+                    self._target = stepped_value(current, self._maximum, self._delta, POMERA_MINIMUM)
             except ValueError as error:
                 self._fail(str(error))
                 return
             if current != self._target:
                 self._launch("write", [str(self._target)])
                 return
-        self.changed.emit(round(self._target * 100 / self._maximum))
+        self._publish_value(self._target, self._maximum)
         QTimer.singleShot(0, self._next)
 
     def _release(self):

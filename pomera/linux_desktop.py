@@ -19,6 +19,7 @@ from PyQt5.QtWidgets import QApplication, QWidget
 class LinuxDesktopController(QObject):
     failed = pyqtSignal(str)
     resumed = pyqtSignal()
+    lidOpened = pyqtSignal()
 
     def __init__(self, window, *, platform=None, qt_platform=None, sleep_monitor=None):
         super().__init__(window)
@@ -47,6 +48,7 @@ class LinuxDesktopController(QObject):
             self.sleep_monitor = (sleep_monitor if sleep_monitor is not None
                                   else SuspendMonitor(self))
             self.sleep_monitor.sleepingChanged.connect(self._system_sleep_changed)
+            self.sleep_monitor.lidOpened.connect(self.lidOpened)
             self.application.installEventFilter(self)
             self.application.aboutToQuit.connect(self.close)
             self._queue_refresh()
@@ -228,6 +230,7 @@ class LinuxDesktopController(QObject):
         self._restore_above()
         if self.sleep_monitor is not None:
             self.sleep_monitor.sleepingChanged.disconnect(self._system_sleep_changed)
+            self.sleep_monitor.lidOpened.disconnect(self.lidOpened)
             self.sleep_monitor.close()
         if self.supported:
             self.application.removeEventFilter(self)

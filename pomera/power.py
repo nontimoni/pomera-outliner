@@ -19,12 +19,16 @@ class SuspendMonitor(QObject):
     QtDBus is optional: callers must avoid exclusive input if subscription fails.
     """
     sleepingChanged = pyqtSignal(bool)
+    lidOpened = pyqtSignal()
     ADDRESS = ("org.freedesktop.login1", "/org/freedesktop/login1",
                "org.freedesktop.login1.Manager", "PrepareForSleep")
+    LID_ADDRESS = ("org.freedesktop.UPower", "/org/freedesktop/UPower",
+                   "org.freedesktop.DBus.Properties", "PropertiesChanged")
 
     def __init__(self, parent=None, *, platform=None, bus=None):
         super().__init__(parent)
         self.available = False
+        self.lid_available = False
         self._closed = False
         self.bus = None
         if not (sys.platform if platform is None else platform).startswith("linux"):
@@ -38,6 +42,17 @@ class SuspendMonitor(QObject):
         self.bus = bus
         self.available = bool(bus.isConnected() and bus.connect(
             *self.ADDRESS, self._prepare_for_sleep))
+        self.lid_available = bool(bus.isConnected() and bus.connect(
+            *self.LID_ADDRESS, self._lid_properties_changed))
+
+    @pyqtSlot(str, "QVariantMap", "QStringList")
+    def _lid_properties_changed(self, interface, changed, invalidated):
+        # UPower supplies lid changes even when closing the lid does not
+        # suspend. Other property changes must not turn a blanked LCD on.
+        if not self._closed and interface == "org.freedesktop.UPower":
+            closed = changed.get("LidIsClosed")
+            if type(closed) is bool and not closed:
+                self.lidOpened.emit()
 
     @pyqtSlot(bool)
     def _prepare_for_sleep(self, sleeping):
@@ -50,7 +65,10 @@ class SuspendMonitor(QObject):
         self._closed = True
         if self.available:
             self.bus.disconnect(*self.ADDRESS, self._prepare_for_sleep)
+        if self.lid_available:
+            self.bus.disconnect(*self.LID_ADDRESS, self._lid_properties_changed)
         self.available = False
+        self.lid_available = False
 
 
 class SystemSleepBackend(QObject):

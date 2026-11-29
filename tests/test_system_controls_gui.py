@@ -19,6 +19,7 @@ from pomera.storage import AtomicStore
 class FakeControl(QObject):
     failed = pyqtSignal(str)
     resumed = pyqtSignal()
+    lidOpened = pyqtSignal()
     changed = pyqtSignal(int)
 
     def __init__(self):
@@ -27,6 +28,9 @@ class FakeControl(QObject):
 
     def change(self, delta):
         self.calls.append(("change", delta))
+
+    def restore_after_wake(self):
+        self.calls.append(("restore_after_wake",))
 
     def release(self):
         self.calls.append(("release",))
@@ -102,6 +106,17 @@ class SystemControlsGuiTests(unittest.TestCase):
         self.brightness.changed.emit(50)
         self.brightness.failed.emit("permission denied")
         self.assertEqual(self.warning.call_count, 2)
+
+    def test_resume_and_lid_open_restore_brightness_without_editing_text(self):
+        before = self.window.outline.to_dict()
+        editor = self.window.view.title_edit
+        self.app.sendEvent(editor, QInputMethodEvent("へんかん", []))
+        self.desktop.resumed.emit()
+        self.desktop.lidOpened.emit()
+        self.app.processEvents()
+        self.assertEqual(self.brightness.calls, [("restore_after_wake",), ("restore_after_wake",)])
+        self.assertEqual(self.window.outline.to_dict(), before)
+        self.assertTrue(self.window.view.composing)
 
     def test_terminal_menu_saves_then_releases_guard_and_minimizes(self):
         self.window.view.title_edit.insert("追記")

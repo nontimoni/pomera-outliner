@@ -840,11 +840,13 @@ class MainWindow(QMainWindow):
         self.desktop_controller = LinuxDesktopController(self)
         self.desktop_controller.failed.connect(self._desktop_failed)
         self.desktop_controller.resumed.connect(self._resume_after_system_sleep)
+        self.desktop_controller.lidOpened.connect(self.brightness_controller.restore_after_wake)
         from .pointer import PointerVisibilityController
         self.pointer_controller = PointerVisibilityController(self)
 
     def _resume_after_system_sleep(self):
         self.sleep_controller.record_activity()
+        self.brightness_controller.restore_after_wake()
         self.menu_key.cancel()
         # Restore the editor only if this is still the active application.
         # Do not activate/raise a window over a lock screen or another app.

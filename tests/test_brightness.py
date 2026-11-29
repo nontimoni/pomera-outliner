@@ -108,6 +108,58 @@ class BrightnessTests(unittest.TestCase):
         self.assertEqual(adjust_direct(self.sysfs, -10), (10, 100))
         self.assertEqual((path / "brightness").read_text(), "10\n")
 
+    def test_pomera_down_reaches_off_even_with_old_command_and_up_is_visible(self):
+        path = self.device(current=50)
+        script, state, log = self.command()
+        controller = self.make_controller(script)
+        controller.change(-10)
+        self.assertEqual((path / "brightness").read_text(), "41\n")
+        controller.change(-10)
+        self.assertEqual((path / "brightness").read_text(), "0\n")
+        controller.change(-10)
+        self.assertEqual((path / "brightness").read_text(), "0\n")
+        controller.change(10)
+        self.assertEqual((path / "brightness").read_text(), "41\n")
+        self.assertFalse(log.exists())
+        self.assertFalse(self.errors)
+
+    def test_off_restores_half_on_wake_including_driver_reset_and_failure_retry(self):
+        path = self.device(current=41)
+        controller = self.make_controller()
+        controller.change(-10)
+        # A driver may choose its own level before the wake notification.
+        (path / "brightness").write_text("255")
+        with (path / "brightness").open("r") as other:
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertFalse(controller.restore_after_wake())
+        self.assertTrue(controller.restore_after_wake())
+        self.assertEqual((path / "brightness").read_text(), "128\n")
+        self.assertEqual(self.changes[-1], 50)
+        controller.change(10)
+        self.assertTrue(controller.restore_after_wake())
+        self.assertEqual((path / "brightness").read_text(), "154\n")
+        controller.close()
+        self.assertFalse(controller.restore_after_wake())
+
+    def test_external_zero_restores_but_lit_display_is_unchanged(self):
+        path = self.device(current=180)
+        controller = self.make_controller()
+        controller.restore_after_wake()
+        self.assertEqual((path / "brightness").read_text(), "180")
+        (path / "brightness").write_text("0")
+        controller.restore_after_wake()
+        self.assertEqual((path / "brightness").read_text(), "128\n")
+
+    def test_command_only_restore_is_conditional_and_serialized(self):
+        script, state, log = self.command(current=0)
+        controller = self.make_controller(script)
+        controller.restore_after_wake()
+        controller.change(10)
+        controller.restore_after_wake()
+        self.wait_idle()
+        self.assertEqual(state.read_text(), "154")
+        self.assertEqual(log.read_text().splitlines(), ["status", "128", "status", "154", "status"])
+
     def test_ambiguous_devices_and_other_platform_do_not_write(self):
         first = self.device()
         second = self.device("second")

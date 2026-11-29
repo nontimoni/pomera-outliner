@@ -164,42 +164,46 @@ class VerticalOutlineView(OutlineView):
             return
         self._in_layout = True
         try:
-            # Full document work is needed for structural/font changes, not
-            # for every keystroke. Drop caches for hidden/deleted items too.
-            self.title_layouts = {key: value for key, value in self.title_layouts.items() if key in self.row_lookup}
-            self.note_layouts = {key: value for key, value in self.note_layouts.items() if key in self.row_lookup}
-            self._item_scroll = {key: value for key, value in self._item_scroll.items() if key[0] in self.outline.nodes}
-            self._cursor_positions = {key: value for key, value in self._cursor_positions.items() if key[0] in self.outline.nodes}
-            self.widths, self._row_bottoms = [], []
-            for node_id, depth in self.rows:
-                self.node_width(node_id, depth)
-                self._clamp_item_scroll(node_id)
-                width, bottom = self.row_extent(node_id, depth)
-                self.widths.append(width)
-                self._row_bottoms.append(bottom)
-            self.offsets = [16]
-            for width in self.widths:
-                self.offsets.append(self.offsets[-1] + width)
+            self._measure_offsets()
             self.update_scrollbars()
         finally:
             self._in_layout = False
+
+    def _measure_offsets(self):
+        # Pure layout work, with no intermediate editor geometry/IME updates.
+        self.title_layouts = {key: value for key, value in self.title_layouts.items() if key in self.row_lookup}
+        self.note_layouts = {key: value for key, value in self.note_layouts.items() if key in self.row_lookup}
+        self._item_scroll = {key: value for key, value in self._item_scroll.items() if key[0] in self.outline.nodes}
+        self._cursor_positions = {key: value for key, value in self._cursor_positions.items() if key[0] in self.outline.nodes}
+        self.widths, self._row_bottoms = [], []
+        for node_id, depth in self.rows:
+            self.node_width(node_id, depth)
+            self._clamp_item_scroll(node_id)
+            width, bottom = self.row_extent(node_id, depth)
+            self.widths.append(width)
+            self._row_bottoms.append(bottom)
+        self.offsets = [16]
+        for width in self.widths:
+            self.offsets.append(self.offsets[-1] + width)
+
+    def _update_scroll_ranges(self):
+        self.horizontalScrollBar().setPageStep(self.viewport().width())
+        self.horizontalScrollBar().setSingleStep(max(28, self.metrics.height() + 12))
+        # The final item can be placed on the right edge even on a short page.
+        last_start = self.offsets[-2] - 16 if self.rows else 0
+        last_width = self.widths[-1] if self.rows else 0
+        self.horizontalScrollBar().setRange(0, max(0, last_start + last_width - self.viewport().width() + 48,
+                                                 last_start))
+        self.verticalScrollBar().setPageStep(self.viewport().height())
+        self.verticalScrollBar().setSingleStep(self.indent)
+        self.set_vertical_pan_range(max(self._row_bottoms, default=0) + 24)
 
     def update_scrollbars(self, damage=None):
         previous = self._in_layout
         self._in_layout = True
         old_view = (self.horizontalScrollBar().value(), self.verticalScrollBar().value(), self.viewport().size())
         try:
-            self.horizontalScrollBar().setPageStep(self.viewport().width())
-            self.horizontalScrollBar().setSingleStep(max(28, self.metrics.height() + 12))
-            # Reading distance increases to the left. The last item can be
-            # placed on the right edge even when the final page is short.
-            last_start = self.offsets[-2] - 16 if self.rows else 0
-            last_width = self.widths[-1] if self.rows else 0
-            self.horizontalScrollBar().setRange(0, max(0, last_start + last_width - self.viewport().width() + 48,
-                                                     last_start))
-            self.verticalScrollBar().setPageStep(self.viewport().height())
-            self.verticalScrollBar().setSingleStep(self.indent)
-            self.set_vertical_pan_range(max(self._row_bottoms, default=0) + 24)
+            self._update_scroll_ranges()
             if not self.loading:
                 self._scroll_to_caret()
             # Range clamps and caret following have now reached their final
@@ -398,7 +402,7 @@ class VerticalOutlineView(OutlineView):
         finally:
             self._in_layout = False
 
-    def _scroll_to_caret(self):
+    def _scroll_to_caret(self, *, allow_rebase=True):
         if self.edit_id not in self.row_lookup:
             return False
         editor = self.title_edit if self.edit_field == "text" else self.note_edit
@@ -407,6 +411,16 @@ class VerticalOutlineView(OutlineView):
         layout = editor._layout()
         horizontal, vertical = self.horizontalScrollBar(), self.verticalScrollBar()
         previous = (horizontal.value(), vertical.value(), self.item_scroll())
+        caret = editor.content_caret_rect().translated(field.topLeft() + QPoint(field.width() - layout.width, 0))
+        if caret.right() > self.viewport().width() - 24:
+            horizontal.setValue(horizontal.value() - (caret.right() - self.viewport().width() + 24))
+        elif caret.left() < 24:
+            horizontal.setValue(horizontal.value() + 24 - caret.left())
+        depth = self.rows[self.row_lookup[self.edit_id]][1]
+        needs_room = self.display_depth(depth) > self._visible_stair_depth()
+        if allow_rebase and (horizontal.value() != previous[0] or needs_room) and self._rebase_visible_staircase():
+            self._scroll_to_caret(allow_rebase=False)
+            return True
         # Whole-view vertical movement is only needed to recover an off-screen
         # frame after explicit panning. Long text scrolls within its own frame.
         if field.top() < 0 or field.top() > self.viewport().height() - 40:
@@ -420,12 +434,44 @@ class VerticalOutlineView(OutlineView):
         elif caret.bottom() - scroll >= field.height():
             scroll = caret.bottom() - field.height() + 1
         self._item_scroll[(self.edit_id, self.edit_field)] = max(0, min(self.item_scroll_maximum(), scroll))
-        caret.translate(field.topLeft() + QPoint(field.width() - layout.width, -self.item_scroll()))
-        if caret.right() > self.viewport().width() - 24:
-            horizontal.setValue(horizontal.value() - (caret.right() - self.viewport().width() + 24))
-        elif caret.left() < 24:
-            horizontal.setValue(horizontal.value() + 24 - caret.left())
         return previous != (horizontal.value(), vertical.value(), self.item_scroll())
+
+    def _visible_stair_depth(self):
+        minimum_frame = self.metrics.height() * 2 + 10
+        return max(0, (self.viewport().height() - 48 - 24 - minimum_frame) // self.indent)
+
+    def _rebase_visible_staircase(self):
+        """Automatic horizontal following keeps the visible rightmost step at top."""
+        for row in self.visible_row_indices():
+            node_id, depth = self.rows[row]
+            title, note = self.field_rects(row)
+            has_note = self.outline.nodes[node_id].note or (node_id == self.edit_id and self.edit_field == "note")
+            left = note.left() if has_note else title.left()
+            if left >= self.viewport().width() or title.right() < 0:
+                continue
+            # A staircase can run out of height before running out of width.
+            # Bring just enough leading items out of view to leave the active
+            # frame fully visible, then put the new rightmost step at the top.
+            active_row = self.row_lookup[self.edit_id]
+            minimum_base = self.rows[active_row][1] - self._visible_stair_depth()
+            horizontal = self.horizontalScrollBar()
+            within = horizontal.value() - (self.offsets[row] - 16)
+            if depth < minimum_base:
+                for candidate in range(row + 1, active_row + 1):
+                    if self.rows[candidate][1] >= minimum_base:
+                        row = candidate
+                        depth = self.rows[row][1]
+                        within = 0
+                        break
+            if depth == self._stair_base_depth and self.verticalScrollBar().value() == 0:
+                return False
+            self._stair_base_depth = depth
+            self._measure_offsets()
+            self._update_scroll_ranges()
+            horizontal.setValue(self.offsets[row] - 16 + min(within, self.widths[row] - 28))
+            self.verticalScrollBar().setValue(0)
+            return True
+        return False
 
     def scroll_item_at_edge(self, direction, editor):
         """Consume an outward arrow only at the visible text boundary."""

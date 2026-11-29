@@ -419,13 +419,62 @@ class ItemScrollTests(unittest.TestCase):
             reopened.deleteLater()
             self.app.sendPostedEvents(None, QEvent.DeferredDelete)
 
-    def test_plain_selection_movement_never_rebases_the_staircase(self):
+    def test_plain_movement_preserves_steps_until_horizontal_following_is_needed(self):
         self.make_staircase(20)
+        changed = False
         for i in range(1, 13):
             self.key(Qt.Key_Left)
             self.assertEqual(self.view.edit_id, str(i))
-            self.assertEqual(self.view.field_rects(i)[0].top() - self.view.field_rects(i - 1)[0].top(), self.view.indent)
+            if self.view.horizontalScrollBar().value() == 0:
+                self.assertEqual(self.view.field_rects(i)[0].top(), 48 + i * self.view.indent)
+            else:
+                self.assert_rightmost_step_at_top()
+                changed |= self.view._stair_base_depth > 0
             self.assert_caret_visible()
+        self.assertTrue(changed)
+
+    def assert_rightmost_step_at_top(self):
+        for row in self.view.visible_row_indices():
+            node_id, _ = self.view.rows[row]
+            title, note = self.view.field_rects(row)
+            left = note.left() if self.outline.nodes[node_id].note else title.left()
+            if left < self.view.viewport().width() and title.right() >= 0:
+                self.assertEqual(title.top(), 48)
+                return
+        self.fail("No rightmost visible item")
+
+    def test_automatic_rebase_keeps_editing_target_and_structure_while_creating_items(self):
+        self.make_staircase(1)
+        for i in range(18):
+            current = self.view.edit_id
+            self.view.title_edit.setCursorPosition(len(self.outline.nodes[current].text))
+            self.key(Qt.Key_Return)
+            new_id = self.view.edit_id
+            self.assertNotEqual(new_id, current)
+            self.assertEqual(self.outline.nodes[new_id].parent, current)
+            self.view.title_edit.insert("追加文章")
+            self.app.processEvents()
+            self.assertEqual(self.outline.nodes[new_id].text, "追加文章")
+            self.assertEqual(self.view.edit_id, new_id)
+            if self.view.horizontalScrollBar().value():
+                self.assert_rightmost_step_at_top()
+            self.assert_caret_visible()
+
+    def test_automatic_rebase_reflows_wrapped_text_without_losing_cursor(self):
+        self.make_staircase(15)
+        for node in self.outline.nodes.values():
+            node.text = "文章😀" * 35
+        self.view.rebuild("0", cursor=0)
+        self.window.set_wrap_lines(True)
+        self.view = self.window.view
+        before = self.outline.to_dict()["nodes"]
+        for i in range(1, 12):
+            self.view.begin_edit(str(i), cursor=0)
+            self.assertEqual(self.view.edit_id, str(i))
+            self.assertEqual(self.view.title_edit.cursorPosition(), 0)
+            self.assert_rightmost_step_at_top()
+            self.assert_caret_visible()
+        self.assertEqual(self.outline.to_dict()["nodes"], before)
 
     def test_tab_indents_page_anchor_visibly_and_undo_redo_restore_the_step(self):
         self.make_siblings()

@@ -14,6 +14,7 @@ from pomera.linux_desktop import LinuxDesktopController
 
 class FakeSuspendMonitor(QObject):
     sleepingChanged = pyqtSignal(bool)
+    lidOpened = pyqtSignal()
 
     def __init__(self):
         super().__init__()

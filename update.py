@@ -38,6 +38,7 @@ REQUIRED_FILES = {
     "pomera/__init__.py", "pomera/__main__.py", "pomera/app.py",
     "pomera/model.py", "pomera/storage.py", "pomera/session.py",
     "pomera/vertical.py", "pomera/vertical_view.py",
+    "pomera/wrapped_view.py", "pomera/ime_theme.py",
     "pomera/canvas_model.py", "pomera/canvas_storage.py", "pomera/canvas_view.py",
     "pomera/sync.py", "pomera/sync_transport.py", "pomera/sync_ui.py",
 }

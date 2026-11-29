@@ -72,16 +72,18 @@ class VerticalGlyph:
 
 
 class VerticalLayout:
-    """Unwrapped vertical lines. Only an explicit newline starts a left column."""
+    """Vertical graphemes, optionally flowing into columns at wrap_height."""
 
-    def __init__(self, text, font, height=None, padding=4):
+    def __init__(self, text, font, height=None, padding=4, *, wrap_height=None):
         self.text = text
         self.font = QFont(font)
         self.padding = max(0, int(padding))
+        self.wrap_height = wrap_height
         metrics = QFontMetricsF(self.font)
         em = max(metrics.horizontalAdvance("あ"), metrics.height())
         self.cell_height = max(8, int(math.ceil(em * 1.08)))
         self.column_width = max(10, int(math.ceil(em * 1.45)))
+        limit = max(self.cell_height, wrap_height - self.padding * 2 - 2) if wrap_height else None
         self.glyphs = []
         self._positions = {0: (0, 0.0)}
         column, offset = 0, 0.0
@@ -101,6 +103,9 @@ class VerticalLayout:
                 advance = max(2.0, metrics.horizontalAdvance(cluster))
             else:
                 advance = float(self.cell_height)
+            if limit is not None and offset and offset + advance > limit:
+                column += 1
+                offset = 0.0
             self._positions[start] = (column, offset)
             self.glyphs.append(VerticalGlyph(cluster, start, end, column, offset / self.cell_height,
                                              QRectF(0, self.padding + offset, self.cell_height, advance)))
@@ -225,6 +230,8 @@ class VerticalEditor(QWidget):
         self._engine.document().setDocumentMargin(0)
         self._setting = False
         self._last_text = ""
+        self._processing_input_method = False
+        self._pending_cursor = False
         self._placeholder = ""
         self.preedit = ""
         self.composing = False
@@ -234,6 +241,7 @@ class VerticalEditor(QWidget):
         self._preedit_cursor_color = None
         self._mouse_anchor = None
         self._cache = None
+        self.wrap_height = None
         self._content_width = None
         self._content_offset = QPoint()
         self._blink_visible = True
@@ -245,6 +253,8 @@ class VerticalEditor(QWidget):
         self._engine.selectionChanged.connect(self.update)
 
     def _text_changed(self):
+        if self._processing_input_method:
+            return
         # Cursor notifications can already have built the new layout before
         # textChanged arrives. Its text/font key invalidates it when needed.
         text = self.text()
@@ -256,11 +266,19 @@ class VerticalEditor(QWidget):
             if not self._setting:
                 self.textEdited.emit(text)
         self.layoutChanged.emit()
+        if self._pending_cursor:
+            self._pending_cursor = False
+            self.cursorPositionChanged.emit()
         self.update()
         self._update_input_method()
 
     def _cursor_changed(self):
         self._blink_visible = True
+        if self._processing_input_method or self.text() != self._last_text:
+            # Qt reports the new cursor before textChanged. Scrolling now uses
+            # the previous document extent, then scrolls again after layout.
+            self._pending_cursor = True
+            return
         self.cursorPositionChanged.emit()
         self.update()
         self._update_input_method()
@@ -277,9 +295,9 @@ class VerticalEditor(QWidget):
 
     def _layout(self, height=None):
         text = self._display_text()
-        key = (text, self.font().toString())
+        key = (text, self.font().toString(), self.wrap_height)
         if self._cache is None or self._cache[0] != key:
-            self._cache = (key, VerticalLayout(text, self.font()))
+            self._cache = (key, VerticalLayout(text, self.font(), wrap_height=self.wrap_height))
         return self._cache[1]
 
     def needed_width(self, height=None):
@@ -487,10 +505,13 @@ class VerticalEditor(QWidget):
                 # Qt commonly supplies an invalid QVariant here. PyQt5's
                 # conversion of that optional Cursor.value can segfault; the
                 # surrounding text color is the documented default.
-        self._engine.process_input_method(event)
-        self.layoutChanged.emit()
-        self.update()
-        self._update_input_method()
+        self._processing_input_method = True
+        try:
+            self._engine.process_input_method(event)
+        finally:
+            self._processing_input_method = False
+        # Commit/cursor/preedit notifications describe one atomic IME event.
+        self._text_changed()
         event.accept()
 
     def inputMethodQuery(self, query):

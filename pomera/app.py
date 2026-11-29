@@ -151,6 +151,10 @@ class OutlineView(QAbstractScrollArea):
     def rebuild(self, selected=None, cursor=None, field="text"):
         if selected is None:
             selected = self.outline.selected_id
+        # Hiding a focused editor can flush an IME notification synchronously.
+        # After deletion, rows/edit_id still refer to the removed item here.
+        # begin_edit releases this guard after loading the replacement field.
+        self.loading = True
         self.title_edit.hide()
         self.note_edit.hide()
         self.edit_id = selected
@@ -747,6 +751,16 @@ class MainWindow(QMainWindow):
         self.vertical_action.setCheckable(True)
         self.vertical_action.triggered.connect(lambda checked: self.set_writing_mode("vertical" if checked else "horizontal"))
         view_menu.addAction(self.vertical_action)
+        self.wrap_action = QAction("文章を折り返して表示", self)
+        self.wrap_action.setCheckable(True)
+        self.wrap_action.setShortcut(QKeySequence("Ctrl+Shift+W"))
+        self.wrap_action.setAutoRepeat(False)
+        self.wrap_action.triggered.connect(self.set_wrap_lines)
+        view_menu.addAction(self.wrap_action)
+        if sys.platform.startswith("linux"):
+            candidate_menu = view_menu.addMenu("変換候補の配色")
+            candidate_menu.addAction("黒い候補ウィンドウにする", lambda: self.set_candidate_theme(True))
+            candidate_menu.addAction("元の配色に戻す", lambda: self.set_candidate_theme(False))
         for label, shortcut, delta in (("文字を大きく", "Ctrl++", 2), ("文字を小さく", "Ctrl+-", -2)):
             action = QAction(label, self)
             action.setShortcut(QKeySequence(shortcut))
@@ -1037,6 +1051,10 @@ class MainWindow(QMainWindow):
     def is_canvas(self):
         return getattr(self.outline, "kind", "outline") == "thinkdraw"
 
+    @property
+    def wrap_lines(self):
+        return bool((self.outline.appearance or {}).get("wrap_lines", False))
+
     def create_view(self):
         if self.is_canvas():
             from .canvas_view import CanvasView
@@ -1046,6 +1064,9 @@ class MainWindow(QMainWindow):
         if self.writing_mode == "vertical":
             from .vertical_view import VerticalOutlineView
             return VerticalOutlineView(self)
+        if self.wrap_lines:
+            from .wrapped_view import WrappedOutlineView
+            return WrappedOutlineView(self)
         return OutlineView(self)
 
     def _canvas_hint(self, view, message):
@@ -1055,7 +1076,7 @@ class MainWindow(QMainWindow):
 
     def save_display_setting(self, key, value):
         if key in ("font_size", "writing_mode"):
-            self.outline.appearance = {"font_size": self.font_size, "writing_mode": self.writing_mode}
+            self.outline.appearance.update(font_size=self.font_size, writing_mode=self.writing_mode)
             self.changed()
             return
         self.settings.setValue("appearance/" + key, value)
@@ -1079,6 +1100,8 @@ class MainWindow(QMainWindow):
         self.writing_button.setEnabled(not canvas)
         self.writing_button.setVisible(not canvas)
         self.vertical_action.setEnabled(not canvas)
+        self.wrap_action.setEnabled(not canvas)
+        self.wrap_action.setChecked(not canvas and self.wrap_lines)
         vertical = not canvas and self.writing_mode == "vertical"
         self.writing_button.setChecked(vertical)
         self.vertical_action.setChecked(vertical)
@@ -1124,18 +1147,52 @@ class MainWindow(QMainWindow):
     def set_writing_mode(self, mode):
         if self.is_canvas() or mode not in ("horizontal", "vertical") or mode == self.writing_mode:
             return
+        self._replace_text_view(mode=mode)
+
+    def set_wrap_lines(self, enabled):
+        if self.is_canvas() or bool(enabled) == self.wrap_lines:
+            return
+        self._replace_text_view(wrap=bool(enabled))
+
+    def set_candidate_theme(self, enabled):
+        if not self._finish_input_for_file_action():
+            return
+        from .ime_theme import CandidateTheme, ThemeError
+        try:
+            theme = CandidateTheme()
+            restart = theme.apply() if enabled else theme.restore()
+        except (ThemeError, OSError, ValueError) as error:
+            QMessageBox.warning(self, "変換候補の配色を変更できません", str(error))
+            return
+        finally:
+            if self.dirty:
+                self.timer.start()
+        message = ("変換候補を黒背景・白文字に設定しました。" if enabled else "変換候補の設定を元に戻しました。")
+        if restart:
+            message += "\n原稿を保存して、ポメラを再起動すると反映されます。アプリだけの再起動では反映されません。"
+        message += "\nこのユーザーのIBus候補ウィンドウに適用されるため、ほかのアプリでの変換候補も同じ配色になります。"
+        QMessageBox.information(self, "変換候補の配色", message)
+
+    def _replace_text_view(self, mode=None, wrap=None):
         if self.view.composing:
             QApplication.inputMethod().commit()
+            if self.view.composing:
+                self.update_writing_controls()
+                return
         old = self.view
         node_id, field = old.edit_id, old.edit_field
         editor = old.title_edit if field == "text" else old.note_edit
         if field == "text":
             cursor = editor.cursorPosition()
             selection_start, selection_length = editor.selectionStart(), len(editor.selectedText().encode("utf-16-le")) // 2
+            anchor = selection_start + selection_length if cursor == selection_start else selection_start
         else:
             text_cursor = editor.textCursor()
             cursor, anchor = text_cursor.position(), text_cursor.anchor()
-        self.writing_mode = mode
+        if mode is not None:
+            self.writing_mode = mode
+        if wrap is not None:
+            self.outline.appearance["wrap_lines"] = wrap
         self.view = self.create_view()
         self.stack.removeWidget(old)
         self.stack.addWidget(self.view)
@@ -1150,7 +1207,7 @@ class MainWindow(QMainWindow):
         if field == "text":
             target.setCursorPosition(cursor)
             if selection_start >= 0 and selection_length:
-                target.setSelection(selection_start, selection_length)
+                target.setSelection(anchor, cursor - anchor)
         else:
             text_cursor = target.textCursor()
             text_cursor.setPosition(anchor)
@@ -1160,7 +1217,7 @@ class MainWindow(QMainWindow):
         old.deleteLater()
         self.update_writing_controls()
         self.apply_theme()
-        self.save_display_setting("writing_mode", mode)
+        self.save_display_setting("writing_mode", self.writing_mode)
 
     def apply_theme(self):
         """Recolor widgets in place without rebuilding text or moving the caret."""
@@ -1700,4 +1757,4 @@ class MainWindow(QMainWindow):
         move = "Command+Shift" if sys.platform == "darwin" else "Alt+Shift"
         zoom = "Command" if sys.platform == "darwin" else "Alt"
         root_move = "Command+Option+←" if sys.platform == "darwin" else "Alt+Shift+←"
-        QMessageBox.information(self, "キーボードで使う", f"Enter：子項目を追加・カーソル以降を子へ移す\nTab / Shift+Tab：子にする / 一段上の階層へ戻す\n{root_move}：最上位の階層へ移す\n{move}+↑↓：子孫ごと上下へ移動\n{cmd}+↑↓：折りたたみ / 展開\n{zoom}+. / ,：ズーム / 親へ戻る\nShift+Enter：ノートを書く（Escで本文へ）\n{cmd}+Enter：完了の切り替え\n{cmd}+Shift+Backspace：枝を削除\n{cmd}+Z / Shift+Z：元に戻す / やり直す\n{cmd}+S：保存（Newは名前を指定、以後は上書き）\n{cmd}+Shift+S：名前をつけて保存 → 空の原稿\n{cmd}+O：原稿をタブで開く\n{cmd}+N：新しいタブ　{cmd}+W：タブを閉じる\nCtrl+Tab / Ctrl+Shift+Tab：タブ切替　 F11：全画面\nメニューキー／Shift+F10：操作メニュー（矢印・Enter、Escで閉じる）\n\n丸い点：ズーム　三角：折りたたみ\n横方向は深い階層・長い行に合わせてスクロールできます。\n\n日本語の変換中は、変換操作を優先します。")
+        QMessageBox.information(self, "キーボードで使う", f"Enter：子項目を追加・カーソル以降を子へ移す\nTab / Shift+Tab：子にする / 一段上の階層へ戻す\n{root_move}：最上位の階層へ移す\n{move}+↑↓：子孫ごと上下へ移動\n{cmd}+↑↓：折りたたみ / 展開\n{zoom}+. / ,：ズーム / 親へ戻る\nShift+Enter：ノートを書く（Escで本文へ）\n{cmd}+Enter：完了の切り替え\n{cmd}+Shift+Backspace：枝を削除\n{cmd}+Z / Shift+Z：元に戻す / やり直す\n{cmd}+S：保存（Newは名前を指定、以後は上書き）\n{cmd}+Shift+S：名前をつけて保存 → 空の原稿\n{cmd}+Shift+W：文章の折り返しを切り替え\n{cmd}+O：原稿をタブで開く\n{cmd}+N：新しいタブ　{cmd}+W：タブを閉じる\nCtrl+Tab / Ctrl+Shift+Tab：タブ切替　 F11：全画面\nメニューキー／Shift+F10：操作メニュー（矢印・Enter、Escで閉じる）\n\n丸い点：ズーム　三角：折りたたみ\n折り返しオン：横書きは右端、縦書きは下端で次の行・列へ。\n折り返しオフ：長い行はスクロールして読めます。\n\n日本語の変換中は、変換操作を優先します。")

@@ -29,11 +29,15 @@ class VerticalOutlineView(OutlineView):
 
     def node_width(self, node_id, depth):
         node = self.outline.nodes[node_id]
+        height = self.wrap_height(depth)
+        if node_id == self.edit_id:
+            self.title_edit.wrap_height = height
+            self.note_edit.wrap_height = height
         title = self.title_layouts.get(node_id)
         note = self.note_layouts.get(node_id)
-        if title is None or title.text != node.text or title.font.toString() != self.font_body.toString():
+        if title is None or title.text != node.text or title.font.toString() != self.font_body.toString() or title.wrap_height != height:
             title = self.committed_layout(node_id, "text", node.text, self.font_body)
-        if note is None or note.text != node.note or note.font.toString() != self.font_note.toString():
+        if note is None or note.text != node.note or note.font.toString() != self.font_note.toString() or note.wrap_height != height:
             note = self.committed_layout(node_id, "note", node.note, self.font_note)
         self.title_layouts[node_id] = title
         self.note_layouts[node_id] = note
@@ -48,7 +52,12 @@ class VerticalOutlineView(OutlineView):
             # widget/style. Use the same rendering key as VerticalEditor.
             if not editor.preedit and editor.text() == text and editor.font().toString() == font.toString():
                 return editor._layout()
-        return VerticalLayout(text, font)
+        return VerticalLayout(text, font, wrap_height=self.wrap_height(self.rows[self.row_lookup[node_id]][1]))
+
+    def wrap_height(self, depth):
+        if not (self.outline.appearance or {}).get("wrap_lines", False):
+            return None
+        return max(self.metrics.height() * 2 + 10, self.viewport().height() - 48 - depth * self.indent - 24)
 
     def row_extent(self, node_id, depth):
         title = self.title_layouts[node_id]
@@ -133,7 +142,8 @@ class VerticalOutlineView(OutlineView):
         self.note_edit.set_content_view(note, self.viewport().rect())
 
     def editor_layout_changed(self):
-        if self.loading or self._in_layout or self.edit_id not in self.row_lookup:
+        if (self.loading or self._in_layout or self.edit_id not in self.row_lookup
+                or self.edit_id not in self.outline.nodes):
             return
         self._in_layout = True
         try:

@@ -82,7 +82,9 @@ class Outline:
                 invalid("font_size must be an integer from 8 to 72")
             if writing_mode not in ("horizontal", "vertical"):
                 invalid("writing_mode must be horizontal or vertical")
-            appearance = {"font_size": font_size, "writing_mode": writing_mode}
+            if "wrap_lines" in appearance and type(appearance["wrap_lines"]) is not bool:
+                invalid("wrap_lines must be a boolean")
+            appearance = {key: appearance[key] for key in ("font_size", "writing_mode", "wrap_lines") if key in appearance}
         raw_nodes = data.get("nodes")
         roots = data.get("roots")
         if not isinstance(raw_nodes, dict) or not raw_nodes:

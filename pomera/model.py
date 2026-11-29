@@ -1,0 +1,424 @@
+"""An iterative, flat outline model independent of the GUI toolkit."""
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+from uuid import uuid4
+
+
+@dataclass
+class Node:
+    id: str
+    text: str = ""
+    note: str = ""
+    parent: Optional[str] = None
+    children: List[str] = field(default_factory=list)
+    collapsed: bool = False
+    completed: bool = False
+
+
+class Outline:
+    """A forest with no configured limit on document depth, width, or length.
+
+    History is bounded to 100 transactions; document contents are not bounded.
+    Node IDs and parent/child references keep serialization shallow even for
+    thousands of nesting levels. Traversal never uses Python recursion.
+    """
+
+    HISTORY_LIMIT = 100
+
+    def __init__(self):
+        node = Node(uuid4().hex)
+        self.nodes: Dict[str, Node] = {node.id: node}
+        self.roots: List[str] = [node.id]
+        self.focus_id: Optional[str] = None
+        self.selected_id: str = node.id
+        # None marks legacy/new documents whose display preferences have not
+        # yet been initialized by the editor. Preferences travel with the file.
+        self.appearance: Optional[dict] = None
+        self.sentence_nesting = False
+        self._undo: List[dict] = []
+        self._redo: List[dict] = []
+        self._edit_key = None
+
+    def to_dict(self) -> dict:
+        data = {
+            "version": 1,
+            "nodes": {
+                node_id: {
+                    "id": node.id,
+                    "text": node.text,
+                    "note": node.note,
+                    "parent": node.parent,
+                    "children": list(node.children),
+                    "collapsed": node.collapsed,
+                    "completed": node.completed,
+                }
+                for node_id, node in self.nodes.items()
+            },
+            "roots": list(self.roots),
+            "focus_id": self.focus_id,
+            "selected_id": self.selected_id,
+        }
+        if self.appearance is not None:
+            data["appearance"] = dict(self.appearance)
+        if self.sentence_nesting:
+            data["sentence_nesting"] = True
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Outline":
+        def invalid(message):
+            raise ValueError("Invalid outline: " + message)
+
+        if not isinstance(data, dict):
+            invalid("document must be an object")
+        if type(data.get("version")) is not int or data["version"] != 1:
+            invalid("unsupported format version")
+        sentence_nesting = data.get("sentence_nesting", False)
+        if type(sentence_nesting) is not bool:
+            invalid("sentence_nesting must be boolean")
+        appearance = data.get("appearance")
+        if "appearance" in data:
+            if not isinstance(appearance, dict):
+                invalid("appearance must be an object")
+            font_size = appearance.get("font_size")
+            writing_mode = appearance.get("writing_mode")
+            if type(font_size) is not int or not 8 <= font_size <= 72:
+                invalid("font_size must be an integer from 8 to 72")
+            if writing_mode not in ("horizontal", "vertical"):
+                invalid("writing_mode must be horizontal or vertical")
+            appearance = {"font_size": font_size, "writing_mode": writing_mode}
+        raw_nodes = data.get("nodes")
+        roots = data.get("roots")
+        if not isinstance(raw_nodes, dict) or not raw_nodes:
+            invalid("nodes must be a nonempty object")
+        if not isinstance(roots, list) or not roots:
+            invalid("roots must be a nonempty list")
+        if not all(isinstance(item, str) and item for item in roots):
+            invalid("root IDs must be nonempty strings")
+        if len(roots) != len(set(roots)):
+            invalid("duplicate roots")
+        parsed = {}
+        for node_id, raw in raw_nodes.items():
+            if not isinstance(node_id, str) or not node_id:
+                invalid("node IDs must be nonempty strings")
+            if not isinstance(raw, dict) or raw.get("id") != node_id:
+                invalid("node ID does not match its key")
+            if not isinstance(raw.get("text"), str) or not isinstance(raw.get("note"), str):
+                invalid("text and note must be strings")
+            if "parent" not in raw:
+                invalid("missing parent")
+            parent = raw["parent"]
+            if parent is not None and (not isinstance(parent, str) or not parent):
+                invalid("parent must be a node ID or null")
+            children = raw.get("children")
+            if not isinstance(children, list) or not all(
+                isinstance(child, str) and child for child in children
+            ):
+                invalid("children must be a list of node IDs")
+            if len(children) != len(set(children)):
+                invalid("duplicate children")
+            if type(raw.get("collapsed")) is not bool or type(raw.get("completed")) is not bool:
+                invalid("collapsed and completed must be boolean")
+            parsed[node_id] = Node(
+                node_id, raw["text"], raw["note"], parent,
+                list(children), raw["collapsed"], raw["completed"],
+            )
+        for node_id, node in parsed.items():
+            if node.parent is not None and node.parent not in parsed:
+                invalid("missing parent node")
+            for child in node.children:
+                if child not in parsed or parsed[child].parent != node_id:
+                    invalid("inconsistent child/parent relationship")
+        for root in roots:
+            if root not in parsed or parsed[root].parent is not None:
+                invalid("invalid root")
+        visited = set()
+        stack = list(roots)
+        while stack:
+            node_id = stack.pop()
+            if node_id in visited:
+                invalid("cycle or repeated node")
+            visited.add(node_id)
+            stack.extend(parsed[node_id].children)
+        if len(visited) != len(parsed):
+            invalid("unreachable nodes or cycle")
+        focus = data.get("focus_id")
+        selected = data.get("selected_id")
+        if focus is not None and (not isinstance(focus, str) or focus not in parsed):
+            invalid("invalid focus ID")
+        if not isinstance(selected, str) or selected not in parsed:
+            invalid("invalid selection ID")
+        outline = cls.__new__(cls)
+        outline.nodes = parsed
+        outline.roots = list(roots)
+        outline.focus_id = focus
+        outline.selected_id = selected
+        outline.appearance = appearance
+        outline.sentence_nesting = sentence_nesting
+        outline._undo = []
+        outline._redo = []
+        outline._edit_key = None
+        return outline
+
+    def visible_rows(self) -> List[Tuple[str, int]]:
+        start = [self.focus_id] if self.focus_id is not None else self.roots
+        stack = [(node_id, 0) for node_id in reversed(start)]
+        rows = []
+        while stack:
+            node_id, depth = stack.pop()
+            rows.append((node_id, depth))
+            node = self.nodes[node_id]
+            if not node.collapsed or node_id == self.focus_id:
+                stack.extend((child, depth + 1) for child in reversed(node.children))
+        return rows
+
+    def _siblings(self, node_id: str) -> List[str]:
+        parent = self.nodes[node_id].parent
+        return self.roots if parent is None else self.nodes[parent].children
+
+    def boundary(self):
+        """End the current typing transaction without changing the document."""
+        self._edit_key = None
+
+    def _record(self, edit_key=None):
+        if edit_key is None or edit_key != self._edit_key:
+            self._undo.append(self.to_dict())
+            if len(self._undo) > self.HISTORY_LIMIT:
+                del self._undo[0]
+        self._redo.clear()
+        self._edit_key = edit_key
+
+    def _restore(self, data):
+        restored = self.from_dict(data)
+        self.nodes = restored.nodes
+        self.roots = restored.roots
+        self.focus_id = restored.focus_id
+        self.selected_id = restored.selected_id
+        # Undo/redo changes manuscript editing, not display or input settings.
+        self.boundary()
+
+    def undo(self) -> bool:
+        self.boundary()
+        if not self._undo:
+            return False
+        self._redo.append(self.to_dict())
+        self._restore(self._undo.pop())
+        return True
+
+    def redo(self) -> bool:
+        self.boundary()
+        if not self._redo:
+            return False
+        self._undo.append(self.to_dict())
+        self._restore(self._redo.pop())
+        return True
+
+    def set_text(self, node_id: str, text: str):
+        if not isinstance(text, str):
+            raise TypeError("text must be a string")
+        if self.nodes[node_id].text != text:
+            self._record((node_id, "text"))
+            self.nodes[node_id].text = text
+            self.selected_id = node_id
+
+    def set_note(self, node_id: str, note: str):
+        if not isinstance(note, str):
+            raise TypeError("note must be a string")
+        if self.nodes[node_id].note != note:
+            self._record((node_id, "note"))
+            self.nodes[node_id].note = note
+            self.selected_id = node_id
+
+    def add_after(self, node_id: str, text: str = "") -> str:
+        if not isinstance(text, str):
+            raise TypeError("text must be a string")
+        self._record()
+        node = Node(uuid4().hex, text=text, parent=self.nodes[node_id].parent)
+        siblings = self._siblings(node_id)
+        siblings.insert(siblings.index(node_id) + 1, node.id)
+        self.nodes[node.id] = node
+        self.selected_id = node.id
+        return node.id
+
+    def append_to_focus(self) -> str:
+        """Append an empty item at the end of the displayed outline scope."""
+        self._record()
+        node = Node(uuid4().hex, parent=self.focus_id)
+        siblings = self.roots if self.focus_id is None else self.nodes[self.focus_id].children
+        siblings.append(node.id)
+        self.nodes[node.id] = node
+        self.selected_id = node.id
+        return node.id
+
+    def split(self, node_id: str, position: int) -> str:
+        node = self.nodes[node_id]
+        position = max(0, min(len(node.text), position))
+        self._record()
+        new_node = Node(uuid4().hex, text=node.text[position:])
+        if node_id == self.focus_id or (
+            position == len(node.text) and node.children and not node.collapsed
+        ):
+            new_node.parent = node_id
+            node.children.insert(0, new_node.id)
+        else:
+            new_node.parent = node.parent
+            siblings = self._siblings(node_id)
+            siblings.insert(siblings.index(node_id) + 1, new_node.id)
+        node.text = node.text[:position]
+        self.nodes[new_node.id] = new_node
+        self.selected_id = new_node.id
+        return new_node.id
+
+    def split_to_child(self, node_id: str, position: int) -> str:
+        """Keep text before position and continue in a new first child."""
+        node = self.nodes[node_id]
+        position = max(0, min(len(node.text), position))
+        self._record()
+        child = Node(uuid4().hex, text=node.text[position:], parent=node_id)
+        node.text = node.text[:position]
+        node.children.insert(0, child.id)
+        node.collapsed = False
+        self.nodes[child.id] = child
+        self.selected_id = child.id
+        return child.id
+
+    def indent(self, node_id: str) -> bool:
+        siblings = self._siblings(node_id)
+        index = siblings.index(node_id)
+        if index == 0 or node_id == self.focus_id:
+            self.boundary()
+            return False
+        self._record()
+        parent_id = siblings[index - 1]
+        siblings.pop(index)
+        parent = self.nodes[parent_id]
+        parent.children.append(node_id)
+        parent.collapsed = False
+        self.nodes[node_id].parent = parent_id
+        self.selected_id = node_id
+        return True
+
+    def outdent(self, node_id: str) -> bool:
+        node = self.nodes[node_id]
+        parent_id = node.parent
+        if parent_id is None or node_id == self.focus_id or parent_id == self.focus_id:
+            self.boundary()
+            return False
+        self._record()
+        parent = self.nodes[parent_id]
+        parent.children.remove(node_id)
+        siblings = self._siblings(parent_id)
+        siblings.insert(siblings.index(parent_id) + 1, node_id)
+        node.parent = parent.parent
+        self.selected_id = node_id
+        return True
+
+    def promote_to_root(self, node_id: str) -> bool:
+        """Move a whole branch after its root ancestor in one transaction."""
+        node = self.nodes[node_id]
+        if node.parent is None:
+            self.boundary()
+            return False
+        root_id = node.parent
+        while self.nodes[root_id].parent is not None:
+            root_id = self.nodes[root_id].parent
+        self._record()
+        self.nodes[node.parent].children.remove(node_id)
+        self.roots.insert(self.roots.index(root_id) + 1, node_id)
+        node.parent = None
+        self.focus_id = None
+        self.selected_id = node_id
+        return True
+
+    def move(self, node_id: str, direction: int) -> bool:
+        if direction not in (-1, 1):
+            raise ValueError("direction must be -1 or 1")
+        siblings = self._siblings(node_id)
+        index = siblings.index(node_id)
+        target = index + direction
+        if target < 0 or target >= len(siblings) or node_id == self.focus_id:
+            self.boundary()
+            return False
+        self._record()
+        siblings[index], siblings[target] = siblings[target], siblings[index]
+        self.selected_id = node_id
+        return True
+
+    def set_collapsed(self, node_id: str, collapsed: bool):
+        if type(collapsed) is not bool:
+            raise TypeError("collapsed must be boolean")
+        node = self.nodes[node_id]
+        if node.collapsed != collapsed:
+            self._record()
+            node.collapsed = collapsed
+            self.selected_id = node_id
+
+    def toggle_collapse(self, node_id: str):
+        self.set_collapsed(node_id, not self.nodes[node_id].collapsed)
+
+    def toggle_completed(self, node_id: str):
+        self._record()
+        self.nodes[node_id].completed = not self.nodes[node_id].completed
+        self.selected_id = node_id
+
+    def delete(self, node_id: str) -> str:
+        node = self.nodes[node_id]
+        self._record()
+        siblings = self._siblings(node_id)
+        index = siblings.index(node_id)
+        siblings.remove(node_id)
+        target = (siblings[min(index, len(siblings) - 1)] if siblings else node.parent)
+        stack = [node_id]
+        deleted = set()
+        while stack:
+            current = stack.pop()
+            deleted.add(current)
+            stack.extend(self.nodes[current].children)
+            del self.nodes[current]
+        if not self.roots:
+            blank = Node(uuid4().hex)
+            self.nodes[blank.id] = blank
+            self.roots = [blank.id]
+            target = blank.id
+        if self.focus_id in deleted:
+            self.focus_id = node.parent if node.parent in self.nodes else None
+        self.selected_id = target if target in self.nodes else self.roots[0]
+        return self.selected_id
+
+    def merge_previous(self, node_id: str) -> Optional[Tuple[str, int]]:
+        """Join a previous sibling; preserve both notes and every descendant.
+
+        No implicit cross-parent merge is performed. At the first child, the
+        GUI may offer an explicit outdent instead. This makes Backspace safe
+        even when either branch contains collapsed descendants.
+        """
+        siblings = self._siblings(node_id)
+        index = siblings.index(node_id)
+        if index == 0 or node_id == self.focus_id:
+            self.boundary()
+            return None
+        self._record()
+        previous_id = siblings[index - 1]
+        previous = self.nodes[previous_id]
+        node = self.nodes[node_id]
+        cursor = len(previous.text)
+        previous.text += node.text
+        if node.note:
+            previous.note += ("\n" if previous.note else "") + node.note
+        for child in node.children:
+            self.nodes[child].parent = previous_id
+        previous.children.extend(node.children)
+        previous.collapsed = False
+        siblings.pop(index)
+        del self.nodes[node_id]
+        self.selected_id = previous_id
+        return previous_id, cursor
+
+    def zoom(self, node_id: Optional[str]):
+        if node_id is not None and node_id not in self.nodes:
+            raise KeyError(node_id)
+        self.boundary()
+        self.focus_id = node_id
+        if node_id is not None:
+            self.selected_id = node_id
+

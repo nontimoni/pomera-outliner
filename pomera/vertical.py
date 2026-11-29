@@ -1,0 +1,627 @@
+"""Editable top-to-bottom text with columns progressing from right to left.
+
+Only presentation changes: stored text remains ordinary Unicode. Qt's native
+text cursor provides clipboard and editing semantics; a QWidget paints vertical
+graphemes and exposes its real caret to the platform input method. This is a
+plain-text layout, not a complete Japanese publishing/kinsoku engine.
+"""
+import bisect
+import math
+import unicodedata
+from dataclasses import dataclass
+
+from PyQt5.QtCore import Qt, QPoint, QRect, QRectF, QTextBoundaryFinder, QTimer, pyqtSignal
+from PyQt5.QtGui import QColor, QFont, QFontMetricsF, QInputMethodEvent, QPainter, QPalette, QTextCharFormat, QTextCursor
+from PyQt5.QtWidgets import QApplication, QPlainTextEdit, QWidget
+
+
+def utf16_length(text):
+    return len(text.encode("utf-16-le")) // 2
+
+
+def utf16_slice(text, start, end=None):
+    encoded = text.encode("utf-16-le")
+    return encoded[start * 2:None if end is None else end * 2].decode("utf-16-le", errors="ignore")
+
+
+def graphemes(text):
+    """Yield (text, UTF-16 start, UTF-16 end), preserving combining/ZWJ units."""
+    encoded = text.encode("utf-16-le")
+    finder = QTextBoundaryFinder(QTextBoundaryFinder.Grapheme, text)
+    start = 0
+    end = finder.toNextBoundary()
+    while end >= 0:
+        yield encoded[start * 2:end * 2].decode("utf-16-le"), start, end
+        start, end = end, finder.toNextBoundary()
+
+
+_VERTICAL_FORMS = str.maketrans({
+    "、": "︑", "。": "︒", "，": "︐", "：": "︓", "；": "︔",
+    "！": "︕", "？": "︖", "〔": "︹", "〕": "︺", "【": "︻", "】": "︼",
+    "《": "︽", "》": "︾", "〈": "︿", "〉": "﹀", "「": "﹁", "」": "﹂",
+    "『": "﹃", "』": "﹄", "（": "︵", "）": "︶", "［": "﹇", "］": "﹈",
+    "｛": "︷", "｝": "︸", "…": "︙", "‥": "︰",
+})
+_SIDEWAYS = set("ーｰ‐‑–—―〜～")
+_SMALL_KANA = set("ぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶㇰㇱㇲㇳㇴㇵㇶㇷㇸㇹㇺㇻㇼㇽㇾㇿ")
+
+
+def rotated_grapheme(text):
+    if not text:
+        return False
+    char = text[0]
+    if char in _SIDEWAYS:
+        return True
+    if 0x21 <= ord(char) <= 0x7e:
+        return True
+    return unicodedata.name(char, "").startswith(("LATIN ", "GREEK ", "CYRILLIC "))
+
+
+@dataclass
+class VerticalGlyph:
+    text: str
+    start: int
+    end: int
+    column: int
+    row: float
+    rect: QRectF
+
+
+class VerticalLayout:
+    """Unwrapped vertical lines. Only an explicit newline starts a left column."""
+
+    def __init__(self, text, font, height=None, padding=4):
+        self.text = text
+        self.font = QFont(font)
+        self.padding = max(0, int(padding))
+        metrics = QFontMetricsF(self.font)
+        em = max(metrics.horizontalAdvance("あ"), metrics.height())
+        self.cell_height = max(8, int(math.ceil(em * 1.08)))
+        self.column_width = max(10, int(math.ceil(em * 1.45)))
+        self.glyphs = []
+        self._positions = {0: (0, 0.0)}
+        column, offset = 0, 0.0
+        longest = 0.0
+        for cluster, start, end in graphemes(text):
+            if cluster in ("\n", "\r", "\r\n", "\u2029"):
+                self._positions[start] = (column, offset)
+                column += 1
+                offset = 0.0
+                self._positions[end] = (column, offset)
+                continue
+            if cluster == "\t":
+                advance = self.cell_height * 2
+            elif cluster == " ":
+                advance = self.cell_height / 2
+            elif rotated_grapheme(cluster) and cluster[0] not in _SIDEWAYS:
+                advance = max(2.0, metrics.horizontalAdvance(cluster))
+            else:
+                advance = float(self.cell_height)
+            self._positions[start] = (column, offset)
+            self.glyphs.append(VerticalGlyph(cluster, start, end, column, offset / self.cell_height,
+                                             QRectF(0, self.padding + offset, self.cell_height, advance)))
+            offset += advance
+            longest = max(longest, offset)
+            self._positions[end] = (column, offset)
+        self.columns = column + 1
+        self.width = self.columns * self.column_width + self.padding * 2
+        self.height = int(math.ceil(max(self.cell_height, longest))) + self.padding * 2 + 2
+        for glyph in self.glyphs:
+            glyph.rect.moveLeft(self._column_x(glyph.column))
+        self.boundaries = sorted(self._positions)
+        self._column_positions = {}
+        self._column_glyphs = {}
+        for position, (col, y) in self._positions.items():
+            self._column_positions.setdefault(col, []).append((y, position))
+        for glyph in self.glyphs:
+            self._column_glyphs.setdefault(glyph.column, []).append(glyph)
+        self._column_offsets = {col: [y for y, _ in positions]
+                                for col, positions in self._column_positions.items()}
+        self._column_bottoms = {col: [glyph.rect.bottom() for glyph in glyphs]
+                                for col, glyphs in self._column_glyphs.items()}
+
+    def _column_x(self, column):
+        return self.width - self.padding - (column + 1) * self.column_width + (self.column_width - self.cell_height) / 2
+
+    def position_location(self, position):
+        index = max(0, bisect.bisect_right(self.boundaries, max(0, position)) - 1)
+        return self._positions[self.boundaries[index]]
+
+    def caret(self, position):
+        column, offset = self.position_location(position)
+        return QRect(int(self._column_x(column)), int(self.padding + offset), self.cell_height, 2)
+
+    def position_at(self, point):
+        column = max(0, min(self.columns - 1, int((self.width - self.padding - point.x()) / self.column_width)))
+        return self._nearest_position(column, point.y() - self.padding, 0)
+
+    def _nearest_position(self, column, offset, fallback):
+        positions = self._column_positions.get(column, [])
+        index = bisect.bisect_left(self._column_offsets.get(column, []), offset)
+        choices = [(abs(y - offset), position) for y, position in positions[max(0, index - 1):index + 1]]
+        return min(choices)[1] if choices else fallback
+
+    def adjacent_column(self, position, delta):
+        column, offset = self.position_location(position)
+        target = column + delta
+        return self._nearest_position(target, offset, position)
+
+    def glyphs_in_rect(self, rect):
+        """Visit only exposed columns and glyph rows, including very long lines."""
+        rect = QRectF(rect)
+        if rect.isEmpty():
+            return
+        first = max(0, int(math.floor((self.width - self.padding - rect.right()) / self.column_width)) - 1)
+        last = min(self.columns - 1, int(math.floor((self.width - self.padding - rect.left()) / self.column_width)) + 1)
+        for column in range(first, last + 1):
+            glyphs = self._column_glyphs.get(column, [])
+            start = bisect.bisect_left(self._column_bottoms.get(column, []), rect.top())
+            for index in range(start, len(glyphs)):
+                glyph = glyphs[index]
+                if glyph.rect.top() > rect.bottom():
+                    break
+                if glyph.rect.intersects(rect):
+                    yield glyph
+
+
+def _draw_glyph(painter, glyph, font, color):
+    painter.save()
+    painter.setFont(font)
+    painter.setPen(color)
+    rect = QRectF(glyph.rect)
+    text = glyph.text.translate(_VERTICAL_FORMS)
+    if rotated_grapheme(glyph.text) and text == glyph.text:
+        painter.translate(rect.center())
+        painter.rotate(90)
+        rotated = QRectF(-rect.height() / 2, -rect.width() / 2, rect.height(), rect.width())
+        painter.drawText(rotated, Qt.AlignCenter | Qt.TextSingleLine, text)
+    else:
+        if text and text[0] in _SMALL_KANA:
+            rect.translate(rect.width() * 0.12, -rect.height() * 0.12)
+        painter.drawText(rect, Qt.AlignCenter | Qt.TextSingleLine, text)
+    painter.restore()
+
+
+def draw_vertical_text(painter, rect, text, font, color, layout=None):
+    """Paint plain text, aligned to rect's right edge; return its layout."""
+    rect = QRectF(rect)
+    layout = layout or VerticalLayout(text, font, rect.height())
+    painter.save()
+    painter.setClipRect(rect, Qt.IntersectClip)
+    painter.translate(rect.right() - layout.width, rect.top())
+    for glyph in layout.glyphs_in_rect(painter.clipBoundingRect()):
+        _draw_glyph(painter, glyph, font, color)
+    painter.restore()
+    return layout
+
+
+class _TextEngine(QPlainTextEdit):
+    def process_key(self, event):
+        super().keyPressEvent(event)
+
+    def process_input_method(self, event):
+        super().inputMethodEvent(event)
+
+
+class VerticalEditor(QWidget):
+    textEdited = pyqtSignal(str)
+    textChanged = pyqtSignal()
+    cursorPositionChanged = pyqtSignal()
+    layoutChanged = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_InputMethodEnabled, True)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setCursor(Qt.IBeamCursor)
+        self._engine = _TextEngine(self)
+        self._engine.hide()
+        self._engine.setUndoRedoEnabled(False)
+        self._engine.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self._engine.document().setDocumentMargin(0)
+        self._setting = False
+        self._last_text = ""
+        self._placeholder = ""
+        self.preedit = ""
+        self.composing = False
+        self._preedit_attributes = []
+        self._preedit_cursor = 0
+        self._preedit_cursor_visible = True
+        self._preedit_cursor_color = None
+        self._mouse_anchor = None
+        self._cache = None
+        self._content_width = None
+        self._content_offset = QPoint()
+        self._blink_visible = True
+        self._blink = QTimer(self)
+        self._blink.setInterval(max(200, QApplication.cursorFlashTime() // 2))
+        self._blink.timeout.connect(self._blink_cursor)
+        self._engine.textChanged.connect(self._text_changed)
+        self._engine.cursorPositionChanged.connect(self._cursor_changed)
+        self._engine.selectionChanged.connect(self.update)
+
+    def _text_changed(self):
+        self._cache = None
+        text = self.text()
+        # QTextDocument can notify for preedit formatting alone. Only committed
+        # changes belong in the outline's save/undo transactions.
+        if text != self._last_text:
+            self._last_text = text
+            self.textChanged.emit()
+            if not self._setting:
+                self.textEdited.emit(text)
+        self.layoutChanged.emit()
+        self.update()
+        self._update_input_method()
+
+    def _cursor_changed(self):
+        if self.preedit:
+            self._cache = None
+        self._blink_visible = True
+        self.cursorPositionChanged.emit()
+        self.update()
+        self._update_input_method()
+
+    def _update_input_method(self):
+        if self.hasFocus():
+            QApplication.inputMethod().update(Qt.ImQueryInput)
+
+    def _display_text(self):
+        if not self.preedit:
+            return self.text()
+        position = self.cursorPosition()
+        return utf16_slice(self.text(), 0, position) + self.preedit + utf16_slice(self.text(), position)
+
+    def _layout(self, height=None):
+        text = self._display_text()
+        key = (text, self.font().toString())
+        if self._cache is None or self._cache[0] != key:
+            self._cache = (key, VerticalLayout(text, self.font()))
+        return self._cache[1]
+
+    def needed_width(self, height=None):
+        return self._layout(height).width
+
+    def needed_height(self):
+        return self._layout().height
+
+    def set_content_view(self, content_rect, viewport_rect):
+        """Show a clipped part of a field without allocating a content-sized widget."""
+        visible = content_rect.intersected(viewport_rect)
+        if visible.isEmpty():
+            visible = QRect(0, 0, 0, 0)
+        self._content_width = content_rect.width()
+        self._content_offset = content_rect.topLeft() - visible.topLeft()
+        self.setGeometry(visible)
+        self.update()
+        self._update_input_method()
+
+    def _text_origin(self, layout):
+        width = self.width() if self._content_width is None else self._content_width
+        return self._content_offset + QPoint(width - layout.width, 0)
+
+    def _display_position(self, position):
+        if self.preedit and position > self.cursorPosition():
+            return position + utf16_length(self.preedit)
+        return position
+
+    def caret_rect(self):
+        layout = self._layout()
+        position = self.cursorPosition() + (self._preedit_cursor if self.preedit else 0)
+        return layout.caret(position).translated(self._text_origin(layout))
+
+    def text(self):
+        return self._engine.toPlainText()
+
+    def toPlainText(self):
+        return self.text()
+
+    def setText(self, text):
+        self._setting = True
+        self.preedit = ""
+        self.composing = False
+        self._cache = None
+        try:
+            self._engine.setPlainText(text)
+        finally:
+            self._setting = False
+        self.update()
+
+    def setPlainText(self, text):
+        self.setText(text)
+
+    def cursorPosition(self):
+        return self._engine.textCursor().position()
+
+    def setCursorPosition(self, position):
+        cursor = self._engine.textCursor()
+        cursor.setPosition(max(0, min(utf16_length(self.text()), int(position))))
+        self._engine.setTextCursor(cursor)
+
+    def textCursor(self):
+        return self._engine.textCursor()
+
+    def setTextCursor(self, cursor):
+        self._engine.setTextCursor(cursor)
+
+    def hasSelectedText(self):
+        return self.textCursor().hasSelection()
+
+    def selectedText(self):
+        return self.textCursor().selectedText().replace("\u2029", "\n")
+
+    def selectionStart(self):
+        cursor = self.textCursor()
+        return cursor.selectionStart() if cursor.hasSelection() else -1
+
+    def setSelection(self, start, length):
+        cursor = self.textCursor()
+        limit = utf16_length(self.text())
+        cursor.setPosition(max(0, min(limit, start)))
+        cursor.setPosition(max(0, min(limit, start + length)), QTextCursor.KeepAnchor)
+        self.setTextCursor(cursor)
+
+    def insert(self, text):
+        cursor = self.textCursor()
+        cursor.insertText(text)
+        self.setTextCursor(cursor)
+
+    def insertPlainText(self, text):
+        self.insert(text)
+
+    def selectAll(self):
+        self._engine.selectAll()
+
+    def cut(self):
+        self._engine.cut()
+
+    def copy(self):
+        self._engine.copy()
+
+    def paste(self):
+        self._engine.paste()
+
+    def document(self):
+        return self._engine.document()
+
+    def setUndoRedoEnabled(self, enabled):
+        self._engine.setUndoRedoEnabled(enabled)
+
+    def setPlaceholderText(self, text):
+        self._placeholder = text
+        self.update()
+
+    def setFont(self, font):
+        super().setFont(font)
+        if hasattr(self, "_engine"):
+            self._engine.setFont(font)
+            self._cache = None
+            self.layoutChanged.emit()
+            self._update_input_method()
+
+    def setTextMargins(self, *_):
+        pass
+
+    def setMaxLength(self, *_):
+        pass
+
+    def setFrame(self, *_):
+        pass
+
+    def setLineWrapMode(self, *_):
+        pass
+
+    def cursorPositionAt(self, point):
+        layout = self._layout()
+        local = point - self._text_origin(layout)
+        position = layout.position_at(local)
+        if self.preedit:
+            anchor = self.cursorPosition()
+            if position > anchor:
+                position = max(anchor, position - utf16_length(self.preedit))
+        return max(0, min(utf16_length(self.text()), position))
+
+    def _move(self, position, keep_anchor=False):
+        cursor = self.textCursor()
+        cursor.setPosition(max(0, min(utf16_length(self.text()), position)),
+                           QTextCursor.KeepAnchor if keep_anchor else QTextCursor.MoveAnchor)
+        self.setTextCursor(cursor)
+
+    def _grapheme_neighbor(self, direction):
+        finder = QTextBoundaryFinder(QTextBoundaryFinder.Grapheme, self.text())
+        finder.setPosition(self.cursorPosition())
+        position = finder.toPreviousBoundary() if direction < 0 else finder.toNextBoundary()
+        return self.cursorPosition() if position < 0 else position
+
+    def keyPressEvent(self, event):
+        if self.preedit:
+            # The platform IME has already had the key. A leftover Return must
+            # never turn its conversion confirmation into a document newline.
+            event.accept()
+            return
+        mods = event.modifiers()
+        simple = mods in (Qt.NoModifier, Qt.ShiftModifier)
+        shift = bool(mods & Qt.ShiftModifier)
+        key = event.key()
+        if not self.preedit and simple and key in (Qt.Key_Up, Qt.Key_Down, Qt.Key_Left, Qt.Key_Right):
+            if key in (Qt.Key_Up, Qt.Key_Down):
+                if self.hasSelectedText() and not shift:
+                    cursor = self.textCursor()
+                    target = cursor.selectionStart() if key == Qt.Key_Up else cursor.selectionEnd()
+                else:
+                    target = self._grapheme_neighbor(-1 if key == Qt.Key_Up else 1)
+            else:
+                target = self._layout().adjacent_column(self.cursorPosition(), 1 if key == Qt.Key_Left else -1)
+            self._move(target, shift)
+            event.accept()
+        elif not self.preedit and simple and key in (Qt.Key_Home, Qt.Key_End):
+            layout = self._layout()
+            column, _ = layout.position_location(self.cursorPosition())
+            positions = [p for _, p in layout._column_positions[column]]
+            self._move(min(positions) if key == Qt.Key_Home else max(positions), shift)
+            event.accept()
+        elif not self.preedit and mods == Qt.NoModifier and key in (Qt.Key_Backspace, Qt.Key_Delete):
+            cursor = self.textCursor()
+            if not cursor.hasSelection():
+                cursor.setPosition(self._grapheme_neighbor(-1 if key == Qt.Key_Backspace else 1), QTextCursor.KeepAnchor)
+            cursor.removeSelectedText()
+            self.setTextCursor(cursor)
+            event.accept()
+        else:
+            self._engine.process_key(event)
+
+    def inputMethodEvent(self, event):
+        self.preedit = event.preeditString()
+        self.composing = bool(self.preedit)
+        self._preedit_attributes = event.attributes()
+        self._preedit_cursor = utf16_length(self.preedit)
+        self._preedit_cursor_visible = True
+        self._preedit_cursor_color = None
+        for attribute in self._preedit_attributes:
+            if attribute.type == QInputMethodEvent.Cursor:
+                self._preedit_cursor = max(0, min(utf16_length(self.preedit), attribute.start))
+                self._preedit_cursor_visible = attribute.length != 0
+                # Qt commonly supplies an invalid QVariant here. PyQt5's
+                # conversion of that optional Cursor.value can segfault; the
+                # surrounding text color is the documented default.
+        self._engine.process_input_method(event)
+        self._cache = None
+        self.layoutChanged.emit()
+        self.update()
+        self._update_input_method()
+        event.accept()
+
+    def inputMethodQuery(self, query):
+        cursor = self.textCursor()
+        if query == Qt.ImEnabled:
+            return self.isEnabled()
+        if query in (Qt.ImCursorRectangle, Qt.ImMicroFocus):
+            return QRectF(self.caret_rect())
+        if query == Qt.ImAnchorRectangle:
+            layout = self._layout()
+            return QRectF(layout.caret(self._display_position(cursor.anchor())).translated(self._text_origin(layout)))
+        if query == Qt.ImFont:
+            return self.font()
+        if query in (Qt.ImCursorPosition, Qt.ImAbsolutePosition):
+            return cursor.position()
+        if query == Qt.ImAnchorPosition:
+            return cursor.anchor()
+        if query == Qt.ImSurroundingText:
+            return self.text()
+        if query == Qt.ImCurrentSelection:
+            return self.selectedText()
+        if query == Qt.ImTextBeforeCursor:
+            return utf16_slice(self.text(), 0, cursor.position())
+        if query == Qt.ImTextAfterCursor:
+            return utf16_slice(self.text(), cursor.position())
+        if query == Qt.ImHints:
+            return self.inputMethodHints()
+        if query == Qt.ImMaximumTextLength:
+            return None
+        return super().inputMethodQuery(query)
+
+    def _preedit_format(self, start, end):
+        for attribute in self._preedit_attributes:
+            if attribute.type == QInputMethodEvent.TextFormat and attribute.start < end and attribute.start + attribute.length > start:
+                value = attribute.value
+                if isinstance(value, QTextCharFormat):
+                    return value
+                if hasattr(value, "toCharFormat"):
+                    return value.toCharFormat()
+        return None
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        visible = QRectF(event.rect()).intersected(QRectF(self.visibleRegion().boundingRect()))
+        painter.setClipRect(visible)
+        palette = self.palette()
+        painter.fillRect(self.rect(), palette.color(QPalette.Base))
+        if not self.text() and not self.preedit:
+            draw_vertical_text(painter, self.rect(), self._placeholder, self.font(), palette.color(QPalette.PlaceholderText))
+        else:
+            layout = self._layout()
+            painter.translate(self._text_origin(layout))
+            cursor = self.textCursor()
+            selection_start = self._display_position(cursor.selectionStart())
+            selection_end = self._display_position(cursor.selectionEnd())
+            pre_start = cursor.position()
+            pre_end = pre_start + utf16_length(self.preedit)
+            for glyph in layout.glyphs_in_rect(painter.clipBoundingRect()):
+                color = palette.color(QPalette.Text)
+                selected = selection_start < glyph.end and selection_end > glyph.start
+                preedit = bool(self.preedit) and pre_start < glyph.end and pre_end > glyph.start
+                fmt = self._preedit_format(glyph.start - pre_start, glyph.end - pre_start) if preedit else None
+                if selected:
+                    painter.fillRect(glyph.rect, palette.color(QPalette.Highlight))
+                    color = palette.color(QPalette.HighlightedText)
+                if fmt is not None:
+                    if fmt.hasProperty(QTextCharFormat.BackgroundBrush):
+                        painter.fillRect(glyph.rect, fmt.background())
+                    if fmt.hasProperty(QTextCharFormat.ForegroundBrush):
+                        color = fmt.foreground().color()
+                _draw_glyph(painter, glyph, self.font(), color)
+                underline = preedit
+                if fmt is not None and fmt.hasProperty(QTextCharFormat.TextUnderlineStyle):
+                    underline = fmt.fontUnderline()
+                if underline:
+                    painter.setPen(color)
+                    painter.drawLine(QPoint(int(glyph.rect.right()), int(glyph.rect.top())),
+                                     QPoint(int(glyph.rect.right()), int(glyph.rect.bottom())))
+            painter.resetTransform()
+        if self.hasFocus() and self._blink_visible and (not self.preedit or self._preedit_cursor_visible):
+            painter.fillRect(self.caret_rect(), self._preedit_cursor_color or palette.color(QPalette.Text))
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.LeftButton:
+            super().mousePressEvent(event)
+            return
+        if self.preedit:
+            QApplication.inputMethod().commit()
+        self.setFocus(Qt.MouseFocusReason)
+        target = self.cursorPositionAt(event.pos())
+        self._move(target, bool(event.modifiers() & Qt.ShiftModifier))
+        self._mouse_anchor = self.textCursor().anchor()
+        event.accept()
+
+    def mouseMoveEvent(self, event):
+        if self._mouse_anchor is not None and event.buttons() & Qt.LeftButton:
+            cursor = self.textCursor()
+            cursor.setPosition(self._mouse_anchor)
+            cursor.setPosition(self.cursorPositionAt(event.pos()), QTextCursor.KeepAnchor)
+            self.setTextCursor(cursor)
+            event.accept()
+        else:
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._mouse_anchor = None
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            cursor = self.textCursor()
+            cursor.setPosition(self.cursorPositionAt(event.pos()))
+            cursor.select(QTextCursor.WordUnderCursor)
+            self.setTextCursor(cursor)
+            event.accept()
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        self._blink_visible = True
+        self._blink.start()
+        self._update_input_method()
+        self.update()
+
+    def focusOutEvent(self, event):
+        self._blink.stop()
+        super().focusOutEvent(event)
+        self.update()
+
+    def _blink_cursor(self):
+        self._blink_visible = not self._blink_visible
+        self.update(self.caret_rect().adjusted(-1, -1, 1, 1))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_input_method()
+        self.update()

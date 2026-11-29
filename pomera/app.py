@@ -1,0 +1,1426 @@
+"""Native Qt editor. Only the current field has an editor widget.
+
+The outline is flat in memory; the viewport paints only visible screen rows.
+Qt provides text selection, clipboard integration and platform input methods.
+"""
+import bisect
+import html
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+from PyQt5.QtCore import Qt, QEvent, QRect, QSettings, QTimer
+from PyQt5.QtGui import QColor, QFont, QFontMetrics, QPainter, QPolygon, QKeySequence, QPalette
+from PyQt5.QtCore import QPoint
+from PyQt5.QtWidgets import (
+    QAbstractScrollArea, QAction, QActionGroup, QApplication, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
+    QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSizePolicy, QSpinBox, QStackedWidget, QStyleFactory, QTabBar, QVBoxLayout, QWidget,
+)
+
+from .session import DocumentSession, WorkspaceSession, SaveAsTransitionError, default_save_name
+
+
+INDENT = 28
+TITLE_HEIGHT = 38
+NOTE_LINE = 24
+THEME_LABELS = {"dark": "青系", "black": "黒系", "green": "緑系"}
+
+THEMES = {
+    "dark": {
+        "background": "#131b29", "active": "#1c2b40", "text": "#ffffff",
+        "muted": "#b1c2d9", "note": "#ffffff", "completed": "#ffffff",
+        "guide": "#2c425e", "triangle": "#8eb9e8", "branch": "#a6cefa",
+        "bullet": "#8ab7e8", "link": "#b1d5ff", "hover": "#263d59",
+        "selection": "#245c91", "selection_text": "#ffffff",
+        "border": "#344b68", "error": "#ffacae", "accent": "#4daafc",
+    },
+    "black": {
+        "background": "#141414", "active": "#222222", "text": "#ffffff",
+        "muted": "#bebebe", "note": "#ffffff", "completed": "#ffffff",
+        "guide": "#393939", "triangle": "#b8b8b8", "branch": "#d0d0d0",
+        "bullet": "#adadad", "link": "#dedede", "hover": "#303030",
+        "selection": "#484848", "selection_text": "#ffffff",
+        "border": "#414141", "error": "#ffacae", "accent": "#d0d0d0",
+    },
+    "green": {
+        "background": "#141d19", "active": "#213029", "text": "#ffffff",
+        "muted": "#b4c7bc", "note": "#ffffff", "completed": "#ffffff",
+        "guide": "#34473d", "triangle": "#93b8a3", "branch": "#b4d2bf",
+        "bullet": "#94b4a1", "link": "#c0ddca", "hover": "#2b4035",
+        "selection": "#345f49", "selection_text": "#ffffff",
+        "border": "#3d5447", "error": "#ffacae", "accent": "#70bc94",
+    },
+}
+
+
+def utf16_position(text, position):
+    return len(text[:position].encode("utf-16-le")) // 2
+
+
+def python_position(text, position):
+    return len(text.encode("utf-16-le")[:position * 2].decode("utf-16-le", errors="ignore"))
+
+
+class OutlineView(QAbstractScrollArea):
+    def __init__(self, window):
+        super().__init__()
+        self.window = window
+        self.outline = window.outline
+        self.rows = []
+        self.offsets = [0]
+        self.widths = []
+        self.row_lookup = {}
+        self.edit_id = None
+        self.edit_field = "text"
+        self.composing = False
+        self.loading = False
+        self._sentence_pending = None
+        self.font_body = QFont(QApplication.font())
+        self.font_body.setPointSize(window.font_size)
+        self.font_note = QFont(self.font_body)
+        self.font_note.setPointSize(max(8, window.font_size - 2))
+        self.metrics = QFontMetrics(self.font_body)
+        self.note_metrics = QFontMetrics(self.font_note)
+        self.indent = max(INDENT, self.metrics.height() + 6)
+        self.title_height = max(TITLE_HEIGHT, self.metrics.height() + 12)
+        self.note_line = max(NOTE_LINE, self.note_metrics.height() + 6)
+        self.setFrameShape(QAbstractScrollArea.NoFrame)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.create_editors()
+        for widget in (self.title_edit, self.note_edit):
+            widget.installEventFilter(self)
+            widget.setContextMenuPolicy(Qt.CustomContextMenu)
+            widget.customContextMenuRequested.connect(lambda pos, widget=widget: self.context_menu(widget, pos))
+            widget.hide()
+        self.title_edit.textEdited.connect(lambda text: self.edited("text", text))
+        self.note_edit.textChanged.connect(lambda: self.edited("note", self.note_edit.toPlainText()))
+        self.title_edit.cursorPositionChanged.connect(self.ensure_caret)
+        self.rebuild()
+
+    def create_editors(self):
+        self.title_edit = QLineEdit(self.viewport())
+        self.title_edit.setMaxLength(2147483647)
+        self.title_edit.setFrame(False)
+        self.title_edit.setFont(self.font_body)
+        self.title_edit.setTextMargins(0, 0, 0, 0)
+        self.title_edit.setPlaceholderText("")
+        self.note_edit = QPlainTextEdit(self.viewport())
+        self.note_edit.setFont(self.font_note)
+        self.note_edit.setFrameShape(QPlainTextEdit.NoFrame)
+        self.note_edit.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self.note_edit.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.note_edit.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.note_edit.setUndoRedoEnabled(False)
+        self.note_edit.setPlaceholderText("ノートを書く…（Escで本文に戻る）")
+        self.note_edit.document().setDocumentMargin(0)
+
+    def set_font_size(self, size):
+        self.font_body.setPointSize(size)
+        self.font_note.setPointSize(max(8, size - 2))
+        self.metrics = QFontMetrics(self.font_body)
+        self.note_metrics = QFontMetrics(self.font_note)
+        self.indent = max(INDENT, self.metrics.height() + 6)
+        self.title_height = max(TITLE_HEIGHT, self.metrics.height() + 12)
+        self.note_line = max(NOTE_LINE, self.note_metrics.height() + 6)
+        title_font = QFont(self.font_body)
+        if self.edit_id in self.outline.nodes:
+            title_font.setStrikeOut(self.outline.nodes[self.edit_id].completed)
+        self.title_edit.setFont(title_font)
+        self.note_edit.setFont(self.font_note)
+        self.widths = [self.node_width(node_id, depth) for node_id, depth in self.rows]
+        self.recalculate_offsets()
+        self.ensure_caret()
+
+    def node_width(self, node_id, depth):
+        node = self.outline.nodes[node_id]
+        note_width = max((self.note_metrics.horizontalAdvance(line) for line in node.note.split("\n")), default=0)
+        return 84 + depth * self.indent + max(self.metrics.horizontalAdvance(node.text), note_width)
+
+    def node_height(self, node_id):
+        node = self.outline.nodes[node_id]
+        lines = len(node.note.split("\n")) if node.note else 0
+        if node_id == self.edit_id and self.edit_field == "note":
+            lines = max(lines, 1)
+        return self.title_height + lines * self.note_line + (8 if lines else 0)
+
+    def rebuild(self, selected=None, cursor=None, field="text"):
+        if selected is None:
+            selected = self.outline.selected_id
+        self.title_edit.hide()
+        self.note_edit.hide()
+        self.edit_id = selected
+        self.edit_field = field
+        self.rows = self.outline.visible_rows()
+        self.row_lookup = {node_id: row for row, (node_id, _) in enumerate(self.rows)}
+        if selected not in self.row_lookup:
+            selected = self.rows[0][0]
+            self.edit_id = selected
+        self.widths = [self.node_width(node_id, depth) for node_id, depth in self.rows]
+        self.recalculate_offsets()
+        self.begin_edit(selected, field, cursor)
+        self.window.update_breadcrumbs()
+
+    def recalculate_offsets(self):
+        self.offsets = [16]
+        for node_id, _ in self.rows:
+            self.offsets.append(self.offsets[-1] + self.node_height(node_id))
+        self.update_scrollbars()
+
+    def update_scrollbars(self):
+        self.verticalScrollBar().setPageStep(self.viewport().height())
+        self.verticalScrollBar().setSingleStep(self.title_height)
+        self.verticalScrollBar().setRange(0, max(0, self.offsets[-1] + 48 - self.viewport().height()))
+        self.horizontalScrollBar().setPageStep(self.viewport().width())
+        self.horizontalScrollBar().setSingleStep(self.indent)
+        self.horizontalScrollBar().setRange(0, max(0, max(self.widths, default=0) + 24 - self.viewport().width()))
+        self.position_editor()
+        self.viewport().update()
+
+    def begin_edit(self, node_id, field="text", cursor=None):
+        if node_id not in self.row_lookup:
+            return
+        self._sentence_pending = None
+        selection_changed = self.outline.selected_id != node_id
+        if self.edit_id != node_id or self.edit_field != field:
+            self.outline.boundary()
+        self.edit_id = node_id
+        self.edit_field = field
+        self.outline.selected_id = node_id
+        self.composing = False
+        self.loading = True
+        self.title_edit.hide()
+        self.note_edit.hide()
+        node = self.outline.nodes[node_id]
+        title_font = QFont(self.font_body)
+        title_font.setStrikeOut(node.completed)
+        self.title_edit.setFont(title_font)
+        self.title_edit.setText(node.text)
+        self.note_edit.setPlainText(node.note)
+        self.loading = False
+        self.recalculate_offsets()
+        row = self.row_lookup[node_id]
+        top, bottom = self.offsets[row], self.offsets[row + 1]
+        bar = self.verticalScrollBar()
+        if top < bar.value():
+            bar.setValue(top)
+        elif bottom > bar.value() + self.viewport().height():
+            bar.setValue(bottom - self.viewport().height())
+        x = 48 + self.rows[row][1] * self.indent
+        hbar = self.horizontalScrollBar()
+        if x < hbar.value() or x > hbar.value() + self.viewport().width() - 80:
+            hbar.setValue(max(0, x - 48))
+        self.position_editor()
+        editor = self.title_edit if field == "text" else self.note_edit
+        editor.show()
+        editor.setFocus(Qt.OtherFocusReason)
+        if field == "text":
+            self.title_edit.setCursorPosition(utf16_position(node.text, len(node.text) if cursor is None else cursor))
+        else:
+            text_cursor = self.note_edit.textCursor()
+            text_cursor.movePosition(text_cursor.End)
+            self.note_edit.setTextCursor(text_cursor)
+        self.viewport().update()
+        self.window.update_status()
+        if selection_changed:
+            self.window.changed()
+
+    def position_editor(self):
+        if self.edit_id not in self.row_lookup:
+            return
+        row = self.row_lookup[self.edit_id]
+        depth = self.rows[row][1]
+        x = 48 + depth * self.indent - self.horizontalScrollBar().value()
+        y = self.offsets[row] - self.verticalScrollBar().value()
+        width = max(self.viewport().width() - x - 28, self.widths[row] - depth * self.indent - 48)
+        self.title_edit.setGeometry(x, y + 3, width, self.title_height - 6)
+        self.note_edit.setGeometry(x, y + self.title_height, width, self.node_height(self.edit_id) - self.title_height)
+
+    def ensure_caret(self, *_):
+        if self.loading or self.edit_id not in self.row_lookup or self.edit_field != "text":
+            return
+        row = self.row_lookup[self.edit_id]
+        text = self.title_edit.text()
+        cursor = python_position(text, self.title_edit.cursorPosition())
+        x = 48 + self.rows[row][1] * self.indent + self.metrics.horizontalAdvance(text[:cursor])
+        bar = self.horizontalScrollBar()
+        if x > bar.value() + self.viewport().width() - 40:
+            bar.setValue(x - self.viewport().width() + 40)
+        elif x < bar.value() + 24:
+            bar.setValue(max(0, x - 24))
+
+    def edited(self, field, text):
+        if self.loading or self.edit_id not in self.outline.nodes:
+            return
+        getattr(self.outline, "set_" + field)(self.edit_id, text)
+        row = self.row_lookup[self.edit_id]
+        self.widths[row] = self.node_width(self.edit_id, self.rows[row][1])
+        if field == "note":
+            self.recalculate_offsets()
+        else:
+            self.update_scrollbars()
+        self.ensure_caret()
+        self.window.changed()
+        if self.edit_id == self.outline.focus_id:
+            self.window.update_breadcrumbs()
+
+    def context_menu(self, editor, position):
+        menu = QMenu(self)
+        menu.addAction("元に戻す", lambda: self.window.mutate(self.outline.undo))
+        menu.addAction("やり直す", lambda: self.window.mutate(self.outline.redo))
+        menu.addSeparator()
+        menu.addAction("切り取り", editor.cut)
+        menu.addAction("コピー", editor.copy)
+        menu.addAction("貼り付け", editor.paste)
+        menu.addAction("すべて選択", editor.selectAll)
+        menu.exec_(editor.mapToGlobal(position))
+
+    def paintEvent(self, event):
+        colors = self.window.colors
+        painter = QPainter(self.viewport())
+        painter.fillRect(self.viewport().rect(), QColor(colors["background"]))
+        sy = self.verticalScrollBar().value()
+        sx = self.horizontalScrollBar().value()
+        start = max(0, bisect.bisect_right(self.offsets, sy) - 1)
+        for row in range(start, len(self.rows)):
+            node_id, depth = self.rows[row]
+            node = self.outline.nodes[node_id]
+            y = self.offsets[row] - sy
+            if y > self.viewport().height():
+                break
+            x = 48 + depth * self.indent - sx
+            active = node_id == self.edit_id
+            if active:
+                painter.fillRect(0, y, self.viewport().width(), self.node_height(node_id), QColor(colors["active"]))
+            if depth and x - 20 > 0:
+                painter.setPen(QColor(colors["guide"]))
+                painter.drawLine(x - self.indent - 9, y, x - self.indent - 9, y + self.node_height(node_id))
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(colors["triangle"]))
+            if node.children:
+                cx, cy = x - 28, y + self.title_height // 2
+                if node.collapsed and node_id != self.outline.focus_id:
+                    pts = [QPoint(cx - 3, cy - 5), QPoint(cx + 3, cy), QPoint(cx - 3, cy + 5)]
+                else:
+                    pts = [QPoint(cx - 5, cy - 3), QPoint(cx + 5, cy - 3), QPoint(cx, cy + 3)]
+                painter.drawPolygon(QPolygon(pts))
+            painter.setBrush(QColor(colors["branch"] if node.children else colors["bullet"]))
+            painter.drawEllipse(QPoint(x - 12, y + self.title_height // 2), 4, 4)
+            font = QFont(self.font_body)
+            font.setStrikeOut(node.completed)
+            painter.setFont(font)
+            painter.setPen(QColor(colors["completed"] if node.completed else colors["text"]))
+            if not (active and self.edit_field == "text"):
+                painter.drawText(QRect(x, y, max(self.widths[row], self.viewport().width()), self.title_height), Qt.AlignVCenter, node.text)
+            if node.note and not (active and self.edit_field == "note"):
+                painter.setFont(self.font_note)
+                painter.setPen(QColor(colors["note"]))
+                for line, text in enumerate(node.note.split("\n")):
+                    painter.drawText(QRect(x, y + self.title_height + line * self.note_line, self.widths[row], self.note_line), Qt.AlignVCenter, text)
+
+    def add_item_at_end(self):
+        if self.composing:
+            return
+        outline = self.outline
+        siblings = outline.roots if outline.focus_id is None else outline.nodes[outline.focus_id].children
+        if siblings:
+            last = outline.nodes[siblings[-1]]
+            if not (last.text or last.note or last.children or last.completed):
+                self.begin_edit(last.id, cursor=0)
+                return
+        new_id = outline.append_to_focus()
+        self.rebuild(new_id, cursor=0)
+        self.window.changed()
+
+    def focus_editor(self):
+        editor = self.title_edit if self.edit_field == "text" else self.note_edit
+        editor.setFocus(Qt.MouseFocusReason)
+
+    def delete_empty_item(self):
+        node = self.outline.nodes[self.edit_id]
+        if node.text or node.note or node.children or len(self.outline.nodes) == 1:
+            return
+        row = self.row_lookup[self.edit_id]
+        neighbor = (self.rows[row - 1][0] if row > 0 else
+                    self.rows[1][0] if len(self.rows) > 1 else None)
+        selected = self.outline.delete(self.edit_id)
+        self.rebuild(neighbor if neighbor is not None else selected)
+        self.window.changed()
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.LeftButton:
+            super().mousePressEvent(event)
+            return
+        if self.composing:
+            QApplication.inputMethod().commit()
+        row = bisect.bisect_right(self.offsets, event.y() + self.verticalScrollBar().value()) - 1
+        if row >= len(self.rows):
+            self.add_item_at_end()
+            return
+        if row < 0:
+            self.focus_editor()
+            return
+        node_id, depth = self.rows[row]
+        x = event.x() + self.horizontalScrollBar().value() - (48 + depth * self.indent)
+        if -38 <= x < -21 and self.outline.nodes[node_id].children:
+            self.window.mutate(lambda: self.outline.toggle_collapse(node_id), node_id)
+        elif -21 <= x < -4:
+            self.window.zoom(node_id)
+        else:
+            field = "note" if event.y() + self.verticalScrollBar().value() >= self.offsets[row] + self.title_height else "text"
+            self.begin_edit(node_id, field)
+            if field == "text":
+                self.title_edit.setCursorPosition(self.title_edit.cursorPositionAt(QPoint(max(0, x), 12)))
+
+    def scrollContentsBy(self, dx, dy):
+        self.position_editor()
+        self.viewport().update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.update_scrollbars()
+
+    def eventFilter(self, editor, event):
+        if event.type() == QEvent.InputMethod:
+            self.composing = bool(event.preeditString())
+            if editor is self.title_edit and self.outline.sentence_nesting and not self.loading:
+                return self.sentence_input(editor, event, event.commitString(), ime=True)
+            self._sentence_pending = None
+        if event.type() == QEvent.FocusOut:
+            self.outline.boundary()
+        if event.type() == QEvent.KeyPress:
+            if self.composing:
+                return False
+            if (editor is self.title_edit and self.outline.sentence_nesting
+                    and event.text() == "。"
+                    and not event.modifiers() & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)):
+                return self.sentence_input(editor, event, event.text())
+            if self.handle_key(event, editor):
+                event.accept()
+                return True
+        return super().eventFilter(editor, event)
+
+    def sentence_input(self, editor, event, committed, ime=False):
+        """Let Qt finish its input transaction before changing outline structure."""
+        node_id = self.edit_id
+        before = editor.text()
+        pending = list(self._sentence_pending[1]) if self._sentence_pending and self._sentence_pending[0] == node_id else []
+        if ime:
+            editor.inputMethodEvent(event)
+        else:
+            editor.keyPressEvent(event)
+        after = editor.text()
+        end = python_position(after, editor.cursorPosition())
+        start = end - len(committed)
+        removed = len(before) + len(committed) - len(after)
+        exact_insert = (0 <= start <= end and 0 <= removed <= len(before) - start
+                        and before[:start] + committed + before[start + removed:] == after)
+        if exact_insert:
+            old_end = start + removed
+            new_end = end
+        else:
+            # Cursor attributes or platform normalization can change the native
+            # insertion range. Remap pending boundaries using the actual edit.
+            start = 0
+            while start < min(len(before), len(after)) and before[start] == after[start]:
+                start += 1
+            old_end, new_end = len(before), len(after)
+            while old_end > start and new_end > start and before[old_end - 1] == after[new_end - 1]:
+                old_end -= 1
+                new_end -= 1
+        delta = new_end - old_end
+        pending = [position if position <= start else position + delta
+                   for position in pending if position <= start or position > old_end]
+        if committed:
+            pending.extend(index + 1 for index in range(start, new_end) if after[index] == "。")
+        self._sentence_pending = (node_id, sorted(set(pending)))
+        if not self.composing:
+            self._sentence_pending = None
+            positions = sorted({position for position in pending if 0 < position <= len(after) and after[position - 1] == "。"})
+            if positions:
+                offset = 0
+                for position in positions:
+                    node_id = self.outline.split_to_child(node_id, position - offset)
+                    offset = position
+                self.rebuild(node_id, cursor=max(0, end - offset))
+                self.window.changed()
+        event.accept()
+        return True
+
+    def handle_key(self, event, editor):
+        key, mods = event.key(), event.modifiers()
+        primary = bool(mods & Qt.ControlModifier)  # Qt maps this to Command on macOS.
+        shift = bool(mods & Qt.ShiftModifier)
+        alt = bool(mods & Qt.AltModifier)
+        node_id = self.edit_id
+        if not node_id:
+            return False
+        if event.matches(QKeySequence.Undo):
+            self.window.mutate(self.outline.undo)
+        elif event.matches(QKeySequence.Redo) or (primary and key == Qt.Key_Y):
+            self.window.mutate(self.outline.redo)
+        elif primary and key == Qt.Key_S:
+            self.window.save_as() if shift else self.window.save(show_error=True)
+        elif key == Qt.Key_F11:
+            self.window.toggle_fullscreen()
+        elif key == Qt.Key_F1:
+            self.window.help()
+        elif key == Qt.Key_Escape and editor is self.note_edit:
+            self.begin_edit(node_id, "text")
+        elif key == Qt.Key_Left and mods == (
+                (Qt.ControlModifier | Qt.AltModifier) if sys.platform == "darwin"
+                else (Qt.AltModifier | Qt.ShiftModifier)):
+            if self.outline.promote_to_root(node_id):
+                self.rebuild(node_id)
+                self.window.changed()
+        elif key in (Qt.Key_Tab, Qt.Key_Backtab):
+            action = self.outline.outdent if shift or key == Qt.Key_Backtab else self.outline.indent
+            if action(node_id):
+                self.rebuild(node_id)
+                self.window.changed()
+        elif key == Qt.Key_Backspace and primary and shift:
+            self.window.mutate(lambda: self.outline.delete(node_id))
+        elif (key in (Qt.Key_Backspace, Qt.Key_Delete) and mods == Qt.NoModifier
+                and editor is self.title_edit and not self.title_edit.text()):
+            self.delete_empty_item()
+        elif key in (Qt.Key_Return, Qt.Key_Enter) and primary:
+            self.window.mutate(lambda: self.outline.toggle_completed(node_id), node_id)
+        elif key in (Qt.Key_Return, Qt.Key_Enter) and shift and editor is self.title_edit:
+            self.begin_edit(node_id, "note")
+        elif key in (Qt.Key_Return, Qt.Key_Enter) and editor is self.title_edit:
+            # Replace selected text before splitting; both remain undoable.
+            if self.title_edit.hasSelectedText():
+                self.title_edit.insert("")
+                self.edited("text", self.title_edit.text())
+            pos = python_position(self.title_edit.text(), self.title_edit.cursorPosition())
+            new_id = self.outline.split_to_child(node_id, pos)
+            self.rebuild(new_id, cursor=0)
+            self.window.changed()
+        elif key in (Qt.Key_Up, Qt.Key_Down) and shift and ((sys.platform == "darwin" and primary) or (sys.platform != "darwin" and alt)):
+            self.window.mutate(lambda: self.outline.move(node_id, -1 if key == Qt.Key_Up else 1), node_id)
+        elif key in (Qt.Key_Up, Qt.Key_Down) and primary and not shift:
+            self.window.mutate(lambda: self.outline.set_collapsed(node_id, key == Qt.Key_Up), node_id)
+        elif key in (Qt.Key_Period, Qt.Key_Comma) and ((sys.platform == "darwin" and primary) or (sys.platform != "darwin" and alt)):
+            self.window.zoom(node_id if key == Qt.Key_Period else self.outline.nodes[self.outline.focus_id].parent if self.outline.focus_id else None)
+        elif key in (Qt.Key_Up, Qt.Key_Down) and mods == Qt.NoModifier and editor is self.title_edit:
+            row = self.row_lookup[node_id] + (-1 if key == Qt.Key_Up else 1)
+            if 0 <= row < len(self.rows):
+                pos = python_position(self.title_edit.text(), self.title_edit.cursorPosition())
+                self.begin_edit(self.rows[row][0], cursor=pos)
+        elif key == Qt.Key_Backspace and mods == Qt.NoModifier and editor is self.title_edit and self.title_edit.cursorPosition() == 0 and not self.title_edit.hasSelectedText():
+            merged = self.outline.merge_previous(node_id)
+            if merged:
+                self.rebuild(merged[0], cursor=merged[1])
+                self.window.changed()
+        elif key == Qt.Key_Home and primary:
+            self.begin_edit(self.rows[0][0], cursor=0)
+        elif key == Qt.Key_End and primary:
+            self.begin_edit(self.rows[-1][0])
+        elif key in (Qt.Key_PageUp, Qt.Key_PageDown) and mods == Qt.NoModifier:
+            row = self.row_lookup[node_id]
+            step = max(1, self.viewport().height() // self.title_height - 1)
+            row = max(0, min(len(self.rows) - 1, row + (-step if key == Qt.Key_PageUp else step)))
+            self.begin_edit(self.rows[row][0])
+        else:
+            return False
+        return True
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, outline, store, session=None, workspace=None):
+        super().__init__()
+        self.outline = outline
+        self.store = store
+        self.session = session or DocumentSession(store.path.parent, store)
+        self.workspace = workspace or WorkspaceSession.from_current(outline, self.session)
+        self._active_index = self.workspace.active_index
+        self._tab_states = []
+        self.settings = QSettings(str(self.session.directory / "pomera-settings.ini"), QSettings.IniFormat)
+        self.theme = self.settings.value("appearance/theme", "dark")
+        if self.theme not in THEMES:
+            self.theme = "dark"
+        try:
+            legacy_size = max(8, min(72, int(self.settings.value("appearance/font_size", 14))))
+        except (TypeError, ValueError):
+            legacy_size = 14
+        legacy_mode = self.settings.value("appearance/writing_mode", "horizontal")
+        self.legacy_appearance = {"font_size": legacy_size, "writing_mode": legacy_mode if legacy_mode in ("horizontal", "vertical") else "horizontal"}
+        migrated = outline.appearance is None
+        if migrated:
+            outline.appearance = dict(self.legacy_appearance)
+        self.font_size = outline.appearance["font_size"]
+        self.writing_mode = outline.appearance["writing_mode"]
+        self.colors = THEMES[self.theme]
+        self.dirty = migrated or not store.path.exists()
+        self.last_error = None
+        self.notice = None
+        self.setWindowTitle("Pomera Outliner")
+        self.resize(1024, 600)
+        self.setMinimumSize(480, 300)
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.setInterval(700)
+        self.timer.timeout.connect(self.save)
+        shell = QWidget()
+        shell.setObjectName("shell")
+        layout = QVBoxLayout(shell)
+        layout.setContentsMargins(14, 12, 14, 8)
+        layout.setSpacing(4)
+        self.toolbar = QWidget()
+        top = QHBoxLayout(self.toolbar)
+        top.setContentsMargins(0, 0, 0, 0)
+        home = QPushButton("⌂  すべて")
+        home.clicked.connect(lambda: self.zoom(None))
+        top.addWidget(home)
+        self.breadcrumb = QLabel("")
+        self.breadcrumb.setTextFormat(Qt.RichText)
+        self.breadcrumb.setTextInteractionFlags(Qt.LinksAccessibleByMouse | Qt.LinksAccessibleByKeyboard)
+        self.breadcrumb.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.breadcrumb.linkActivated.connect(self.zoom)
+        top.addWidget(self.breadcrumb, 1)
+        parent = QPushButton("親へ戻る")
+        parent.clicked.connect(self.zoom_parent)
+        top.addWidget(parent)
+        save_button = QPushButton("上書き保存")
+        save_button.clicked.connect(lambda: self.save(show_error=True))
+        top.addWidget(save_button)
+        save_as_button = QPushButton("名前をつけて保存")
+        save_as_button.clicked.connect(self.save_as)
+        top.addWidget(save_as_button)
+        help_button = QPushButton("操作")
+        help_button.clicked.connect(self.help)
+        top.addWidget(help_button)
+        self.theme_button = QPushButton()
+        self.theme_button.setFocusPolicy(Qt.NoFocus)
+        self.theme_button.setAccessibleName("背景色")
+        top.addWidget(self.theme_button)
+        self.font_spin = QSpinBox()
+        self.font_spin.setRange(8, 72)
+        self.font_spin.setSuffix(" pt")
+        self.font_spin.setValue(self.font_size)
+        self.font_spin.setToolTip("文字サイズ")
+        self.font_spin.setAccessibleName("文字サイズ")
+        self.font_spin.valueChanged.connect(self.set_font_size)
+        top.addWidget(self.font_spin)
+        self.writing_button = QPushButton("縦書き")
+        self.writing_button.setCheckable(True)
+        self.writing_button.setFocusPolicy(Qt.NoFocus)
+        self.writing_button.setToolTip("縦書き：上から下、列は右から左")
+        self.writing_button.toggled.connect(lambda checked: self.set_writing_mode("vertical" if checked else "horizontal"))
+        top.addWidget(self.writing_button)
+        layout.addWidget(self.toolbar)
+        tab_strip = self.tab_strip = QWidget()
+        tab_strip.setObjectName("tabStrip")
+        tab_row = QHBoxLayout(tab_strip)
+        tab_row.setContentsMargins(0, 0, 0, 0)
+        tab_row.setSpacing(0)
+        self.tabs = QTabBar()
+        # A standalone macOS tab bar centers its tabs and draws a native groove.
+        # Use the same flat, left-aligned editor tabs on every platform.
+        self.tab_style = QStyleFactory.create("Fusion")
+        self.tab_style.setParent(self.tabs)
+        self.tabs.setStyle(self.tab_style)
+        self.tabs.setDocumentMode(True)
+        self.tabs.setDrawBase(False)
+        self.tabs.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self.tabs.setAccessibleName("原稿タブ")
+        self.tabs.setExpanding(False)
+        self.tabs.setTabsClosable(False)
+        self.tabs.setUsesScrollButtons(True)
+        self.tabs.setElideMode(Qt.ElideMiddle)
+        tab_row.addWidget(self.tabs)
+        new_button = QPushButton("＋")
+        new_button.setFixedWidth(44)
+        new_button.setStyleSheet("padding: 0 16px 0 4px;")
+        new_button.setToolTip("新しいタブ")
+        new_button.setAccessibleName("新しいタブ")
+        new_menu = QMenu(new_button)
+        new_menu.addAction("アウトライン", lambda: self.new_document(kind="outline"))
+        new_menu.addAction("ThinkDraw キャンバス", lambda: self.new_document(kind="thinkdraw"))
+        new_button.setMenu(new_menu)
+        tab_row.addWidget(new_button)
+        tab_row.addStretch(1)
+        open_button = QPushButton("開く…")
+        open_menu = QMenu(open_button)
+        open_menu.addAction("原稿ファイルを開く…", self.open_document)
+        open_menu.addAction("ThinkDrawフォルダーを開く…", self.open_canvas_folder)
+        open_button.setMenu(open_menu)
+        tab_row.addWidget(open_button)
+        layout.insertWidget(0, tab_strip)
+        self.canvas_tools = QWidget()
+        canvas_row = QHBoxLayout(self.canvas_tools)
+        canvas_row.setContentsMargins(0, 0, 0, 0)
+        for title, method in (("文字を追加", "add_text"), ("まとめる", "group_selection"), ("全体表示", "fit_all")):
+            button = QPushButton(title)
+            button.clicked.connect(lambda checked=False, method=method: getattr(self.view, method)())
+            canvas_row.addWidget(button)
+        link_button = QPushButton("線でつなぐ")
+        link_menu = QMenu(link_button)
+        for title, kind in (("線", "line"), ("矢印", "arrow"), ("両矢印", "double"), ("破線", "dashed"), ("部分・全体", "part")):
+            link_menu.addAction(title, lambda checked=False, kind=kind: self.view.connect_selection(kind))
+        link_button.setMenu(link_menu)
+        canvas_row.addWidget(link_button)
+        canvas_row.addStretch(1)
+        layout.addWidget(self.canvas_tools)
+        self.stack = QStackedWidget()
+        layout.addWidget(self.stack, 1)
+        self.view = self.create_view()
+        self.stack.addWidget(self.view)
+        for index, (document, document_session) in enumerate(zip(self.workspace.outlines, self.workspace.sessions)):
+            needs_migration = document.appearance is None
+            if needs_migration:
+                document.appearance = dict(self.legacy_appearance)
+            active = index == self._active_index
+            state = SimpleNamespace(outline=document, store=document_session.store, session=document_session,
+                view=self.view if active else None, dirty=self.dirty if active else needs_migration,
+                last_error=None, notice=None, font_size=document.appearance["font_size"],
+                writing_mode=document.appearance["writing_mode"])
+            self._tab_states.append(state)
+            self.tabs.addTab(self.document_name(state.store, state.session))
+            self._add_tab_close_button(index)
+        self.tabs.setCurrentIndex(self._active_index)
+        self.tabs.currentChanged.connect(self._activate_tab)
+        self.tabs.tabCloseRequested.connect(self.close_tab)
+        self.footer = QWidget()
+        bottom = QHBoxLayout(self.footer)
+        bottom.setContentsMargins(0, 0, 0, 0)
+        self.status = QLabel("")
+        self.status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.status.setMinimumWidth(170)
+        self.status.setStyleSheet("font-size: 11px;")
+        self.status.setTextFormat(Qt.PlainText)
+        bottom.addWidget(self.status, 1)
+        self.sentence_button = QPushButton("句点で子項目")
+        self.sentence_button.setCheckable(True)
+        self.sentence_button.setFocusPolicy(Qt.NoFocus)
+        self.sentence_button.setAccessibleName("句点で子項目")
+        self.sentence_button.setToolTip("オンにすると、本文の「。」を確定するたびに一段深い子項目へ進みます（この原稿のみ）")
+        self.sentence_button.toggled.connect(self.set_sentence_nesting)
+        bottom.addWidget(self.sentence_button)
+        self.hint = QLabel("Enter 子項目   ·   Tab 階層   ·   Shift+Enter ノート")
+        self.hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.hint.setMinimumWidth(180)
+        bottom.addWidget(self.hint, 2)
+        layout.addWidget(self.footer)
+        self.setCentralWidget(shell)
+        file_menu = self.menuBar().addMenu("ファイル(&F)")
+        new_action = QAction("新しいアウトラインタブ", self)
+        new_action.setShortcut(QKeySequence.New)
+        new_action.triggered.connect(lambda: self.new_document(kind="outline"))
+        file_menu.addAction(new_action)
+        canvas_action = QAction("新しいThinkDrawタブ", self)
+        canvas_action.setShortcut(QKeySequence("Ctrl+Shift+N"))
+        canvas_action.triggered.connect(lambda: self.new_document(kind="thinkdraw"))
+        file_menu.addAction(canvas_action)
+        file_menu.addAction("ThinkDrawフォルダーを開く…", self.open_canvas_folder)
+        open_action = QAction("開く…", self)
+        open_action.setShortcut(QKeySequence.Open)
+        open_action.triggered.connect(self.open_document)
+        file_menu.addAction(open_action)
+        save_action = QAction("上書き保存", self)
+        save_action.setShortcut(QKeySequence.Save)
+        save_action.triggered.connect(lambda: self.save(show_error=True))
+        file_menu.addAction(save_action)
+        save_as_action = QAction("名前をつけて保存…", self)
+        save_as_action.setShortcut(QKeySequence.SaveAs)
+        save_as_action.triggered.connect(self.save_as)
+        file_menu.addAction(save_as_action)
+        sync_action = QAction("Macとポメラの同期…", self)
+        sync_action.setShortcut(QKeySequence("Ctrl+Alt+S"))
+        sync_action.triggered.connect(lambda: self.sync_controller.show_dialog())
+        file_menu.addAction(sync_action)
+        close_action = QAction("タブを閉じる", self)
+        close_action.setShortcut(QKeySequence.Close)
+        close_action.triggered.connect(lambda: self.close_tab(self._active_index))
+        file_menu.addAction(close_action)
+        for title, keys, step in (("次のタブ", "Ctrl+Tab", 1), ("前のタブ", "Ctrl+Shift+Tab", -1)):
+            action = QAction(title, self)
+            action.setShortcut(QKeySequence(keys))
+            action.triggered.connect(lambda checked=False, step=step: self.tabs.setCurrentIndex((self._active_index + step) % self.tabs.count()))
+            file_menu.addAction(action)
+        file_menu.addAction("保存先を表示", lambda: QMessageBox.information(self, "原稿の保存先", str(self.store.path)))
+        file_menu.addAction("終了", self.close)
+        edit_menu = self.menuBar().addMenu("編集(&E)")
+        edit_menu.addAction("元に戻す", lambda: self.mutate(self.outline.undo))
+        edit_menu.addAction("やり直す", lambda: self.mutate(self.outline.redo))
+        edit_menu.addAction("選択項目を削除", self.delete_selection)
+        edit_menu.addSeparator()
+        self.sentence_action = QAction("「。」で子項目を作る", self)
+        self.sentence_action.setCheckable(True)
+        self.sentence_action.triggered.connect(self.set_sentence_nesting)
+        edit_menu.addAction(self.sentence_action)
+        view_menu = self.menuBar().addMenu("表示(&V)")
+        theme_menu = view_menu.addMenu("背景色")
+        self.theme_group = QActionGroup(self)
+        self.theme_group.setExclusive(True)
+        self.theme_actions = {}
+        # macOS adopts menu-bar menus as native menus; give the toolbar its
+        # own popup while sharing actions and their checked state.
+        theme_popup = QMenu(self.theme_button)
+        for key, label in THEME_LABELS.items():
+            action = QAction(label, self)
+            action.setCheckable(True)
+            action.triggered.connect(lambda checked=False, key=key: self.set_theme(key))
+            self.theme_group.addAction(action)
+            theme_menu.addAction(action)
+            theme_popup.addAction(action)
+            self.theme_actions[key] = action
+        self.theme_button.setMenu(theme_popup)
+        self.vertical_action = QAction("縦書き（右から左）", self)
+        self.vertical_action.setCheckable(True)
+        self.vertical_action.triggered.connect(lambda checked: self.set_writing_mode("vertical" if checked else "horizontal"))
+        view_menu.addAction(self.vertical_action)
+        for label, shortcut, delta in (("文字を大きく", "Ctrl++", 2), ("文字を小さく", "Ctrl+-", -2)):
+            action = QAction(label, self)
+            action.setShortcut(QKeySequence(shortcut))
+            action.triggered.connect(lambda checked=False, delta=delta: self.set_font_size(self.font_size + delta))
+            view_menu.addAction(action)
+        reset_font = QAction("文字サイズを標準に戻す", self)
+        reset_font.setShortcut(QKeySequence("Ctrl+Alt+0"))
+        reset_font.triggered.connect(lambda: self.set_font_size(14))
+        view_menu.addAction(reset_font)
+        view_menu.addAction("全画面（執筆のみ）", self.toggle_fullscreen)
+        # Menu-only shortcuts are disabled when the menu bar is hidden.
+        # Associate them with the window too, so saving and tab navigation
+        # remain available in the writing-only fullscreen view.
+        for action in self.findChildren(QAction):
+            if not action.shortcut().isEmpty():
+                self.addAction(action)
+        self.update_writing_controls()
+        self.apply_theme()
+        if self.dirty:
+            self.timer.start()
+        from .sync_ui import SyncController
+        self.sync_controller = SyncController(self)
+
+    def is_canvas(self):
+        return getattr(self.outline, "kind", "outline") == "thinkdraw"
+
+    def create_view(self):
+        if self.is_canvas():
+            from .canvas_view import CanvasView
+            view = CanvasView(self)
+            view.keyboardStatusChanged.connect(lambda message, view=view: self._canvas_hint(view, message))
+            return view
+        if self.writing_mode == "vertical":
+            from .vertical_view import VerticalOutlineView
+            return VerticalOutlineView(self)
+        return OutlineView(self)
+
+    def _canvas_hint(self, view, message):
+        if getattr(self, "view", None) is view and hasattr(self, "hint"):
+            self.hint.setText(message)
+            self.hint.setToolTip(message + "\nF1で操作一覧")
+
+    def save_display_setting(self, key, value):
+        if key in ("font_size", "writing_mode"):
+            self.outline.appearance = {"font_size": self.font_size, "writing_mode": self.writing_mode}
+            self.changed()
+            return
+        self.settings.setValue("appearance/" + key, value)
+        self.settings.sync()
+        if self.settings.status() != QSettings.NoError:
+            QMessageBox.warning(self, "表示設定を保存できません", "表示は変更しましたが、次回起動用の設定を保存できませんでした。原稿の保存先フォルダーへのアクセス権を確認してください。")
+
+    def set_font_size(self, size):
+        size = max(8, min(72, int(size)))
+        if size == self.font_size:
+            return
+        self.font_size = size
+        self.font_spin.blockSignals(True)
+        self.font_spin.setValue(size)
+        self.font_spin.blockSignals(False)
+        self.view.set_font_size(size)
+        self.save_display_setting("font_size", size)
+
+    def update_writing_controls(self):
+        canvas = self.is_canvas()
+        self.sentence_button.setVisible(not canvas)
+        self.sentence_action.setEnabled(not canvas)
+        nesting = not canvas and self.outline.sentence_nesting
+        self.sentence_button.blockSignals(True)
+        self.sentence_button.setChecked(nesting)
+        self.sentence_button.blockSignals(False)
+        self.sentence_action.setChecked(nesting)
+        self.writing_button.setEnabled(not canvas)
+        self.writing_button.setVisible(not canvas)
+        self.vertical_action.setEnabled(not canvas)
+        vertical = not canvas and self.writing_mode == "vertical"
+        self.writing_button.setChecked(vertical)
+        self.vertical_action.setChecked(vertical)
+        self.hint.setText(self.view.keyboard_status() if canvas else "Enter 子項目   ·   Tab 階層   ·   右から左へ" if vertical else "Enter 子項目   ·   Tab 階層   ·   Shift+Enter ノート")
+        self.hint.setToolTip(self.hint.text() + "\nF1で操作一覧")
+        self._update_fullscreen_ui()
+
+    def _update_fullscreen_ui(self):
+        fullscreen = self.isFullScreen()
+        for widget in (self.menuBar(), self.tab_strip, self.toolbar, self.footer):
+            widget.setVisible(not fullscreen)
+        self.canvas_tools.setVisible(self.is_canvas() and not fullscreen)
+        layout = self.centralWidget().layout()
+        layout.setContentsMargins(*(0, 0, 0, 0) if fullscreen else (14, 12, 14, 8))
+        layout.setSpacing(0 if fullscreen else 4)
+        policy = Qt.ScrollBarAlwaysOff if fullscreen or self.is_canvas() else Qt.ScrollBarAsNeeded
+        self.view.setHorizontalScrollBarPolicy(policy)
+        self.view.setVerticalScrollBarPolicy(policy)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.WindowStateChange and hasattr(self, "footer"):
+            if self.isFullScreen() and not event.oldState() & Qt.WindowFullScreen:
+                self._windowed_maximized = bool(event.oldState() & Qt.WindowMaximized)
+            self._update_fullscreen_ui()
+            self.view.focus_editor()
+
+    def keyPressEvent(self, event):
+        # Unhandled keys from canvas/editor/widgets bubble here. Keeping F11
+        # out of the shortcut map lets the input method handle it first.
+        if (event.key() == Qt.Key_F11 and event.modifiers() == Qt.NoModifier
+                and not self.view.composing):
+            self.toggle_fullscreen()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def set_sentence_nesting(self, enabled):
+        if self.is_canvas() or self.outline.sentence_nesting == bool(enabled):
+            return
+        self.outline.sentence_nesting = bool(enabled)
+        self.outline.boundary()
+        self.view._sentence_pending = None
+        self.update_writing_controls()
+        self.changed()
+
+    def set_writing_mode(self, mode):
+        if self.is_canvas() or mode not in ("horizontal", "vertical") or mode == self.writing_mode:
+            return
+        if self.view.composing:
+            QApplication.inputMethod().commit()
+        old = self.view
+        node_id, field = old.edit_id, old.edit_field
+        editor = old.title_edit if field == "text" else old.note_edit
+        if field == "text":
+            cursor = editor.cursorPosition()
+            selection_start, selection_length = editor.selectionStart(), len(editor.selectedText().encode("utf-16-le")) // 2
+        else:
+            text_cursor = editor.textCursor()
+            cursor, anchor = text_cursor.position(), text_cursor.anchor()
+        self.writing_mode = mode
+        self.view = self.create_view()
+        self.stack.removeWidget(old)
+        self.stack.addWidget(self.view)
+        self.stack.setCurrentWidget(self.view)
+        controller = getattr(self, "sync_controller", None)
+        self.view.setEnabled(controller is None or self.store.path.resolve() not in controller._pending_reloads)
+        self._tab_states[self._active_index].view = self.view
+        old.hide()
+        self.view.show()
+        self.view.rebuild(node_id, field=field)
+        target = self.view.title_edit if field == "text" else self.view.note_edit
+        if field == "text":
+            target.setCursorPosition(cursor)
+            if selection_start >= 0 and selection_length:
+                target.setSelection(selection_start, selection_length)
+        else:
+            text_cursor = target.textCursor()
+            text_cursor.setPosition(anchor)
+            text_cursor.setPosition(cursor, text_cursor.KeepAnchor)
+            target.setTextCursor(text_cursor)
+        self.view.ensure_caret()
+        old.deleteLater()
+        self.update_writing_controls()
+        self.apply_theme()
+        self.save_display_setting("writing_mode", mode)
+
+    def apply_theme(self):
+        """Recolor widgets in place without rebuilding text or moving the caret."""
+        c = self.colors = THEMES[self.theme]
+        palette = QPalette(self.palette())
+        for role, color in (
+            (QPalette.Window, c["background"]), (QPalette.Base, c["background"]),
+            (QPalette.AlternateBase, c["active"]), (QPalette.WindowText, c["text"]),
+            (QPalette.Text, c["text"]), (QPalette.Button, c["background"]),
+            (QPalette.ButtonText, c["text"]), (QPalette.ToolTipBase, c["active"]),
+            (QPalette.ToolTipText, c["text"]), (QPalette.Highlight, c["selection"]),
+            (QPalette.HighlightedText, c["selection_text"]),
+            (QPalette.PlaceholderText, c["muted"]), (QPalette.Link, c["link"]),
+        ):
+            palette.setColor(role, QColor(color))
+        self.setPalette(palette)
+        self.setStyleSheet(f"""
+            QMainWindow, QWidget#shell, QMessageBox {{ background: {c['background']}; color: {c['text']}; }}
+            QPushButton {{ border: none; color: {c['link']}; padding: 6px 10px; }}
+            QPushButton:hover, QPushButton:focus {{ background: {c['hover']}; border-radius: 5px; }}
+            QPushButton:checked {{ background: {c['selection']}; color: {c['selection_text']}; border-radius: 5px; }}
+            QWidget#tabStrip, QTabBar {{ background: {c['active']}; }}
+            QTabBar::tab {{ background: {c['active']}; color: {c['muted']}; padding: 6px 12px; margin: 0; border: none; border-top: 2px solid transparent; border-right: 1px solid {c['border']}; }}
+            QTabBar::tab:hover:!selected {{ background: {c['hover']}; }}
+            QTabBar::tab:selected {{ background: {c['background']}; color: {c['text']}; border-top-color: {c['accent']}; }}
+            QStackedWidget {{ background: {c['background']}; }}
+            QSpinBox {{ background: {c['active']}; color: {c['text']}; border: 1px solid {c['border']}; border-radius: 4px; padding: 4px; }}
+            QLabel {{ color: {c['muted']}; }}
+            QMenu, QMenuBar {{ background: {c['background']}; color: {c['text']}; }}
+            QMenu {{ border: 1px solid {c['border']}; }}
+            QMenu::item:selected, QMenuBar::item:selected {{ background: {c['selection']}; color: {c['selection_text']}; }}
+            QMenu::separator {{ height: 1px; background: {c['border']}; margin: 4px; }}
+            QScrollBar {{ background: {c['background']}; border: none; }}
+            QScrollBar:horizontal {{ height: 12px; }}
+            QScrollBar:vertical {{ width: 12px; }}
+            QScrollBar::handle {{ background: {c['border']}; border-radius: 5px; }}
+            QScrollBar::handle:horizontal {{ min-width: 24px; }}
+            QScrollBar::handle:vertical {{ min-height: 24px; }}
+            QScrollBar::handle:hover {{ background: {c['muted']}; }}
+            QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
+            QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
+            QToolTip {{ background: {c['active']}; color: {c['text']}; border: 1px solid {c['border']}; }}
+        """)
+        for editor in (() if self.is_canvas() else (self.view.title_edit, self.view.note_edit)):
+            editor_palette = QPalette(palette)
+            editor_palette.setColor(QPalette.Base, QColor(c["active"]))
+            editor.setPalette(editor_palette)
+            editor.setStyleSheet(f"background: {c['active']}; color: {c['text']}; border: none; selection-background-color: {c['selection']}; selection-color: {c['selection_text']};")
+        self.hint.setStyleSheet(f"font-size: 11px; color: {c['muted']};")
+        self.theme_button.setText("背景：" + THEME_LABELS[self.theme])
+        self.theme_button.setToolTip("青系・黒系・緑系の暗い背景から選びます")
+        for key, action in self.theme_actions.items():
+            action.setChecked(key == self.theme)
+        self.update_breadcrumbs()
+        self.update_status()
+        if self.is_canvas():
+            self.view.apply_theme()
+        self.view.viewport().update()
+
+    def set_theme(self, theme):
+        if theme not in THEME_LABELS:
+            return
+        self.theme = theme
+        self.apply_theme()
+        self.save_display_setting("theme", self.theme)
+
+    def delete_selection(self):
+        if self.is_canvas():
+            self.view.delete_selection()
+        else:
+            self.mutate(lambda: self.outline.delete(self.view.edit_id))
+
+    def mutate(self, action, selected=None):
+        if self.is_canvas():
+            if not self.view.finish_input():
+                return
+            action()
+            self.view.rebuild()
+            self.changed()
+            return
+        if self.view.composing:
+            return
+        action()
+        self.view.rebuild(selected if selected in self.outline.nodes else self.outline.selected_id)
+        self.changed()
+
+    def zoom(self, node_id):
+        if self.is_canvas():
+            if hasattr(self, "view"):
+                self.view.go_home()
+            return
+        if hasattr(self, "view") and self.view.composing:
+            QApplication.inputMethod().commit()
+        self.outline.zoom(node_id)
+        if hasattr(self, "view"):
+            self.view.rebuild(node_id or self.outline.selected_id)
+        self.changed()
+
+    def zoom_parent(self):
+        if self.is_canvas():
+            self.view.go_parent()
+            return
+        focus = self.outline.focus_id
+        self.zoom(self.outline.nodes[focus].parent if focus else None)
+
+    def update_breadcrumbs(self):
+        if not hasattr(self, "breadcrumb"):
+            return
+        if self.is_canvas():
+            group = self.outline.nodes.get(self.outline.focus_id, {})
+            self.breadcrumb.setText("ThinkDraw · " + html.escape(group.get("title") or "ホーム"))
+            self.breadcrumb.setToolTip(str(self.store.path.parent))
+            return
+        ancestors = []
+        node_id = self.outline.focus_id
+        while node_id is not None:
+            node = self.outline.nodes[node_id]
+            ancestors.append((node_id, node.text or "無題"))
+            node_id = node.parent
+        ancestors.reverse()
+        full = "  ›  ".join(text for _, text in ancestors)
+        shown = ancestors[-4:]
+        links = [f'<a href="{html.escape(node_id, quote=True)}" style="color:{self.colors["link"]}; text-decoration:none">{html.escape(text[:24] + ("…" if len(text) > 24 else ""))}</a>' for node_id, text in shown]
+        self.breadcrumb.setText(("…  ›  " if len(ancestors) > 4 else "") + "  ›  ".join(links) if links else "アウトライン")
+        self.breadcrumb.setToolTip(full)
+        self.breadcrumb.setMinimumWidth(0)
+
+    def changed(self):
+        self.notice = None
+        self.dirty = True
+        self.timer.start()
+        self.update_status()
+
+    def update_status(self):
+        if not hasattr(self, "status"):
+            return
+        state = "保存できません — メモリ内に編集中の内容を保持" if self.last_error else "保存待ち…" if self.dirty else "保存済み"
+        name = self.document_name(self.store, self.session)
+        if self._tab_states:
+            self.tabs.setTabText(self._active_index, ("● " if self.dirty else "") + name)
+            self.tabs.setTabToolTip(self._active_index, str(self.store.path))
+        shown_name = name if len(name) <= 32 else name[:29] + "…"
+        headline = self.notice if self.notice and not self.last_error and not self.dirty else state
+        count = max(0, len(self.outline.nodes) - (1 if self.is_canvas() else 0))
+        kind = "ThinkDraw" if self.is_canvas() else ""
+        self.status.setText(f"{headline}    ·    {shown_name}    ·    {count:,} 項目" + ("    ·    " + kind if kind else ""))
+        self.status.setToolTip(str(self.last_error or self.store.path))
+        self.status.setStyleSheet("font-size: 11px; color: " + (self.colors["error"] if self.last_error else self.colors["muted"]) + ";")
+        self.setWindowTitle(("● " if self.dirty else "") + name + " — Pomera Outliner")
+
+    def document_name(self, store, session):
+        controller = getattr(self, "sync_controller", None)
+        if controller is not None and controller.engine is not None:
+            title = controller.engine.title_for_path(store.path)
+            if title:
+                return title
+        if store.path.name == "root.md":
+            is_draft = store.path.parent.parent == session.directory / "drafts"
+            return "新しいキャンバス" if is_draft else store.path.parent.name
+        is_draft = store.path.parent == session.directory / "drafts" or store.path == session.directory / "outline.json"
+        return "新しい原稿" if is_draft else store.path.name
+
+    def _add_tab_close_button(self, index):
+        button = QPushButton("×")
+        button.setFixedSize(22, 22)
+        button.setFocusPolicy(Qt.NoFocus)
+        button.setAccessibleName("タブを閉じる")
+        button.setToolTip("タブを閉じる")
+        button.setStyleSheet("padding: 0; font-size: 16px;")
+        button.clicked.connect(lambda: self.close_tab(next(
+            (i for i in range(self.tabs.count()) if self.tabs.tabButton(i, QTabBar.RightSide) is button), -1)))
+        self.tabs.setTabButton(index, QTabBar.RightSide, button)
+
+    def _capture_tab(self):
+        state = self._tab_states[self._active_index]
+        for key in ("outline", "store", "session", "view", "dirty", "last_error", "notice", "font_size", "writing_mode"):
+            setattr(state, key, getattr(self, key))
+
+    def _show_tab(self, index):
+        self._active_index = index
+        state = self._tab_states[index]
+        for key in ("outline", "store", "session", "view", "dirty", "last_error", "notice", "font_size", "writing_mode"):
+            setattr(self, key, getattr(state, key))
+        if self.view is None:
+            self.view = self.create_view()
+            state.view = self.view
+            self.stack.addWidget(self.view)
+        self.stack.setCurrentWidget(self.view)
+        controller = getattr(self, "sync_controller", None)
+        self.view.setEnabled(controller is None or self.store.path.resolve() not in controller._pending_reloads)
+        self.tabs.blockSignals(True)
+        self.tabs.setCurrentIndex(index)
+        self.tabs.blockSignals(False)
+        self.font_spin.blockSignals(True)
+        self.font_spin.setValue(self.font_size)
+        self.font_spin.blockSignals(False)
+        self.update_writing_controls()
+        self.apply_theme()
+        if self.is_canvas():
+            self.view.focus_editor()
+        else:
+            editor = self.view.title_edit if self.view.edit_field == "text" else self.view.note_edit
+            editor.setFocus(Qt.OtherFocusReason)
+        if self.dirty:
+            self.timer.start()
+
+    def _activate_tab(self, index):
+        if index < 0 or index == self._active_index:
+            return True
+        previous = self._active_index
+        success = False
+        try:
+            if not self._finish_input_for_file_action() or (self.dirty and not self.save(show_error=True)):
+                return False
+            self._capture_tab()
+            self.workspace.activate(index)
+            self._show_tab(index)
+            success = True
+            return True
+        except (OSError, ValueError) as error:
+            QMessageBox.critical(self, "タブを切り替えられません", str(error))
+            return False
+        finally:
+            if not success:
+                self.tabs.blockSignals(True)
+                self.tabs.setCurrentIndex(previous)
+                self.tabs.blockSignals(False)
+                if self.dirty:
+                    self.timer.start()
+
+    def _append_tab(self, outline, session):
+        migrated = outline.appearance is None
+        if migrated:
+            outline.appearance = dict(self.legacy_appearance)
+        self._tab_states.append(SimpleNamespace(outline=outline, store=session.store, session=session,
+            view=None, dirty=migrated, last_error=None, notice=None,
+            font_size=outline.appearance["font_size"], writing_mode=outline.appearance["writing_mode"]))
+        self.tabs.blockSignals(True)
+        self.tabs.addTab(self.document_name(session.store, session))
+        self._add_tab_close_button(self.tabs.count() - 1)
+        self.tabs.blockSignals(False)
+
+    def new_document(self, checked=False, kind="outline"):
+        if not self._finish_input_for_file_action() or (self.dirty and not self.save(show_error=True)):
+            return False
+        try:
+            self._capture_tab()
+            appearance = dict(self.outline.appearance)
+            if kind == "thinkdraw":
+                appearance["writing_mode"] = "horizontal"
+            index, outline, session = self.workspace.new_document(appearance, kind=kind,
+                sentence_nesting=kind == "outline" and getattr(self.outline, "sentence_nesting", False))
+            self._append_tab(outline, session)
+            self._show_tab(index)
+            return True
+        except (OSError, ValueError) as error:
+            QMessageBox.critical(self, "新しいタブを開けません", str(error))
+            return False
+
+    def close_tab(self, index):
+        if index < 0 or index >= len(self._tab_states):
+            return False
+        if index != self._active_index and not self._activate_tab(index):
+            return False
+        if not self._finish_input_for_file_action() or (self.dirty and not self.save(show_error=True)):
+            return False
+        self._capture_tab()
+        if len(self._tab_states) == 1 and not self.new_document(kind="thinkdraw" if self.is_canvas() else "outline"):
+            return False
+        try:
+            self.workspace.close_document(index)
+        except (OSError, ValueError) as error:
+            QMessageBox.critical(self, "タブを閉じられません", str(error))
+            return False
+        state = self._tab_states.pop(index)
+        self.tabs.blockSignals(True)
+        self.tabs.removeTab(index)
+        self.tabs.blockSignals(False)
+        if state.view is not None:
+            self.stack.removeWidget(state.view)
+            state.view.deleteLater()
+        self._show_tab(self.workspace.active_index)
+        return True
+
+    def _replace_document(self, outline, store):
+        """Replace only the active tab after the named save is safely persisted."""
+        self.timer.stop()
+        old_view = self.view
+        self.stack.removeWidget(old_view)
+        old_view.hide()
+        self.outline, self.store = outline, store
+        self.font_size = outline.appearance["font_size"]
+        self.writing_mode = outline.appearance["writing_mode"]
+        self.dirty = False
+        self.last_error = None
+        self.notice = None
+        self.view = self.create_view()
+        self.stack.addWidget(self.view)
+        self._capture_tab()
+        self._show_tab(self._active_index)
+        old_view.deleteLater()
+
+    def _finish_input_for_file_action(self):
+        controller = getattr(self, "sync_controller", None)
+        if controller is not None and not controller.ensure_current_ready():
+            return False
+        self.timer.stop()
+        if self.is_canvas():
+            finished = self.view.finish_input()
+            if not finished:
+                self.timer.start()
+            return finished
+        if self.view.composing:
+            QApplication.inputMethod().commit()
+            if self.view.composing:
+                QMessageBox.information(self, "変換を確定してください", "入力中の変換を確定してから、もう一度保存・読み込みを行ってください。")
+                self.timer.start()
+                return False
+        self.timer.stop()
+        return True
+
+    def save_as(self):
+        if not self._finish_input_for_file_action():
+            return False
+        try:
+            canvas = self.is_canvas()
+            initial = self.session.directory / (default_save_name().removesuffix(".json") + ".thinkdraw" if canvas else default_save_name())
+            filename, _ = QFileDialog.getSaveFileName(
+                self, "キャンバスの保存フォルダー名" if canvas else "名前をつけて保存", str(initial), "ThinkDrawフォルダー (*.thinkdraw)" if canvas else "Pomera原稿 (*.json)",
+                options=QFileDialog.DontConfirmOverwrite,
+            )
+            if not filename:
+                return False
+            target = Path(filename).expanduser()
+            if canvas:
+                if target.name == "root.md":
+                    target = target.parent
+                if target.suffix.lower() != ".thinkdraw":
+                    target = Path(str(target) + ".thinkdraw")
+                target = target.resolve() / "root.md"
+                if target.parent.exists() and target.resolve() != self.store.path.resolve():
+                    raise ValueError("同名のフォルダーがあります。別の名前を指定してください。")
+            else:
+                if target.suffix.lower() != ".json":
+                    target = Path(str(target) + ".json")
+                target = target.resolve()
+            if target.exists():
+                answer = QMessageBox.question(
+                    self, "同名の原稿があります", f"「{target.name}」を上書きしますか？",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                )
+                if answer != QMessageBox.Yes:
+                    return False
+            outline, store = self.session.save_as(self.outline, target)
+            self.sync_controller.register_path(target, target.parent.name if canvas else target.name)
+            self._replace_document(outline, store)
+            self.notice = (target.parent.name if canvas else target.name) + " を保存しました"
+            self.update_status()
+            self.status.setToolTip(str(target))
+            return True
+        except SaveAsTransitionError as error:
+            self.sync_controller.register_path(error.archived_path)
+            QMessageBox.warning(self, "原稿は保存しました", "名前をつけた保存には成功しましたが、新しい原稿への切り替えに失敗しました。現在の原稿を表示したままにしています。\n\n保存先：" + str(error.archived_path) + "\n\n" + str(error))
+            return False
+        except (OSError, ValueError) as error:
+            QMessageBox.critical(self, "名前をつけて保存できません", "現在の原稿はそのまま保持しています。保存先を確認して、もう一度お試しください。\n\n" + str(error))
+            return False
+        finally:
+            if self.dirty:
+                self.timer.start()
+
+    def open_document(self):
+        if not self._finish_input_for_file_action():
+            return False
+        filename, _ = QFileDialog.getOpenFileName(self, "原稿をタブで開く", str(self.session.directory), "原稿・ThinkDraw ( *.json root.md);;Pomera原稿 (*.json);;ThinkDraw (root.md)")
+        if not filename:
+            if self.dirty:
+                self.timer.start()
+            return False
+        return self.open_path(filename)
+
+    def open_canvas_folder(self):
+        if not self._finish_input_for_file_action():
+            return False
+        directory = QFileDialog.getExistingDirectory(self, "ThinkDrawフォルダーを開く", str(self.session.directory))
+        if not directory:
+            if self.dirty:
+                self.timer.start()
+            return False
+        return self.open_path(directory)
+
+    def open_path(self, path):
+        if not self._finish_input_for_file_action() or (self.dirty and not self.save(show_error=True)):
+            return False
+        try:
+            self._capture_tab()
+            index, outline, session = self.workspace.open_file(path)
+            if index == len(self._tab_states):
+                self._append_tab(outline, session)
+            self._show_tab(index)
+            return True
+        except (OSError, ValueError) as error:
+            QMessageBox.critical(self, "原稿を開けません", "現在の原稿はそのまま保持しています。\n\n" + str(error))
+            return False
+        finally:
+            if self.dirty:
+                self.timer.start()
+
+    def save(self, show_error=False):
+        controller = getattr(self, "sync_controller", None)
+        if controller is not None and not controller.ensure_current_ready():
+            if show_error:
+                QMessageBox.warning(self, "受信した原稿を確認しています", "受信した原稿を読み直せるまで、上書き保存を保留しています。同期画面で再試行できます。")
+            return False
+        self.timer.stop()
+        if self.view.composing:
+            if show_error:
+                QApplication.inputMethod().commit()
+            else:
+                self.timer.start()
+                return False
+            if self.view.composing:
+                self.timer.start()
+                return False
+        try:
+            self.store.save(self.outline)
+        except (OSError, ValueError) as error:
+            previous_error = self.last_error
+            self.last_error = error
+            self.dirty = True
+            if show_error or (self.isFullScreen() and previous_error is None):
+                QMessageBox.critical(self, "保存できません", "編集中の内容は保持しています。保存先の空き容量・アクセス権を確認して、再度保存してください。\n\n" + str(error))
+            self.update_status()
+            return False
+        self.last_error = None
+        self.dirty = False
+        self.update_status()
+        return True
+
+    def closeEvent(self, event):
+        if not self._finish_input_for_file_action():
+            event.ignore()
+            return
+        if self.dirty and not self.save(show_error=True):
+            event.ignore()
+            return
+        self._capture_tab()
+        for index, state in enumerate(self._tab_states):
+            if state.dirty:
+                try:
+                    state.store.save(state.outline)
+                    state.dirty = False
+                except (OSError, ValueError) as error:
+                    state.last_error = error
+                    self._show_tab(index)
+                    QMessageBox.critical(self, "保存できません", "編集中のタブを保持しています。\n\n" + str(error))
+                    event.ignore()
+                    return
+        self.sync_controller.close()
+        self.workspace.close()
+        event.accept()
+
+    def toggle_fullscreen(self):
+        if self.isFullScreen():
+            self.showMaximized() if getattr(self, "_windowed_maximized", False) else self.showNormal()
+        else:
+            self.showFullScreen()
+
+    def help(self):
+        if self.is_canvas():
+            QMessageBox.information(self, "ThinkDrawキャンバスの操作",
+                "配置中：\n矢印／Tab・Shift+Tab：項目を選ぶ\n"
+                "Shift+矢印：項目を動かす　N：新しい項目\n"
+                "Enter：編集／グループを開く　F2：名前を編集\n"
+                "C → 相手を選ぶ → Enter：線をつなぐ／外す\n"
+                "Space：複数選択　Ctrl / Command+G：グループ化\n"
+                "Alt+↑：親グループ　Alt+Home：すべて\n"
+                "Ctrl / Command+矢印：画面移動　＋／−：拡大縮小\n"
+                "Shift+Enter：本文編集　Delete：削除\n\n"
+                "文字の編集中：\nEnter：次の文字　Tab：線でつながった文字\n"
+                "Shift+Enter：改行　Esc：配置操作に戻る\n\n"
+                "Ctrl / Command+Z：元に戻す　Ctrl / Command+0：全体表示\n"
+                "F11：執筆だけの全画面／通常表示\n"
+                "マウスでも操作できます。右ドラッグで移動、左ドラッグで接続。\n"
+                "ThinkDrawと同じMarkdownフォルダー形式で保存します。")
+            return
+        cmd = "Command" if sys.platform == "darwin" else "Ctrl"
+        move = "Command+Shift" if sys.platform == "darwin" else "Alt+Shift"
+        zoom = "Command" if sys.platform == "darwin" else "Alt"
+        root_move = "Command+Option+←" if sys.platform == "darwin" else "Alt+Shift+←"
+        QMessageBox.information(self, "キーボードで使う", f"Enter：子項目を追加・カーソル以降を子へ移す\nTab / Shift+Tab：子にする / 一段上の階層へ戻す\n{root_move}：最上位の階層へ移す\n{move}+↑↓：子孫ごと上下へ移動\n{cmd}+↑↓：折りたたみ / 展開\n{zoom}+. / ,：ズーム / 親へ戻る\nShift+Enter：ノートを書く（Escで本文へ）\n{cmd}+Enter：完了の切り替え\n{cmd}+Shift+Backspace：枝を削除\n{cmd}+Z / Shift+Z：元に戻す / やり直す\n{cmd}+S：上書き保存\n{cmd}+Shift+S：名前をつけて保存 → 空の原稿\n{cmd}+O：原稿をタブで開く\n{cmd}+N：新しいタブ　{cmd}+W：タブを閉じる\nCtrl+Tab / Ctrl+Shift+Tab：タブ切替　 F11：全画面\n\n丸い点：ズーム　三角：折りたたみ\n横方向は深い階層・長い行に合わせてスクロールできます。\n\n日本語の変換中は、変換操作を優先します。")

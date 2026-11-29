@@ -63,7 +63,7 @@ class FullscreenTests(unittest.TestCase):
         self.assertTrue(self.window.isFullScreen())
         for widget in (self.window.menuBar(), self.window.toolbar,
                        self.window.footer, self.window.canvas_tools,
-                       self.window.status, self.window.sentence_button):
+                       self.window.status):
             self.assertFalse(widget.isVisible(), widget.objectName() or type(widget).__name__)
         self.assertFalse(self.window.tab_strip.isVisible())
         self.assertFalse(self.window.tabs.isVisible())
@@ -86,10 +86,9 @@ class FullscreenTests(unittest.TestCase):
             self.assertFalse(widget.isVisible())
         for mode in ("horizontal", "vertical"):
             self.window.set_writing_mode(mode)
-            self.window.set_sentence_nesting(True)
             self.window.update_status()
             for widget in (self.window.footer, self.window.status,
-                           self.window.sentence_button, self.window.hint):
+                           self.window.hint):
                 self.assertFalse(widget.isVisible())
         self.assertFalse(self.window.canvas_tools.isVisible())
         self.assertEqual(self.window.view.horizontalScrollBarPolicy(), Qt.ScrollBarAlwaysOff)
@@ -162,7 +161,6 @@ class FullscreenTests(unittest.TestCase):
         self.window.showFullScreen()
         self.app.processEvents()
         self.window.set_writing_mode("vertical")
-        self.window.set_sentence_nesting(True)
         self.window.set_theme("black")
         self.app.processEvents()
         self.assert_writing_only()
@@ -184,7 +182,6 @@ class FullscreenTests(unittest.TestCase):
         self.app.processEvents()
         self.assertFalse(self.window.canvas_tools.isVisible())
         self.assertFalse(self.window.writing_button.isVisible())
-        self.assertFalse(self.window.sentence_button.isVisible())
 
     def test_hidden_menu_keeps_new_tab_switch_save_as_and_sync_shortcuts(self):
         self.window.showFullScreen()
@@ -193,7 +190,10 @@ class FullscreenTests(unittest.TestCase):
         self.assertEqual(self.window.tabs.count(), 2)
         second_view = self.window.view
         second_view.title_edit.insert("新しい文章")
-        self.key(second_view.title_edit, Qt.Key_S, Qt.ControlModifier)
+        named_path = Path(self.temp.name) / "全画面で保存.json"
+        with patch("pomera.app.QFileDialog.getSaveFileName", return_value=(str(named_path), "")):
+            self.key(second_view.title_edit, Qt.Key_S, Qt.ControlModifier)
+        self.assertEqual(self.window.store.path, named_path.resolve())
         self.assertEqual(self.window.store.load().nodes[self.window.outline.selected_id].text, "新しい文章")
         self.key(second_view.title_edit, Qt.Key_Tab, Qt.ControlModifier)
         self.assertEqual(self.window._active_index, 0)

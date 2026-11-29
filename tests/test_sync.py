@@ -37,7 +37,6 @@ class SyncTests(unittest.TestCase):
         doc = Outline()
         doc.set_text(doc.roots[0], text)
         doc.appearance = {"font_size": 24, "writing_mode": "vertical"}
-        doc.sentence_nesting = True
         AtomicStore(path).save(doc)
         return path
 
@@ -66,7 +65,6 @@ class SyncTests(unittest.TestCase):
         doc_id, path_a, path_b = self.initial_pair()
         copied = AtomicStore(path_b).load()
         self.assertEqual(copied.appearance, {"font_size": 24, "writing_mode": "vertical"})
-        self.assertTrue(copied.sentence_nesting)
         self.assertEqual(self.b.title_for_path(path_b), "物語")
         self.edit(path_b, "ポメラで書いた続き")
         self.assertEqual(self.b.sync().published, 1)

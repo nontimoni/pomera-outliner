@@ -69,7 +69,7 @@ class EmptyItemDeletionTests(unittest.TestCase):
         self.assertEqual(self.window.outline.selected_id, node_id)
         self.assertIs(self.app.focusWidget(), self.window.view.title_edit)
 
-    def test_sentence_created_only_child_deletes_and_returns_to_parent(self):
+    def test_enter_created_only_child_deletes_and_returns_to_parent(self):
         for mode in ("horizontal", "vertical"):
             for key in (Qt.Key_Backspace, Qt.Key_Delete):
                 with self.subTest(mode=mode, key=key):
@@ -77,11 +77,11 @@ class EmptyItemDeletionTests(unittest.TestCase):
                     parent = outline.roots[0]
                     outline.set_text(parent, "親の文")
                     self.open_outline(mode, outline, parent)
-                    self.window.set_sentence_nesting(True)
                     event = QInputMethodEvent()
                     event.setCommitString("。")
                     QApplication.sendEvent(self.app.focusWidget(), event)
                     self.app.processEvents()
+                    self.key_at_focus(Qt.Key_Return)
                     child = self.window.view.edit_id
                     self.assertEqual(outline.nodes[parent].children, [child])
                     self.assertEqual(outline.nodes[child].text, "")
@@ -97,7 +97,6 @@ class EmptyItemDeletionTests(unittest.TestCase):
                     self.key_at_focus(Qt.Key_Z, Qt.ControlModifier)
                     self.assertEqual(outline.to_dict()["nodes"], before)
                     self.assert_title_focus(child)
-                    self.assertTrue(outline.sentence_nesting)
 
     def test_empty_root_deletes_with_visible_neighbor_focus_and_undo(self):
         for mode in ("horizontal", "vertical"):

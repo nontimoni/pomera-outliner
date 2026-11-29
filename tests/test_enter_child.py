@@ -64,38 +64,36 @@ class EnterChildTests(unittest.TestCase):
     def test_repeated_enter_creates_child_then_grandchild_and_delete_returns(self):
         for mode in ("horizontal", "vertical"):
             for key in (Qt.Key_Return, Qt.Key_Enter):
-                for sentence_mode in (False, True):
-                    for child_text in ("", "B"):
-                        with self.subTest(mode=mode, key=key, sentence_mode=sentence_mode,
-                                          child_text=child_text):
-                            outline = Outline()
-                            root = outline.roots[0]
-                            outline.set_text(root, "A")
-                            outline.sentence_nesting = sentence_mode
-                            self.open_outline(mode, outline, root)
+                for child_text in ("", "B"):
+                    with self.subTest(mode=mode, key=key,
+                                      child_text=child_text):
+                        outline = Outline()
+                        root = outline.roots[0]
+                        outline.set_text(root, "A")
+                        self.open_outline(mode, outline, root)
 
-                            self.key_at_focus(key)
-                            child = self.window.view.edit_id
-                            self.assertEqual(outline.nodes[child].parent, root)
-                            if child_text:
-                                QTest.keyClicks(self.app.focusWidget(), child_text)
-                                self.app.processEvents()
-                            self.key_at_focus(key)
-                            grandchild = self.window.view.edit_id
+                        self.key_at_focus(key)
+                        child = self.window.view.edit_id
+                        self.assertEqual(outline.nodes[child].parent, root)
+                        if child_text:
+                            QTest.keyClicks(self.app.focusWidget(), child_text)
+                            self.app.processEvents()
+                        self.key_at_focus(key)
+                        grandchild = self.window.view.edit_id
 
-                            self.assertEqual(outline.roots, [root])
-                            self.assertEqual(outline.nodes[root].children, [child])
-                            self.assertEqual(outline.nodes[child].children, [grandchild])
-                            self.assertEqual(outline.nodes[grandchild].parent, child)
-                            self.assertEqual(outline.nodes[child].text, child_text)
-                            self.assertEqual(outline.nodes[grandchild].text, "")
-                            self.assertEqual(self.window.view.rows, [(root, 0), (child, 1), (grandchild, 2)])
-                            self.assertIs(self.app.focusWidget(), self.window.view.title_edit)
+                        self.assertEqual(outline.roots, [root])
+                        self.assertEqual(outline.nodes[root].children, [child])
+                        self.assertEqual(outline.nodes[child].children, [grandchild])
+                        self.assertEqual(outline.nodes[grandchild].parent, child)
+                        self.assertEqual(outline.nodes[child].text, child_text)
+                        self.assertEqual(outline.nodes[grandchild].text, "")
+                        self.assertEqual(self.window.view.rows, [(root, 0), (child, 1), (grandchild, 2)])
+                        self.assertIs(self.app.focusWidget(), self.window.view.title_edit)
 
-                            self.key_at_focus(Qt.Key_Backspace)
-                            self.assertNotIn(grandchild, outline.nodes)
-                            self.assertEqual(self.window.view.edit_id, child)
-                            self.assertIs(self.app.focusWidget(), self.window.view.title_edit)
+                        self.key_at_focus(Qt.Key_Backspace)
+                        self.assertNotIn(grandchild, outline.nodes)
+                        self.assertEqual(self.window.view.edit_id, child)
+                        self.assertIs(self.app.focusWidget(), self.window.view.title_edit)
 
     def test_enter_expands_collapsed_parent_preserves_branch_and_undo_restores_it(self):
         for mode in ("horizontal", "vertical"):

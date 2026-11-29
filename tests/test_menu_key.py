@@ -222,7 +222,7 @@ class MenuKeyTests(unittest.TestCase):
     def test_keyboard_menu_can_create_a_tab_and_focus_its_editor(self):
         menu = self.open_menu(self.window.view.title_edit)
         file_menu = self.submenu(menu, "ファイル")
-        self.select(file_menu, "新しいアウトラインタブ")
+        self.select(file_menu, "New Outline")
         self.key(file_menu, Qt.Key_Return)
         self.assertEqual(self.window.tabs.count(), 2)
         self.assertEqual(self.window._active_index, 1)

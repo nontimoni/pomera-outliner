@@ -1,4 +1,5 @@
-"""Sentence-to-child editing preserves manuscript structure and file settings."""
+"""Retired punctuation preferences never change existing document structure."""
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,39 +8,48 @@ from pomera.model import Outline
 from pomera.storage import AtomicStore
 
 try:
-    from pomera.session import WorkspaceSession, _fresh_document
+    from pomera.session import WorkspaceSession
     QT_AVAILABLE = True
 except ImportError:
     QT_AVAILABLE = False
 
 
 class SentenceModelTests(unittest.TestCase):
-    def test_legacy_documents_default_off_and_enabled_mode_round_trips(self):
+    def legacy_document(self):
         outline = Outline()
-        self.assertFalse(outline.sentence_nesting)
-        self.assertNotIn("sentence_nesting", outline.to_dict())
-        self.assertFalse(Outline.from_dict(outline.to_dict()).sentence_nesting)
+        first = outline.selected_id
+        outline.set_text(first, "一文目。")
+        child = outline.split_to_child(first, len("一文目。"))
+        outline.set_text(child, "既存の子。")
+        outline.set_note(child, "子のノート")
+        outline.set_collapsed(first, True)
+        payload = outline.to_dict()
+        payload["sentence_nesting"] = True
+        return payload
+
+    def test_legacy_enabled_mode_is_ignored_without_changing_nodes(self):
+        payload = self.legacy_document()
+        loaded = Outline.from_dict(payload)
+        self.assertFalse(hasattr(loaded, "sentence_nesting"))
+        expected = dict(payload)
+        del expected["sentence_nesting"]
+        self.assertEqual(loaded.to_dict(), expected)
+        self.assertFalse(loaded.undo())
+
+    def test_old_mode_is_dropped_on_save_and_does_not_reappear_after_undo(self):
+        payload = self.legacy_document()
         with tempfile.TemporaryDirectory() as tmp:
-            store = AtomicStore(Path(tmp) / "sentence.json")
-            outline.sentence_nesting = True
+            path = Path(tmp) / "legacy.json"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            store = AtomicStore(path)
+            outline = store.load()
+            outline.set_text(outline.selected_id, "編集。")
+            self.assertTrue(outline.undo())
             store.save(outline)
-            self.assertTrue(store.load().sentence_nesting)
-            outline.sentence_nesting = False
-            store.save(outline)
-            self.assertFalse(store.load().sentence_nesting)
-            self.assertNotIn("sentence_nesting", store.load().to_dict())
+            self.assertNotIn("sentence_nesting", json.loads(path.read_text()))
+            self.assertEqual(store.load().to_dict()["nodes"], payload["nodes"])
 
-    def test_input_mode_requires_a_boolean(self):
-        payload = Outline().to_dict()
-        for value in (None, 0, 1, "true", [], {}):
-            with self.subTest(value=value):
-                payload["sentence_nesting"] = value
-                with self.assertRaisesRegex(ValueError, "sentence_nesting"):
-                    Outline.from_dict(payload)
-        payload["sentence_nesting"] = False
-        self.assertFalse(Outline.from_dict(payload).sentence_nesting)
-
-    def test_each_sentence_continues_one_level_deeper_and_preserves_suffix(self):
+    def test_split_to_child_still_preserves_suffix_and_hierarchy(self):
         outline = Outline()
         first = outline.selected_id
         outline.set_text(first, "一文目😀。二文目。続き")
@@ -66,7 +76,6 @@ class SentenceModelTests(unittest.TestCase):
         sibling = outline.add_after(first, "次の兄弟")
         outline.set_collapsed(old_child, True)
         outline.set_collapsed(first, True)
-        outline.sentence_nesting = True
         before = outline.to_dict()
         added = outline.split_to_child(first, len("句点。"))
         self.assertEqual(outline.roots, [first, sibling])
@@ -83,23 +92,6 @@ class SentenceModelTests(unittest.TestCase):
         self.assertTrue(outline.redo())
         self.assertEqual(outline.to_dict(), after)
 
-    def test_undo_redo_does_not_change_current_input_mode(self):
-        outline = Outline()
-        first = outline.selected_id
-        outline.set_text(first, "文。")
-        outline.sentence_nesting = True
-        child = outline.split_to_child(first, len("文。"))
-        outline.sentence_nesting = False
-        self.assertTrue(outline.undo())
-        self.assertFalse(outline.sentence_nesting)
-        self.assertNotIn(child, outline.nodes)
-        self.assertTrue(outline.redo())
-        self.assertFalse(outline.sentence_nesting)
-        self.assertIn(child, outline.nodes)
-        outline.sentence_nesting = True
-        self.assertTrue(outline.undo())
-        self.assertTrue(outline.sentence_nesting)
-
 
 @unittest.skipUnless(QT_AVAILABLE, "PyQt5 is required for document locks")
 class SentenceSessionTests(unittest.TestCase):
@@ -112,32 +104,20 @@ class SentenceSessionTests(unittest.TestCase):
         self.workspace.close()
         self.temp.cleanup()
 
-    def test_save_as_retains_mode_in_archive_and_fresh_draft(self):
-        outline = self.workspace.outlines[0]
-        outline.sentence_nesting = True
+    def test_save_as_drops_old_mode_and_preserves_archive_text(self):
+        payload = self.workspace.outlines[0].to_dict()
+        payload["sentence_nesting"] = True
+        outline = Outline.from_dict(payload)
+        self.workspace.outlines[0] = outline
         outline.set_text(outline.selected_id, "保存する文。")
         target = self.directory / "named.json"
         fresh, store = self.workspace.sessions[0].save_as(outline, target)
-        self.assertTrue(AtomicStore(target).load().sentence_nesting)
+        self.assertNotIn("sentence_nesting", json.loads(target.read_text()))
         self.assertEqual(AtomicStore(target).load().nodes[outline.selected_id].text, "保存する文。")
-        self.assertTrue(fresh.sentence_nesting)
-        self.assertTrue(store.load().sentence_nesting)
+        self.assertNotIn("sentence_nesting", store.load().to_dict())
         self.assertEqual(len(fresh.nodes), 1)
         self.assertEqual(fresh.nodes[fresh.selected_id].text, "")
         self.assertFalse(fresh.undo())
-
-    def test_new_documents_keep_independent_modes_after_restart(self):
-        _, enabled, _ = self.workspace.new_document(sentence_nesting=True)
-        _, disabled, _ = self.workspace.new_document(sentence_nesting=False)
-        self.assertTrue(enabled.sentence_nesting)
-        self.assertFalse(disabled.sentence_nesting)
-        self.workspace.close()
-        self.workspace = WorkspaceSession.restore(self.directory)
-        self.assertEqual([doc.sentence_nesting for doc in self.workspace.outlines], [False, True, False])
-
-    def test_canvas_does_not_inherit_sentence_nesting(self):
-        canvas = _fresh_document("thinkdraw", sentence_nesting=True)
-        self.assertFalse(hasattr(canvas, "sentence_nesting"))
 
 
 if __name__ == "__main__":

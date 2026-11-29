@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PyQt5.QtCore import QEvent, Qt
+from PyQt5.QtCore import QEvent, QPoint, Qt
 from PyQt5.QtGui import QFocusEvent, QInputMethodEvent, QKeyEvent
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication
@@ -159,6 +159,144 @@ class ItemScrollTests(unittest.TestCase):
         QTest.keyRelease(editor, Qt.Key_Tab)
         self.app.processEvents()
 
+    def marker_keys(self):
+        return {marker.key for marker in self.view._overflow_indicators if not marker.isHidden()}
+
+    def test_single_parent_marker_toggles_children_without_zooming(self):
+        self.make_staircase(3)
+        self.view.begin_edit("0", cursor=0)
+        title = self.view.field_rects(0)[0]
+        center = int(title.right() - self.view.title_layouts["0"].column_width / 2 - 4)
+        point = QPoint(center, title.top() - 14)
+        self.assertEqual(len(self.view.rows), 3)
+        QTest.mouseClick(self.view.viewport(), Qt.LeftButton, pos=point)
+        self.app.processEvents()
+        self.assertTrue(self.outline.nodes["0"].collapsed)
+        self.assertEqual(len(self.view.rows), 1)
+        self.assertIsNone(self.outline.focus_id)
+        self.assertNotIn((None, None, "left"), self.marker_keys())
+        QTest.mouseClick(self.view.viewport(), Qt.LeftButton, pos=point)
+        self.app.processEvents()
+        self.assertFalse(self.outline.nodes["0"].collapsed)
+        self.assertEqual(len(self.view.rows), 3)
+        self.assertIsNone(self.outline.focus_id)
+        leaf = self.view.field_rects(2)[0]
+        point = QPoint(int(leaf.right() - self.view.title_layouts["2"].column_width / 2 - 4), leaf.top() - 14)
+        QTest.mouseClick(self.view.viewport(), Qt.LeftButton, pos=point)
+        self.app.processEvents()
+        self.assertEqual(self.outline.focus_id, "2")
+
+    def test_overflow_hints_follow_top_middle_bottom_and_disappear_after_shortening(self):
+        frame = self.view.field_rects(0)
+        before = self.outline.to_dict()
+        self.assertIn((self.first, "text", "down"), self.marker_keys())
+        self.assertNotIn((self.first, "text", "up"), self.marker_keys())
+        self.view.title_edit.setCursorPosition(100)
+        self.assertIn((self.first, "text", "up"), self.marker_keys())
+        self.assertIn((self.first, "text", "down"), self.marker_keys())
+        self.tab_jump(Qt.Key_Down)
+        self.assertIn((self.first, "text", "up"), self.marker_keys())
+        self.assertNotIn((self.first, "text", "down"), self.marker_keys())
+        self.tab_jump(Qt.Key_Up)
+        self.assertNotIn((self.first, "text", "up"), self.marker_keys())
+        self.assertEqual(self.outline.to_dict(), before)
+        self.assertEqual(self.view.field_rects(0), frame)
+        self.view.title_edit.selectAll()
+        self.view.title_edit.insert("短文")
+        self.app.processEvents()
+        self.assertFalse(any(key[0] == self.first for key in self.marker_keys()))
+        self.assertIn((self.second, "text", "down"), self.marker_keys())
+
+    def test_note_hints_are_independent_and_empty_note_placeholder_has_no_hint(self):
+        self.outline.nodes[self.first].text = "短文"
+        self.outline.nodes[self.first].note = "補足" * 100
+        self.view.rebuild(self.first, cursor=0)
+        self.assertIn((self.first, "note", "down"), self.marker_keys())
+        self.assertFalse(any(key[:2] == (self.first, "text") for key in self.marker_keys()))
+        self.view.begin_edit(self.first, "note", cursor=0)
+        self.tab_jump(Qt.Key_Down)
+        self.assertIn((self.first, "note", "up"), self.marker_keys())
+        self.assertNotIn((self.first, "note", "down"), self.marker_keys())
+        self.view.note_edit.selectAll()
+        self.view.note_edit.insert("")
+        self.app.processEvents()
+        self.assertFalse(any(key[0] == self.first for key in self.marker_keys()))
+
+    def test_page_hints_show_both_directions_only_when_items_remain(self):
+        self.make_siblings(30)
+        self.assertIn((None, None, "left"), self.marker_keys())
+        self.assertNotIn((None, None, "right"), self.marker_keys())
+        self.tab_jump(Qt.Key_Left)
+        self.assertIn((None, None, "left"), self.marker_keys())
+        self.assertIn((None, None, "right"), self.marker_keys())
+        for _ in range(10):
+            self.tab_jump(Qt.Key_Left)
+        self.assertNotIn((None, None, "left"), self.marker_keys())
+        self.assertIn((None, None, "right"), self.marker_keys())
+        for _ in range(10):
+            self.tab_jump(Qt.Key_Right)
+        self.assertIn((None, None, "left"), self.marker_keys())
+        self.assertNotIn((None, None, "right"), self.marker_keys())
+
+    def test_single_wide_item_and_note_show_horizontal_continuation(self):
+        self.outline.nodes.pop(self.second)
+        self.outline.roots.remove(self.second)
+        for field in ("text", "note"):
+            with self.subTest(field=field):
+                node = self.outline.nodes[self.first]
+                node.text, node.note = "本文", ""
+                setattr(node, field, "あいう\n" * 50)
+                self.view.rebuild(self.first, field=field, cursor=0)
+                self.assertIn((None, None, "left"), self.marker_keys())
+                self.assertNotIn((None, None, "right"), self.marker_keys())
+                self.tab_jump(Qt.Key_Left)
+                self.assertIn((None, None, "left"), self.marker_keys())
+                self.assertIn((None, None, "right"), self.marker_keys())
+                self.assertFalse(any(key[-1] in ("up", "down") for key in self.marker_keys()))
+
+    def test_wrapping_changes_vertical_hint_to_horizontal_and_resize_clears_it(self):
+        self.outline.nodes.pop(self.second)
+        self.outline.roots.remove(self.second)
+        self.view.rebuild(self.first, cursor=0)
+        self.assertIn((self.first, "text", "down"), self.marker_keys())
+        self.window.set_wrap_lines(True)
+        self.view = self.window.view
+        self.view.begin_edit(self.first, cursor=0)
+        self.app.processEvents()
+        self.assertFalse(any(key[-1] in ("up", "down") for key in self.marker_keys()))
+        self.assertIn((None, None, "left"), self.marker_keys())
+        self.window.resize(1800, 1000)
+        self.app.processEvents()
+        self.assertFalse(self.marker_keys())
+
+    def test_hints_follow_preedit_cancel_theme_and_do_not_take_input_focus(self):
+        self.outline.nodes[self.first].text = "短文"
+        self.outline.nodes[self.second].text = "短文"
+        self.view.rebuild(self.first, cursor=2)
+        editor = self.view.title_edit
+        original = self.outline.nodes[self.first].text
+        self.assertFalse(self.marker_keys())
+        self.app.sendEvent(editor, QInputMethodEvent("か" * 40, []))
+        # Following the preedit caret reveals its end and hides the beginning.
+        self.assertIn((self.first, "text", "up"), self.marker_keys())
+        self.assertEqual(self.outline.nodes[self.first].text, original)
+        for theme in ("black", "green", "blue"):
+            self.window.set_theme(theme)
+            self.app.processEvents()
+            for marker in self.view._overflow_indicators:
+                if marker.isHidden():
+                    continue
+                self.assertEqual(marker.style[1], self.window.colors["muted"])
+                self.assertEqual(marker.grab().toImage().pixelColor(0, 0).name(), marker.style[2])
+                self.assertTrue(marker.testAttribute(Qt.WA_TransparentForMouseEvents))
+                self.assertEqual(marker.focusPolicy(), Qt.NoFocus)
+                self.assertTrue(self.view.viewport().rect().contains(marker.geometry()))
+            self.assertTrue(editor.hasFocus())
+        self.app.sendEvent(editor, QInputMethodEvent())
+        self.app.processEvents()
+        self.assertFalse(self.marker_keys())
+        self.assertEqual(self.outline.nodes[self.first].text, original)
+
     def test_tab_arrows_show_item_edges_without_indenting_or_changing_other_item(self):
         self.view.begin_edit(self.second, cursor=100)
         frame = self.view.field_rects(0)
@@ -253,6 +391,98 @@ class ItemScrollTests(unittest.TestCase):
         self.outline.selected_id = "0"
         self.view.rebuild("0", cursor=0)
         self.app.processEvents()
+
+    def make_siblings(self, count=30):
+        self.outline.nodes = {str(i): Node(str(i), "項目" + str(i)) for i in range(count)}
+        self.outline.roots = list(self.outline.nodes)
+        self.outline.selected_id = "0"
+        self.view.rebuild("0", cursor=0)
+        self.app.processEvents()
+
+    def test_opening_a_deep_selection_keeps_parent_child_steps(self):
+        self.make_staircase(12)
+        self.outline.selected_id = "7"
+        reopened = MainWindow(Outline.from_dict(self.outline.to_dict()), AtomicStore(Path(self.temp.name) / "reopened.json"))
+        reopened.resize(800, 440)
+        reopened.show()
+        self.app.processEvents()
+        try:
+            view = reopened.view
+            for i in range(1, 8):
+                self.assertEqual(view.field_rects(i)[0].top() - view.field_rects(i - 1)[0].top(), view.indent)
+            self.assertEqual(view.edit_id, "7")
+            self.assertTrue(view.title_edit.rect().contains(view.title_edit.caret_rect()))
+        finally:
+            reopened.timer.stop()
+            reopened.dirty = False
+            reopened.close()
+            reopened.deleteLater()
+            self.app.sendPostedEvents(None, QEvent.DeferredDelete)
+
+    def test_plain_selection_movement_never_rebases_the_staircase(self):
+        self.make_staircase(20)
+        for i in range(1, 13):
+            self.key(Qt.Key_Left)
+            self.assertEqual(self.view.edit_id, str(i))
+            self.assertEqual(self.view.field_rects(i)[0].top() - self.view.field_rects(i - 1)[0].top(), self.view.indent)
+            self.assert_caret_visible()
+
+    def test_tab_indents_page_anchor_visibly_and_undo_redo_restore_the_step(self):
+        self.make_siblings()
+        self.key(Qt.Key_Left, Qt.ShiftModifier)
+        selected = self.view.edit_id
+        self.assertGreater(int(selected), 1)
+        top = self.view.field_rects(self.view.row_lookup[selected])[0].top()
+        self.key(Qt.Key_Tab)
+        self.assertEqual(self.outline.nodes[selected].parent, str(int(selected) - 1))
+        self.assertEqual(self.view.field_rects(self.view.row_lookup[selected])[0].top(), top + self.view.indent)
+        self.key(Qt.Key_Z, Qt.ControlModifier)
+        self.assertIsNone(self.outline.nodes[selected].parent)
+        self.assertEqual(self.view.field_rects(self.view.row_lookup[selected])[0].top(), top)
+        self.key(Qt.Key_Z, Qt.ControlModifier | Qt.ShiftModifier)
+        self.assertEqual(self.view.field_rects(self.view.row_lookup[selected])[0].top(), top + self.view.indent)
+        self.assert_caret_visible()
+
+    def test_tab_left_right_page_without_changing_the_hierarchy(self):
+        self.make_siblings()
+        before = self.outline.to_dict()
+        self.tab_jump(Qt.Key_Left)
+        selected = int(self.view.edit_id)
+        self.assertGreater(selected, 1)
+        self.assertEqual(self.view.field_rects(self.view.row_lookup[self.view.edit_id])[0].top(), 48)
+        self.assertEqual(self.outline.to_dict()["nodes"], before["nodes"])
+        self.assertEqual(self.outline.roots, before["roots"])
+        self.tab_jump(Qt.Key_Right)
+        self.assertLess(int(self.view.edit_id), selected)
+        self.assertEqual(self.outline.to_dict()["nodes"], before["nodes"])
+        self.assertTrue(self.view.title_edit.hasFocus())
+        self.assert_caret_visible()
+
+    def test_held_tab_survives_internal_page_focus_changes_and_never_indents(self):
+        self.make_siblings(45)
+        before = self.outline.to_dict()["nodes"]
+        editor = self.view.title_edit
+        QTest.keyPress(editor, Qt.Key_Tab)
+        self.key(Qt.Key_Left)
+        first_page = int(self.view.edit_id)
+        self.assertGreater(first_page, 1)
+        self.key(Qt.Key_Left)
+        second_page = int(self.view.edit_id)
+        self.assertGreater(second_page, first_page + 1)
+        self.key(Qt.Key_Right)
+        self.assertLess(int(self.view.edit_id), second_page - 1)
+        QTest.keyRelease(self.view.title_edit, Qt.Key_Tab)
+        self.assertEqual(self.outline.to_dict()["nodes"], before)
+
+    def test_tab_horizontal_page_keys_leave_ime_composition_intact(self):
+        self.make_siblings()
+        editor = self.view.title_edit
+        self.app.sendEvent(editor, QInputMethodEvent("へんかん", []))
+        before = self.outline.to_dict()
+        self.tab_jump(Qt.Key_Left)
+        self.tab_jump(Qt.Key_Right)
+        self.assertEqual(self.outline.to_dict(), before)
+        self.assertEqual(editor.preedit, "へんかん")
 
     def test_shift_left_reanchors_page_and_moves_actual_input_target(self):
         self.make_staircase()

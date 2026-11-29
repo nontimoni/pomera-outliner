@@ -131,6 +131,14 @@ class VerticalLayout:
                                 for col, positions in self._column_positions.items()}
         self._column_bottoms = {col: [glyph.rect.bottom() for glyph in glyphs]
                                 for col, glyphs in self._column_glyphs.items()}
+        # Cache bounds while constructing the layout. Overflow hints must not
+        # scan a manuscript's glyphs on each caret move or paint.
+        self._column_bounds = {}
+        self.text_bounds = QRectF()
+        for col, glyphs in self._column_glyphs.items():
+            bounds = glyphs[0].rect.united(glyphs[-1].rect)
+            self._column_bounds[col] = bounds
+            self.text_bounds = self.text_bounds.united(bounds)
 
     def _column_x(self, column):
         return self.width - self.padding - (column + 1) * self.column_width + (self.column_width - self.cell_height) / 2
@@ -174,6 +182,28 @@ class VerticalLayout:
                     break
                 if glyph.rect.intersects(rect):
                     yield glyph
+
+    def overflow_directions(self, visible):
+        """Hidden text, ignoring padding; vertical hints concern exposed columns."""
+        visible = QRectF(visible)
+        if visible.isEmpty() or self.text_bounds.isEmpty():
+            return set()
+        directions = set()
+        if self.text_bounds.left() < visible.left():
+            directions.add("left")
+        if self.text_bounds.right() > visible.right():
+            directions.add("right")
+        first = max(0, int(math.floor((self.width - self.padding - visible.right()) / self.column_width)) - 1)
+        last = min(self.columns - 1, int(math.floor((self.width - self.padding - visible.left()) / self.column_width)) + 1)
+        for column in range(first, last + 1):
+            bounds = self._column_bounds.get(column)
+            if bounds is None or bounds.right() <= visible.left() or bounds.left() >= visible.right():
+                continue
+            if bounds.top() < visible.top():
+                directions.add("up")
+            if bounds.bottom() > visible.bottom():
+                directions.add("down")
+        return directions
 
 
 def _draw_glyph(painter, glyph, font, color):

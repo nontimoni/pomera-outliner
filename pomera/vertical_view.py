@@ -1,12 +1,49 @@
 """A vertically written outline: glyphs downward, branches right to left."""
 import bisect
 
-from PyQt5.QtCore import QEvent, QPoint, QRect, Qt
+from PyQt5.QtCore import QEvent, QPoint, QRect, QRectF, Qt
 from PyQt5.QtGui import QColor, QFont, QKeyEvent, QPainter, QPolygon
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QWidget
 
 from .app import OutlineView, python_position, utf16_position
 from .vertical import VerticalEditor, VerticalLayout, draw_vertical_text
+
+
+class OverflowIndicator(QWidget):
+    """A small, non-interactive hint above the opaque editing widgets."""
+    POINTS = {
+        "up": ((1, 7), (5, 2), (9, 7)),
+        "down": ((1, 3), (5, 8), (9, 3)),
+        "left": ((7, 1), (2, 5), (7, 9)),
+        "right": ((3, 1), (8, 5), (3, 9)),
+    }
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WA_OpaquePaintEvent)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.resize(10, 10)
+        self.key = None
+        self.style = None
+
+    def configure(self, key, position, foreground, background):
+        style = (key[-1], foreground, background)
+        self.key = key
+        self.move(position)
+        if self.style != style:
+            self.style = style
+            self.update()
+        self.show()
+        self.raise_()
+
+    def paintEvent(self, event):
+        direction, foreground, background = self.style
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(background))
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(foreground))
+        painter.drawPolygon(QPolygon([QPoint(*point) for point in self.POINTS[direction]]))
 
 
 class VerticalOutlineView(OutlineView):
@@ -15,12 +52,14 @@ class VerticalOutlineView(OutlineView):
         self.note_layouts = {}
         self._row_bottoms = []
         self._in_layout = False
-        self._stair_anchor = None
+        self._stair_base_depth = 0
+        self._stair_focus_id = None
         self._item_scroll = {}
         self._cursor_positions = {}
         self._loaded_field = None
         self._tab_held = False
         self._tab_used = False
+        self._overflow_indicators = []
         super().__init__(window)
 
     def create_editors(self):
@@ -61,11 +100,10 @@ class VerticalOutlineView(OutlineView):
         return VerticalLayout(text, font, wrap_height=self.wrap_height(self.rows[self.row_lookup[node_id]][1]))
 
     def display_depth(self, depth):
-        anchor_row = self.row_lookup.get(self._stair_anchor)
-        base = self.rows[anchor_row][1] if anchor_row is not None else 0
         # An ancestor encountered after a deep anchor stays on the top step.
-        # Stored parentage/depth is never modified by viewport navigation.
-        return max(0, depth - base)
+        # The base is a snapshot from the last explicit page command. Tracking
+        # the anchor node's live depth would cancel a subsequent Tab indent.
+        return max(0, depth - self._stair_base_depth)
 
     def frame_height(self, depth):
         return max(self.metrics.height() * 2 + 10,
@@ -191,6 +229,66 @@ class VerticalOutlineView(OutlineView):
         with self.title_edit.input_update_batch(), self.note_edit.input_update_batch():
             self.title_edit.set_content_view(title, self.viewport().rect(), self.item_scroll(self.edit_id, "text"))
             self.note_edit.set_content_view(note, self.viewport().rect(), self.item_scroll(self.edit_id, "note"))
+        self.update_overflow_indicators()
+
+    def update_overflow_indicators(self):
+        viewport = self.viewport().rect()
+        if viewport.width() < 12 or viewport.height() < 12:
+            for marker in self._overflow_indicators:
+                marker.hide()
+            return
+        c = self.window.colors
+        specs = []
+        rows = self.visible_row_indices()
+        # Entire items beyond the page also count as a continuation. Folded
+        # descendants are absent from rows and do not create page hints.
+        horizontal = set()
+        if rows.start > 0:
+            horizontal.add("right")
+        if rows.stop < len(self.rows):
+            horizontal.add("left")
+        for row in rows:
+            node_id, _ = self.rows[row]
+            node = self.outline.nodes[node_id]
+            active = node_id == self.edit_id
+            for field, frame in zip(("text", "note"), self.field_rects(row)):
+                if field == "note" and not node.note and not (active and self.edit_field == "note"):
+                    continue
+                layout = (self.title_layouts if field == "text" else self.note_layouts)[node_id]
+                if active and field == self.edit_field:
+                    layout = (self.title_edit if field == "text" else self.note_edit)._layout()
+                origin = QPoint(frame.left() + frame.width() - layout.width,
+                                frame.top() - self.item_scroll(node_id, field))
+                bounds = layout.text_bounds.translated(origin)
+                if not bounds.isEmpty():
+                    if bounds.left() < viewport.left():
+                        horizontal.add("left")
+                    if bounds.right() > viewport.right():
+                        horizontal.add("right")
+                visible = frame.intersected(viewport)
+                if visible.isEmpty():
+                    continue
+                directions = layout.overflow_directions(QRectF(visible).translated(-origin))
+                x = max(0, min(viewport.width() - 10, frame.right() + 2))
+                background = c["active"] if active else c["background"]
+                for direction in ("up", "down"):
+                    if direction not in directions:
+                        continue
+                    y = frame.top() - 19 if direction == "up" else frame.bottom() + 3
+                    y = max(12, min(viewport.height() - 10, y))
+                    specs.append(((node_id, field, direction), QPoint(x, y), background))
+        for direction in ("left", "right"):
+            if direction in horizontal:
+                x = 2 if direction == "left" else viewport.width() - 12
+                specs.append(((None, None, direction), QPoint(x, 2), c["background"]))
+        # Reuse only as many tiny widgets as can be visible at once. No
+        # full-screen transparent overlay or per-document widget allocation.
+        for index, (key, position, background) in enumerate(specs):
+            if index == len(self._overflow_indicators):
+                self._overflow_indicators.append(OverflowIndicator(self.viewport()))
+            self._overflow_indicators[index].configure(key, position, c["muted"], background)
+        for marker in self._overflow_indicators[len(specs):]:
+            marker.hide()
 
     def scrollContentsBy(self, dx, dy):
         if not self._in_layout:
@@ -243,10 +341,11 @@ class VerticalOutlineView(OutlineView):
         selection_changed = self.outline.selected_id != node_id
         if self.edit_id != node_id or self.edit_field != field:
             self.outline.boundary()
-        depth = self.rows[self.row_lookup[node_id]][1]
-        if (reanchor or self._stair_anchor not in self.row_lookup
-                or 48 + self.display_depth(depth) * self.indent > self.viewport().height() - self.metrics.height() * 3 - 24):
-            self._stair_anchor = node_id
+        if self._stair_focus_id != self.outline.focus_id:
+            self._stair_focus_id = self.outline.focus_id
+            self._stair_base_depth = 0
+        if reanchor:
+            self._stair_base_depth = self.rows[self.row_lookup[node_id]][1]
         self.edit_id, self.edit_field = node_id, field
         self.outline.selected_id = node_id
         self.composing = False
@@ -443,15 +542,16 @@ class VerticalOutlineView(OutlineView):
             center = int(title.right() - self.title_layouts[node_id].column_width / 2 - 4)
             painter.setPen(Qt.NoPen)
             if node.children:
-                cy = title.top() - 30
+                cy = title.top() - 14
                 painter.setBrush(QColor(c["triangle"]))
                 if node.collapsed and node_id != self.outline.focus_id:
                     points = [QPoint(center - 3, cy - 5), QPoint(center + 3, cy), QPoint(center - 3, cy + 5)]
                 else:
                     points = [QPoint(center - 5, cy - 3), QPoint(center + 5, cy - 3), QPoint(center, cy + 3)]
                 painter.drawPolygon(QPolygon(points))
-            painter.setBrush(QColor(c["branch"] if node.children else c["bullet"]))
-            painter.drawEllipse(QPoint(center, title.top() - 14), 4, 4)
+            else:
+                painter.setBrush(QColor(c["bullet"]))
+                painter.drawEllipse(QPoint(center, title.top() - 14), 4, 4)
             if not (active and self.edit_field == "text"):
                 font = QFont(self.font_body)
                 font.setStrikeOut(node.completed)
@@ -469,13 +569,12 @@ class VerticalOutlineView(OutlineView):
             node_id, depth = self.rows[row]
             title, note = self.field_rects(row)
             center = int(title.right() - self.title_layouts[node_id].column_width / 2 - 4)
-            if abs(event.x() - center) <= 10:
-                if abs(event.y() - (title.top() - 30)) <= 9 and self.outline.nodes[node_id].children:
+            if abs(event.x() - center) <= 10 and abs(event.y() - (title.top() - 14)) <= 9:
+                if self.outline.nodes[node_id].children:
                     self.window.mutate(lambda: self.outline.toggle_collapse(node_id), node_id)
-                    return
-                if abs(event.y() - (title.top() - 14)) <= 9:
+                else:
                     self.window.zoom(node_id)
-                    return
+                return
             field = "text" if title.contains(event.pos()) else "note" if note.contains(event.pos()) and self.outline.nodes[node_id].note else None
             if field:
                 rect = title if field == "text" else note
@@ -501,18 +600,25 @@ class VerticalOutlineView(OutlineView):
 
     def eventFilter(self, editor, event):
         # Tab is a physical key, not a Qt modifier. Defer its normal indent
-        # until release so Tab+Up/Down never indents before the jump.
+        # until release so Tab+arrows never indent before navigation.
         if event.type() == QEvent.FocusOut:
-            self._tab_held = self._tab_used = False
+            # begin_edit hides/shows editors while changing the page/field.
+            # Keep a held chord through that internal focus transfer, while
+            # a real focus loss still cancels pending indentation.
+            if not self.loading:
+                self._tab_held = self._tab_used = False
         elif event.type() == QEvent.KeyPress and not self.composing and not editor.preedit:
             if event.key() == Qt.Key_Tab and event.modifiers() == Qt.NoModifier:
                 if not event.isAutoRepeat():
                     self._tab_held, self._tab_used = True, False
                 event.accept()
                 return True
-            if self._tab_held and event.key() in (Qt.Key_Up, Qt.Key_Down) and event.modifiers() == Qt.NoModifier:
+            if self._tab_held and event.key() in (Qt.Key_Up, Qt.Key_Down, Qt.Key_Left, Qt.Key_Right) and event.modifiers() == Qt.NoModifier:
                 self._tab_used = True
-                self.jump_item_edge(-1 if event.key() == Qt.Key_Up else 1)
+                if event.key() in (Qt.Key_Left, Qt.Key_Right):
+                    self.page_items(1 if event.key() == Qt.Key_Left else -1)
+                else:
+                    self.jump_item_edge(-1 if event.key() == Qt.Key_Up else 1)
                 event.accept()
                 return True
             if self._tab_held and not self._tab_used and event.key() not in (Qt.Key_Shift, Qt.Key_Control, Qt.Key_Alt, Qt.Key_Meta):

@@ -763,8 +763,8 @@ class MainWindow(QMainWindow):
         view_menu.addAction(self.wrap_action)
         self.vertical_navigation_menu = view_menu.addMenu("縦書きの移動")
         for label, method, direction in (
-                ("左へ画面送り（Shift+←）", "page_items", 1),
-                ("右へ画面送り（Shift+→）", "page_items", -1),
+                ("左へ画面送り（Tab+←／Shift+←）", "page_items", 1),
+                ("右へ画面送り（Tab+→／Shift+→）", "page_items", -1),
                 ("項目の先頭へ（Tab+↑）", "jump_item_edge", -1),
                 ("項目の末尾へ（Tab+↓）", "jump_item_edge", 1),
                 ("画面全体を上へ（Alt+↑）", "pan_vertical", -1),
@@ -1132,7 +1132,7 @@ class MainWindow(QMainWindow):
         self.writing_button.setChecked(vertical)
         self.vertical_action.setChecked(vertical)
         self.vertical_navigation_menu.setEnabled(vertical)
-        self.hint.setText(self.view.keyboard_status() if canvas else "Shift+←→ 画面送り   ·   Tab+↑↓ 項目の先頭・末尾" if vertical else "Enter 子項目   ·   Tab 階層   ·   Shift+Enter ノート")
+        self.hint.setText(self.view.keyboard_status() if canvas else "Tab+←→ 画面送り   ·   Tab+↑↓ 項目の先頭・末尾" if vertical else "Enter 子項目   ·   Tab 階層   ·   Shift+Enter ノート")
         self.hint.setToolTip(self.hint.text() + "\nF1で操作一覧")
         self._update_fullscreen_ui()
 
@@ -1324,6 +1324,8 @@ class MainWindow(QMainWindow):
         self.update_status()
         if self.is_canvas():
             self.view.apply_theme()
+        elif self.writing_mode == "vertical":
+            self.view.update_overflow_indicators()
         controller = getattr(self, "sync_controller", None)
         if controller is not None and controller.dialog is not None:
             controller.dialog.refresh()
@@ -1810,7 +1812,7 @@ class MainWindow(QMainWindow):
         move = "Command+Shift" if sys.platform == "darwin" else "Alt+Shift"
         zoom = "Command" if sys.platform == "darwin" else "Alt"
         root_move = "Command+Option+←" if sys.platform == "darwin" else "Alt+Shift+←"
-        vertical_keys = ("縦書き：Shift+←→で画面と編集対象を移動\n"
+        vertical_keys = ("縦書き：Tab+←→で画面と編集対象を移動（Shift+←→も可）\n"
                          "↑↓：表示端で、見切れた本文だけ項目内スクロール\n"
                          "Tabを押しながら↑↓：項目の先頭／末尾へ\n"
                          "Tab単独：離したときに子項目へ\n"

@@ -83,6 +83,14 @@ class VerticalEditorTests(unittest.TestCase):
         self.key(Qt.Key_Right)
         self.assertEqual(self.editor.cursorPosition(), 0)
 
+    def test_overflow_hints_ignore_padding_and_nonvisible_long_columns(self):
+        layout = VerticalLayout("あ" * 100 + "\n短", self.editor.font())
+        short = layout.glyphs[-1].rect
+        visible = QRectF(short.left(), 0, short.width(), 150)
+        self.assertEqual(layout.overflow_directions(visible), {"right"})
+        self.assertEqual(layout.overflow_directions(layout.text_bounds), set())
+        self.assertEqual(VerticalLayout("", self.editor.font()).overflow_directions(visible), set())
+
     def test_long_column_paints_only_visible_glyph_rows(self):
         layout = VerticalLayout("あ" * 20000, self.editor.font(), 80)
         visible = QRectF(0, layout.height / 2, layout.width, 160)
@@ -324,7 +332,7 @@ class VerticalOutlineTests(unittest.TestCase):
         self.assertEqual(editor.cursorPositionAt(editor.caret_rect().center()), 0)
         self.assertEqual(self.outline.nodes[self.first].note, text)
 
-    def test_thousand_levels_rebase_without_changing_structure(self):
+    def test_thousand_levels_scroll_into_view_without_flattening_steps(self):
         parent = self.first
         for depth in range(1, 1001):
             node = Node("depth-" + str(depth), text="深", parent=parent)
@@ -335,8 +343,9 @@ class VerticalOutlineTests(unittest.TestCase):
         view.rebuild(selected=parent)
         self.app.processEvents()
         self.assertEqual(view.rows[-1], (parent, 1000))
-        self.assertEqual(view.field_rects(view.row_lookup[parent])[0].top(), 48)
-        self.assertEqual(view.verticalScrollBar().value(), 0)
+        self.assertTrue(view.viewport().rect().intersects(view.field_rects(view.row_lookup[parent])[0]))
+        self.assertEqual(view.field_rects(1000)[0].top() - view.field_rects(999)[0].top(), view.indent)
+        self.assertGreater(view.verticalScrollBar().value(), 1000 * view.indent - view.viewport().height())
         self.assertGreater(view.horizontalScrollBar().maximum(), 0)
         self.assert_caret_visible(view.title_edit)
         self.assertEqual(view.title_layouts[parent].columns, 1)

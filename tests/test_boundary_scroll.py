@@ -68,44 +68,45 @@ class BoundaryScrollTests(unittest.TestCase):
         caret = editor.caret_rect().translated(editor.pos())
         self.assertTrue(self.view.viewport().rect().contains(caret), repr(caret))
 
-    def test_empty_vertical_arrows_pan_both_directions_without_new_items(self):
+    def test_empty_vertical_arrows_do_not_scroll_or_add_items(self):
         view = self.view
         bar = view.verticalScrollBar()
         before = self.outline.to_dict()
         start = bar.value()
         self.key(Qt.Key_Down, count=3)
-        self.assertGreater(bar.value(), start)
+        self.assertEqual(bar.value(), start)
         middle = bar.value()
         self.key(Qt.Key_Up, count=6)
-        self.assertLess(bar.value(), start)
-        self.assertLess(bar.value(), middle)
+        self.assertEqual(bar.value(), start)
+        self.assertEqual((bar.minimum(), bar.maximum()), (0, 0))
         self.assertEqual(self.outline.to_dict(), before)
         self.assertEqual(view.title_edit.cursorPosition(), 0)
         self.assertEqual(view.edit_id, self.first)
         self.assertFalse(view.verticalScrollBar().isVisible())
 
-    def test_vertical_end_pans_repeatedly_without_caret_snapback(self):
+    def test_vertical_end_stops_at_overflow_without_caret_snapback(self):
         self.text("縦書き" * 100)
         editor, bar = self.view.title_edit, self.view.verticalScrollBar()
         before = self.outline.to_dict()
         previous = bar.value()
         for _ in range(4):
             self.key(Qt.Key_Down)
-            self.assertGreater(bar.value(), previous)
+            self.assertGreaterEqual(bar.value(), previous)
             previous = bar.value()
+        self.assertEqual(bar.value(), bar.maximum())
         self.assertEqual(self.outline.to_dict(), before)
         self.assertEqual(editor.cursorPosition(), 300)
         editor.insert("続")
         self.app.processEvents()
         self.assert_vertical_caret_visible(editor)
 
-    def test_vertical_start_pans_up_and_typing_returns_to_caret(self):
+    def test_vertical_start_cannot_scroll_before_text(self):
         self.text("最初の文章")
         editor, bar = self.view.title_edit, self.view.verticalScrollBar()
         editor.setCursorPosition(0)
         previous = bar.value()
         self.key(Qt.Key_Up, count=5)
-        self.assertLess(bar.value(), previous)
+        self.assertEqual(bar.value(), 0)
         self.assertEqual(editor.cursorPosition(), 0)
         editor.insert("追記")
         self.app.processEvents()
@@ -124,19 +125,22 @@ class BoundaryScrollTests(unittest.TestCase):
         self.assertEqual(editor.cursorPosition(), 3)
         self.assertEqual(self.outline.nodes[self.first].text, text)
 
-    def test_vertical_note_has_same_empty_and_end_boundary_panning(self):
+    def test_vertical_note_scrolls_only_when_text_overflows(self):
         self.view.begin_edit(self.first, "note")
         editor, bar = self.view.note_edit, self.view.verticalScrollBar()
         initial = bar.value()
         self.key(Qt.Key_Down, count=2)
-        self.assertGreater(bar.value(), initial)
-        editor.insert("補足😀")
+        self.assertEqual(bar.value(), initial)
+        self.assertEqual(bar.maximum(), 0)
+        note = "補足😀" * 100
+        editor.insert(note)
         end = utf16_position(editor.text(), len(editor.text()))
         initial = bar.value()
         self.key(Qt.Key_Down, count=2)
         self.assertEqual(editor.cursorPosition(), end)
-        self.assertGreater(bar.value(), initial)
-        self.assertEqual(self.outline.nodes[self.first].note, "補足😀")
+        self.assertGreaterEqual(bar.value(), initial)
+        self.assertEqual(bar.value(), bar.maximum())
+        self.assertEqual(self.outline.nodes[self.first].note, note)
 
     def test_vertical_shift_and_selection_remain_text_operations(self):
         self.text("あいう")
@@ -161,7 +165,7 @@ class BoundaryScrollTests(unittest.TestCase):
         self.assertEqual(self.view.verticalScrollBar().value(), value)
         self.assertEqual(self.outline.nodes[self.first].text, "")
 
-    def test_horizontal_empty_item_left_right_pan_and_up_down_select_items(self):
+    def test_horizontal_empty_item_does_not_pan_and_up_down_select_items(self):
         second = self.outline.add_after(self.first, "次の項目")
         self.window.set_writing_mode("horizontal")
         self.view.rebuild(self.first)
@@ -169,9 +173,10 @@ class BoundaryScrollTests(unittest.TestCase):
         before = self.outline.to_dict()
         initial = bar.value()
         self.key(Qt.Key_Right, count=2)
-        self.assertGreater(bar.value(), initial)
+        self.assertEqual(bar.value(), initial)
         self.key(Qt.Key_Left, count=4)
-        self.assertLess(bar.value(), initial)
+        self.assertEqual(bar.value(), initial)
+        self.assertEqual((bar.minimum(), bar.maximum()), (0, 0))
         self.assertEqual(self.view.edit_id, self.first)
         self.assertEqual(self.outline.to_dict(), before)
         self.assertIn(second, self.outline.nodes)
@@ -195,20 +200,21 @@ class BoundaryScrollTests(unittest.TestCase):
         self.key(Qt.Key_Left)
         self.assertEqual(self.view.title_edit.cursorPosition(), 1)
 
-    def test_horizontal_text_edges_pan_without_snapback_and_typing_recovers(self):
+    def test_horizontal_text_edges_stop_at_document_bounds(self):
         self.window.set_writing_mode("horizontal")
         self.text("横書き" * 100)
         editor, bar = self.view.title_edit, self.view.horizontalScrollBar()
         before = self.outline.to_dict()
         initial = bar.value()
         self.key(Qt.Key_Right, count=5)
-        self.assertGreater(bar.value(), initial)
+        self.assertGreaterEqual(bar.value(), initial)
+        self.assertEqual(bar.value(), bar.maximum())
         self.assertEqual(editor.cursorPosition(), 300)
         self.assertEqual(self.outline.to_dict(), before)
         editor.setCursorPosition(0)
         initial = bar.value()
         self.key(Qt.Key_Left, count=5)
-        self.assertLess(bar.value(), initial)
+        self.assertEqual(bar.value(), 0)
         self.assertEqual(editor.cursorPosition(), 0)
         self.view.title_edit.insert("追")
         self.app.processEvents()
@@ -231,14 +237,15 @@ class BoundaryScrollTests(unittest.TestCase):
         bar = self.view.horizontalScrollBar()
         initial = bar.value()
         self.key(Qt.Key_Right, count=3)
-        self.assertGreater(bar.value(), initial)
+        self.assertEqual(bar.value(), initial)
+        self.assertEqual(bar.maximum(), 0)
         self.assertEqual(self.outline.to_dict(), before)
         cursor = editor.textCursor()
         cursor.movePosition(QTextCursor.Start)
         editor.setTextCursor(cursor)
         initial = bar.value()
         self.key(Qt.Key_Left, count=3)
-        self.assertLess(bar.value(), initial)
+        self.assertEqual(bar.value(), 0)
 
     def test_horizontal_shift_selection_and_ime_are_not_panning_keys(self):
         self.window.set_writing_mode("horizontal")
@@ -257,7 +264,7 @@ class BoundaryScrollTests(unittest.TestCase):
         self.key(Qt.Key_Right, count=3)
         self.assertEqual(bar.value(), initial)
 
-    def test_blank_margin_is_bounded_and_resize_does_not_grow_document(self):
+    def test_empty_document_has_no_scroll_margin_after_resize(self):
         before = self.outline.to_dict()
         bar = self.view.verticalScrollBar()
         self.key(Qt.Key_Down, count=80)
@@ -265,13 +272,55 @@ class BoundaryScrollTests(unittest.TestCase):
         self.assertEqual(bar.value(), maximum)
         self.key(Qt.Key_Down, count=20)
         self.assertEqual(bar.maximum(), maximum)
-        self.assertLessEqual(maximum, self.view.viewport().height())
+        self.assertEqual(maximum, 0)
         self.key(Qt.Key_Up, count=160)
         self.assertEqual(bar.value(), bar.minimum())
         self.window.resize(720, 360)
         self.app.processEvents()
         self.assertEqual(self.outline.to_dict(), before)
         self.assertEqual(len(self.outline.nodes), 1)
+        self.assertEqual((bar.minimum(), bar.maximum()), (0, 0))
+
+    def test_shortening_long_text_clamps_scroll_in_both_writing_modes(self):
+        for mode in ("vertical", "horizontal"):
+            with self.subTest(mode=mode):
+                self.window.set_writing_mode(mode)
+                self.view.title_edit.selectAll()
+                self.text("文章" * 200)
+                bar = self.view.verticalScrollBar() if mode == "vertical" else self.view.horizontalScrollBar()
+                self.assertGreater(bar.maximum(), 0)
+                bar.setValue(bar.maximum())
+                self.view.title_edit.selectAll()
+                self.text("短文")
+                self.assertEqual((bar.minimum(), bar.maximum(), bar.value()), (0, 0, 0))
+                self.assertEqual(self.outline.nodes[self.first].text, "短文")
+
+    def test_large_font_empty_field_does_not_create_fake_vertical_overflow(self):
+        self.window.set_font_size(72)
+        self.app.processEvents()
+        bar = self.view.verticalScrollBar()
+        self.assertEqual((bar.minimum(), bar.maximum()), (0, 0))
+
+    def test_note_overflow_disappears_when_note_is_deleted(self):
+        self.view.begin_edit(self.first, "note")
+        editor = self.view.note_edit
+        editor.insert("長い補足" * 100)
+        self.app.processEvents()
+        bar = self.view.verticalScrollBar()
+        self.assertGreater(bar.value(), 0)
+        editor.selectAll()
+        editor.insert("")
+        self.app.processEvents()
+        self.assertEqual((bar.maximum(), bar.value()), (0, 0))
+
+    def test_ime_preedit_extent_shrinks_back_on_cancel(self):
+        editor = self.view.title_edit
+        self.app.sendEvent(editor, QInputMethodEvent("変換" * 100, []))
+        self.assertGreater(self.view.verticalScrollBar().maximum(), 0)
+        self.app.sendEvent(editor, QInputMethodEvent())
+        self.app.processEvents()
+        self.assertEqual(self.outline.nodes[self.first].text, "")
+        self.assertEqual((self.view.verticalScrollBar().maximum(), self.view.verticalScrollBar().value()), (0, 0))
 
 
 if __name__ == "__main__":

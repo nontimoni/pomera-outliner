@@ -245,7 +245,12 @@ class MenuKeyTests(unittest.TestCase):
             with self.subTest(index=index):
                 menu = self.open_menu(self.window.view.title_edit)
                 tabs = self.submenu(menu, "原稿を切り替える")
-                self.select(tabs, self.window.tabs.tabText(index).replace("&", "&&"))
+                # Both unnamed drafts can be labelled New. Select the tab's
+                # position with the keyboard, not the first matching label.
+                tabs.setActiveAction(None)
+                for _ in range(index + 1):
+                    self.key(tabs, Qt.Key_Down)
+                self.assertIs(tabs.activeAction(), tabs.actions()[index])
                 self.key(tabs, Qt.Key_Return)
                 self.assertEqual(self.window._active_index, index)
                 self.assertIs(self.window.view, view)

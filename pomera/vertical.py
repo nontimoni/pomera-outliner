@@ -9,6 +9,7 @@ import bisect
 import math
 import unicodedata
 from dataclasses import dataclass
+from functools import lru_cache
 
 from PyQt5.QtCore import Qt, QPoint, QRect, QRectF, QTextBoundaryFinder, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QFontMetricsF, QInputMethodEvent, QPainter, QPalette, QTextCharFormat, QTextCursor
@@ -27,11 +28,13 @@ def utf16_slice(text, start, end=None):
 def graphemes(text):
     """Yield (text, UTF-16 start, UTF-16 end), preserving combining/ZWJ units."""
     encoded = text.encode("utf-16-le")
+    bmp_only = len(encoded) == len(text) * 2
     finder = QTextBoundaryFinder(QTextBoundaryFinder.Grapheme, text)
     start = 0
     end = finder.toNextBoundary()
     while end >= 0:
-        yield encoded[start * 2:end * 2].decode("utf-16-le"), start, end
+        cluster = text[start:end] if bmp_only else encoded[start * 2:end * 2].decode("utf-16-le")
+        yield cluster, start, end
         start, end = end, finder.toNextBoundary()
 
 
@@ -46,6 +49,7 @@ _SIDEWAYS = set("ーｰ‐‑–—―〜～")
 _SMALL_KANA = set("ぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶㇰㇱㇲㇳㇴㇵㇶㇷㇸㇹㇺㇻㇼㇽㇾㇿ")
 
 
+@lru_cache(maxsize=4096)
 def rotated_grapheme(text):
     if not text:
         return False
@@ -241,7 +245,8 @@ class VerticalEditor(QWidget):
         self._engine.selectionChanged.connect(self.update)
 
     def _text_changed(self):
-        self._cache = None
+        # Cursor notifications can already have built the new layout before
+        # textChanged arrives. Its text/font key invalidates it when needed.
         text = self.text()
         # QTextDocument can notify for preedit formatting alone. Only committed
         # changes belong in the outline's save/undo transactions.
@@ -255,8 +260,6 @@ class VerticalEditor(QWidget):
         self._update_input_method()
 
     def _cursor_changed(self):
-        if self.preedit:
-            self._cache = None
         self._blink_visible = True
         self.cursorPositionChanged.emit()
         self.update()
@@ -485,7 +488,6 @@ class VerticalEditor(QWidget):
                 # conversion of that optional Cursor.value can segfault; the
                 # surrounding text color is the documented default.
         self._engine.process_input_method(event)
-        self._cache = None
         self.layoutChanged.emit()
         self.update()
         self._update_input_method()

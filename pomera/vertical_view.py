@@ -1,4 +1,6 @@
 """A vertically written outline: glyphs downward, branches right to left."""
+import bisect
+
 from PyQt5.QtCore import QPoint, QRect, Qt
 from PyQt5.QtGui import QColor, QFont, QPainter, QPolygon
 from PyQt5.QtWidgets import QApplication
@@ -11,6 +13,7 @@ class VerticalOutlineView(OutlineView):
     def __init__(self, window):
         self.title_layouts = {}
         self.note_layouts = {}
+        self._row_bottoms = []
         self._in_layout = False
         super().__init__(window)
 
@@ -28,13 +31,42 @@ class VerticalOutlineView(OutlineView):
         node = self.outline.nodes[node_id]
         title = self.title_layouts.get(node_id)
         note = self.note_layouts.get(node_id)
-        if title is None or title.text != node.text or title.font != self.font_body:
-            title = VerticalLayout(node.text, self.font_body)
-        if note is None or note.text != node.note or note.font != self.font_note:
-            note = VerticalLayout(node.note, self.font_note)
+        if title is None or title.text != node.text or title.font.toString() != self.font_body.toString():
+            title = self.committed_layout(node_id, "text", node.text, self.font_body)
+        if note is None or note.text != node.note or note.font.toString() != self.font_note.toString():
+            note = self.committed_layout(node_id, "note", node.note, self.font_note)
         self.title_layouts[node_id] = title
         self.note_layouts[node_id] = note
         return title.width + (note.width + 10 if node.note or (node_id == self.edit_id and self.edit_field == "note") else 0) + 28
+
+    def committed_layout(self, node_id, field, text, font):
+        # The active editor has already laid out the same committed text for
+        # its caret. Share it instead of allocating every glyph a second time.
+        if node_id == self.edit_id:
+            editor = self.title_edit if field == "text" else self.note_edit
+            # QFont equality also compares resolve masks inherited from the
+            # widget/style. Use the same rendering key as VerticalEditor.
+            if not editor.preedit and editor.text() == text and editor.font().toString() == font.toString():
+                return editor._layout()
+        return VerticalLayout(text, font)
+
+    def row_extent(self, node_id, depth):
+        title = self.title_layouts[node_id]
+        note = self.note_layouts[node_id]
+        title_width, title_height = title.width, title.height
+        note_width, note_height = note.width, note.height
+        if node_id == self.edit_id:
+            editor = self.title_edit if self.edit_field == "text" else self.note_edit
+            current = editor._layout()
+            if self.edit_field == "text":
+                title_width, title_height = current.width, current.height
+            else:
+                note_width, note_height = current.width, current.height
+        has_note = self.outline.nodes[node_id].note or (node_id == self.edit_id and self.edit_field == "note")
+        width = title_width + (note_width + 10 if has_note else 0) + 28
+        height = max(title_height, note_height) if has_note else title_height
+        # The larger clickable empty field is not manuscript content.
+        return width, 48 + depth * self.indent + height
 
     def field_sizes(self, node_id):
         title = self.title_layouts[node_id]
@@ -56,12 +88,16 @@ class VerticalOutlineView(OutlineView):
             return
         self._in_layout = True
         try:
-            self.widths = [self.node_width(node_id, depth) for node_id, depth in self.rows]
-            if self.edit_id in self.row_lookup:
-                row = self.row_lookup[self.edit_id]
-                node = self.outline.nodes[self.edit_id]
-                title_width, _, note_width, _ = self.field_sizes(self.edit_id)
-                self.widths[row] = title_width + (note_width + 10 if node.note or self.edit_field == "note" else 0) + 28
+            # Full document work is needed for structural/font changes, not
+            # for every keystroke. Drop caches for hidden/deleted items too.
+            self.title_layouts = {key: value for key, value in self.title_layouts.items() if key in self.row_lookup}
+            self.note_layouts = {key: value for key, value in self.note_layouts.items() if key in self.row_lookup}
+            self.widths, self._row_bottoms = [], []
+            for node_id, depth in self.rows:
+                self.node_width(node_id, depth)
+                width, bottom = self.row_extent(node_id, depth)
+                self.widths.append(width)
+                self._row_bottoms.append(bottom)
             self.offsets = [16]
             for width in self.widths:
                 self.offsets.append(self.offsets[-1] + width)
@@ -75,13 +111,7 @@ class VerticalOutlineView(OutlineView):
         self.horizontalScrollBar().setRange(0, max(0, self.offsets[-1] + 16 - self.viewport().width()))
         self.verticalScrollBar().setPageStep(self.viewport().height())
         self.verticalScrollBar().setSingleStep(self.indent)
-        content_bottom = 0
-        for node_id, depth in self.rows:
-            _, title_height, _, note_height = self.field_sizes(node_id)
-            has_note = self.outline.nodes[node_id].note or (node_id == self.edit_id and self.edit_field == "note")
-            height = max(title_height, note_height) if has_note else title_height
-            content_bottom = max(content_bottom, 48 + depth * self.indent + height)
-        self.set_vertical_pan_range(content_bottom + 24)
+        self.set_vertical_pan_range(max(self._row_bottoms, default=0) + 24)
         self.position_editor()
         self.viewport().update()
 
@@ -103,9 +133,23 @@ class VerticalOutlineView(OutlineView):
         self.note_edit.set_content_view(note, self.viewport().rect())
 
     def editor_layout_changed(self):
-        if self.loading or self._in_layout:
+        if self.loading or self._in_layout or self.edit_id not in self.row_lookup:
             return
-        self.recalculate_offsets()
+        self._in_layout = True
+        try:
+            row = self.row_lookup[self.edit_id]
+            depth = self.rows[row][1]
+            self.node_width(self.edit_id, depth)
+            width, bottom = self.row_extent(self.edit_id, depth)
+            delta = width - self.widths[row]
+            self.widths[row] = width
+            self._row_bottoms[row] = bottom
+            if delta:
+                for index in range(row + 1, len(self.offsets)):
+                    self.offsets[index] += delta
+            self.update_scrollbars()
+        finally:
+            self._in_layout = False
         self.ensure_caret()
 
     def begin_edit(self, node_id, field="text", cursor=None):
@@ -160,11 +204,19 @@ class VerticalOutlineView(OutlineView):
         if self.loading or self.edit_id not in self.outline.nodes:
             return
         getattr(self.outline, "set_" + field)(self.edit_id, text)
-        self.recalculate_offsets()
-        self.ensure_caret()
+        # VerticalEditor emits layoutChanged after the committed edit. Update
+        # geometry there once, including IME-only changes which do not edit it.
         self.window.changed()
         if self.edit_id == self.outline.focus_id:
             self.window.update_breadcrumbs()
+
+    def visible_row_indices(self):
+        # Columns run right to left. Search the cumulative widths instead of
+        # calculating field rectangles for every off-screen outline item.
+        right = max(self.viewport().width(), self.offsets[-1] + 16) - self.horizontalScrollBar().value() - 12
+        start = max(0, bisect.bisect_right(self.offsets, right - self.viewport().width() - 32) - 1)
+        stop = min(len(self.rows), bisect.bisect_left(self.offsets, right + 32) + 1)
+        return range(start, stop)
 
     def paintEvent(self, event):
         c = self.window.colors
@@ -172,7 +224,8 @@ class VerticalOutlineView(OutlineView):
         painter.setClipRect(event.rect())
         painter.fillRect(self.viewport().rect(), QColor(c["background"]))
         painter.setRenderHint(QPainter.Antialiasing)
-        for row, (node_id, depth) in enumerate(self.rows):
+        for row in self.visible_row_indices():
+            node_id, depth = self.rows[row]
             title, note = self.field_rects(row)
             node = self.outline.nodes[node_id]
             active = node_id == self.edit_id
@@ -210,7 +263,8 @@ class VerticalOutlineView(OutlineView):
             return
         if self.composing:
             QApplication.inputMethod().commit()
-        for row, (node_id, depth) in enumerate(self.rows):
+        for row in self.visible_row_indices():
+            node_id, depth = self.rows[row]
             title, note = self.field_rects(row)
             center = int(title.right() - self.title_layouts[node_id].column_width / 2 - 4)
             if abs(event.x() - center) <= 10:

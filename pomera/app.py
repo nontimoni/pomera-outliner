@@ -177,18 +177,15 @@ class OutlineView(QAbstractScrollArea):
         self.verticalScrollBar().setRange(0, max(0, self.offsets[-1] + 48 - self.viewport().height()))
         self.horizontalScrollBar().setPageStep(self.viewport().width())
         self.horizontalScrollBar().setSingleStep(self.indent)
-        margin = max(1, self.viewport().width() - self.indent)
-        maximum = max(0, max(self.widths, default=0) + 24 - self.viewport().width()) + margin
-        self.horizontalScrollBar().setRange(-margin, maximum)
+        maximum = max(0, max(self.widths, default=0) + 24 - self.viewport().width())
+        self.horizontalScrollBar().setRange(0, maximum)
         self.position_editor()
         self.viewport().update()
 
     def set_vertical_pan_range(self, content_bottom):
-        # Empty items and the first/last item can still move the page. The
-        # extra space is viewport-sized, never stored as blank outline nodes.
-        margin = max(1, self.viewport().height() - self.title_height)
-        maximum = max(0, content_bottom - self.viewport().height()) + margin
-        self.verticalScrollBar().setRange(-margin, maximum)
+        # Only the document's overflow is scrollable, with no blank page at
+        # either end. setRange also clamps the position after a resize/delete.
+        self.verticalScrollBar().setRange(0, max(0, content_bottom - self.viewport().height()))
 
     def pan_vertical(self, direction):
         bar = self.verticalScrollBar()
@@ -1096,8 +1093,13 @@ class MainWindow(QMainWindow):
     def changeEvent(self, event):
         super().changeEvent(event)
         if event.type() == QEvent.WindowStateChange and hasattr(self, "footer"):
-            if self.isFullScreen() and not event.oldState() & Qt.WindowFullScreen:
-                self._windowed_maximized = bool(event.oldState() & Qt.WindowMaximized)
+            # Qt can deliver a generic event wrapper during fullscreen close
+            # or restart. Track state ourselves instead of assuming oldState
+            # is exposed on the Python event object.
+            previous = getattr(self, "_last_window_state", Qt.WindowNoState)
+            self._last_window_state = self.windowState()
+            if self.isFullScreen() and not previous & Qt.WindowFullScreen:
+                self._windowed_maximized = bool(previous & Qt.WindowMaximized)
             self._update_fullscreen_ui()
             self.view.focus_editor()
 
@@ -1289,12 +1291,19 @@ class MainWindow(QMainWindow):
             return
         state = "保存できません — メモリ内に編集中の内容を保持" if self.last_error else "保存待ち…" if self.dirty else "保存済み"
         name = self.document_name(self.store, self.session)
+        count = max(0, len(self.outline.nodes) - (1 if self.is_canvas() else 0))
+        # Typing normally leaves these labels unchanged. Reapplying the style
+        # on every key repolishes widgets even though the footer is hidden.
+        status_key = (self._active_index, name, str(self.store.path), self.dirty,
+                      str(self.last_error), self.notice, count, self.is_canvas(), self.theme)
+        if getattr(self, "_status_key", None) == status_key:
+            return
+        self._status_key = status_key
         if self._tab_states:
             self.tabs.setTabText(self._active_index, ("● " if self.dirty else "") + name)
             self.tabs.setTabToolTip(self._active_index, str(self.store.path))
         shown_name = name if len(name) <= 32 else name[:29] + "…"
         headline = self.notice if self.notice and not self.last_error and not self.dirty else state
-        count = max(0, len(self.outline.nodes) - (1 if self.is_canvas() else 0))
         kind = "ThinkDraw" if self.is_canvas() else ""
         self.status.setText(f"{headline}    ·    {shown_name}    ·    {count:,} 項目" + ("    ·    " + kind if kind else ""))
         self.status.setToolTip(str(self.last_error or self.store.path))

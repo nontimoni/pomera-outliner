@@ -42,7 +42,7 @@ REQUIRED_FILES = {
     "pomera/sync.py", "pomera/sync_transport.py", "pomera/sync_ui.py",
 }
 ROOT_FILES = {"launch.sh", "launch.command", "update.py", "update.sh",
-              "requirements.txt", "README.md", "VALIDATION.md"}
+              "requirements.txt", "README.md", "VALIDATION.md", "PERFORMANCE.md"}
 
 
 class UpdateError(Exception):

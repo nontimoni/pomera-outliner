@@ -1,0 +1,154 @@
+# DM200向けLinux導入メモ
+
+この手順は実機未検証です。Mac上の動作確認とは分けて扱います。以下のコマンドは、SD起動Linuxを用意した後にポメラ上で実行する例であり、この配布物が自動実行するものではありません。
+
+## 前提
+
+[ichinomoto氏の公開SD環境](https://www.ekesete.net/log/?p=9565)はDebian 13（trixie）を使用し、機種別イメージからSD単体で起動する構成です。DM200にはDM200用を選び、作者の手順で専用SDを用意します。カードへのイメージ書き込みは既存のカード内容を消去するため、原稿を置いているカードを更新用に再利用しないでください。
+
+このアプリはPython 3・Qt 5・PyYAMLを使用します。Debian trixieの `python3-pyqt5` には **armhf** 用パッケージがあります。Apple Siliconのarm64とは異なります。[Debianパッケージ一覧](https://packages.debian.org/trixie/python3-pyqt5)
+
+## ソースをMacから渡す
+
+1. ポメラのLinuxを正常終了して電源を切り、SDをMacへ移します。
+2. Macから読み書きできるSDの共有領域に `pomera-outliner` フォルダーをコピーします。`.venv` や個人の原稿はアプリ配布物に含めません。MacからLinuxのrootfsへ直接書けることは前提にしません。
+3. MacでSDを取り出してから、ポメラに挿入しLinuxを起動します。
+4. ポメラで次を実行します。作者は共有領域を `/mnt/sd` にマウントする方法を案内しています。[作者の2026年11月12日のコメント（記事末尾）](https://www.ekesete.net/log/?p=9565)
+
+```sh
+sudo mount /mnt/sd
+ls /mnt/sd
+mkdir -p "$HOME/Applications"
+cp -R /mnt/sd/pomera-outliner "$HOME/Applications/"
+chmod +x "$HOME/Applications/pomera-outliner/launch.sh"
+mkdir -p "$HOME/Documents/pomera-outliner"
+```
+
+`mount` が失敗した場合は使用イメージの構成を確認してください。デバイス名を推測してフォーマットする必要はありません。コピー先に旧版がある場合は、下の更新手順を使います。
+
+## 依存パッケージと起動
+
+ネット接続のあるポメラLinuxで導入します。Macの仮想環境は流用せず、Debianのパッケージを利用します。
+
+```sh
+sudo apt update
+sudo apt install python3-pyqt5 python3-yaml
+```
+
+GUIは既存のXfceを使います。FbTermで作業していた場合は `exit` で抜け、通常のコンソールから `startx` で起動するのが公開環境の手順です。[作者のXfce起動説明](https://www.ekesete.net/log/?p=9565)
+
+```sh
+startx
+```
+
+Xfceのターミナルから起動します。原稿・作業用ファイル・表示設定・再開情報は、`--state-dir` でアプリと別フォルダーにまとめます。
+
+```sh
+cd "$HOME/Applications/pomera-outliner"
+./launch.sh --state-dir "$HOME/Documents/pomera-outliner" --fullscreen
+```
+
+全画面では、タブ・メニュー・操作ボタン・下部のステータスと句点モード・スクロールバーを隠し、執筆領域だけを表示します。**F11** で通常表示に戻り、もう一度押すと執筆だけの全画面に戻ります。保存はCtrl+S、タブ切り替えはCtrl+Tab、同期画面はCtrl+Alt+Sのまま使えます。日本語変換中は変換を確定してからF11を押してください。
+
+初回はこの保存領域の `outline.json` から始めます。以後は `session.json` を使い、前回開いていたすべてのタブと選択中のタブを復元します。「名前をつけて保存」の初期名は日本時間の `YYYY-MM-DD.json` で、保存に成功すると現在のタブだけが空のアウトラインに切り替わります。他のタブはそのままです。新しい原稿は保存領域の `drafts/` に別ファイルとして保存し、名前をつけた原稿は保持します。「上書き保存」は現在の原稿に保存して編集を続けます。保存した原稿を直すときは「ファイル → 開く」で別のタブに開きます。
+
+Ctrl+Shift+Sで名前をつけて保存、Ctrl+Sで上書き保存、Ctrl+Oで開く操作ができます。新しい原稿をタブに開く操作はCtrl+N、現在のタブを閉じる操作はCtrl+Wです。Ctrl+Tabで次、Ctrl+Shift+Tabで前のタブへ移ります。同じファイルを開くと既存のタブへ移り、タブを重複させません。同名ファイルへの保存には上書き確認を出し、キャンセル・失敗時は編集中の原稿を保持します。同じ日の原稿を複数残す場合は、日付の後ろに題名や連番を追加してください。
+
+文字サイズと横書き・縦書きは、原稿JSON内にファイルごとに保存します。変更は選択中のタブだけに反映し、再度開いたときにも復元します。配色はアプリ全体で共有し、`pomera-settings.ini` に保存します。旧版の文字サイズ・組方向は、まだ設定を持たない原稿を初めて開いたときに引き継ぎ、その原稿内へ移行します。
+
+特定の原稿から再開する場合は、前回の再開情報に優先する `--file` を併用します。通常の起動と自動起動では `--file` を固定せず、上の `--state-dir` だけを指定してください。
+
+```sh
+./launch.sh --state-dir "$HOME/Documents/pomera-outliner" --file "$HOME/Documents/pomera-outliner/原稿.json" --fullscreen
+```
+
+`--state-dir` を省略して `--file` だけを指定した場合は、その原稿の親フォルダーを保存領域にします。再開情報の破損や原稿の移動でエラーになった場合は、元の原稿を確認し、正しいパスを明示して開いてください。エラー時に空の原稿で既存データを書き換えることはありません。
+
+## GUIの日本語入力
+
+**配布イメージに設定済みのGUI用IMEを確認し、その構成を使います。** コンソールのFbTerm＋uim／Mozcと、Xfce上のGUI用IMEは別です。FbTermでuimを使っていることだけを理由に、GUIもuimへ変更しないでください。
+
+2026年11月29日に確認した作者のv2ソース（コミット `09f598cc3c27fc35a975d2c5314ff2d6ebe62f4f`、2026年11月12日・日本時間）では、[`.xinitrc`](https://github.com/ichinomoto/dm200_tools/blob/09f598cc3c27fc35a975d2c5314ff2d6ebe62f4f/rootfs_script/files/etc/skel/.xinitrc) が `QT_IM_MODULE=ibus`、`GTK_IM_MODULE=ibus`、`XMODIFIERS=@im=ibus` を設定し、IBusを起動しています。[GUI用パッケージ設定](https://github.com/ichinomoto/dm200_tools/blob/09f598cc3c27fc35a975d2c5314ff2d6ebe62f4f/rootfs_script/rootfs_config.sh)にも `ibus-mozc` が含まれます。これはソースの確認結果であり、ダウンロードしたSDイメージ内の設定・実機動作はまだ確認していません。
+
+まず `startx` でXfceを起動し、**Xfce内のターミナル**で確認します。GUI起動前のコンソールでは、これらの変数が空でもGUIの設定不良とは判断できません。
+
+```sh
+echo "QT_IM_MODULE=$QT_IM_MODULE"
+echo "GTK_IM_MODULE=$GTK_IM_MODULE"
+echo "XMODIFIERS=$XMODIFIERS"
+```
+
+IBusが設定されている場合は、そのまま使い、利用できる入力エンジンと現在の選択を確認します。
+
+```sh
+ibus list-engine
+ibus engine
+```
+
+一覧に `mozc-jp` があれば `ibus engine mozc-jp` で選択できます。エンジン名が異なる場合は一覧の名前を使います。[IBusコマンドの説明](https://manpages.debian.org/trixie/ibus/ibus.1.en.html)。`ibus-mozc` が未導入の場合に限り、次で追加してXfceへ入り直します。Debian trixieにはarmhf版があります。[Debian ibus-mozc](https://packages.debian.org/trixie/ibus-mozc)
+
+```sh
+sudo apt install ibus-mozc
+```
+
+IBusへ接続できない場合や変数が空の場合は、実際の `~/.xinitrc` とGUIの起動方法を確認します。`im-config` でuimへ切り替えたり、環境変数を書き換えたりする前に、配布イメージの設定を確認してください。
+
+**実際のGUIがuim構成であると確認できた場合だけ**、不足しているQt用モジュール・Mozcを `sudo apt install uim-qt5-immodule uim-mozc` で追加します。[Qt用uimモジュール](https://packages.debian.org/trixie/uim-qt5-immodule)、[uim用Mozc](https://packages.debian.org/trixie/uim-mozc)。既存のIBus環境へ、このuim用設定を一律に適用する手順ではありません。
+
+「日本語の長文入力」「候補の移動」「Enterで変換確定しても項目が増えない」「確定後のEnterで項目が増える」「変換中のTab・矢印」「保存後の再起動」を確認してください。純正ATOKを再利用する構成ではありません。
+
+## 自動起動の例
+
+手動起動・日本語入力・保存が正常に動くことを確認後、同梱の `pomera-outliner.desktop.example` を編集します。すべてのパス中にある `USER` を実際のLinuxユーザー名に置き換え、`--state-dir` の保存領域も確認してください。
+
+```sh
+mkdir -p "$HOME/.config/autostart"
+cp linux/pomera-outliner.desktop.example "$HOME/.config/autostart/pomera-outliner.desktop"
+```
+
+この設定は **Xfceにログインしたとき** のアプリ自動起動用です。電源投入からの自動ログインやXfce起動は変更しません。解除する場合は、追加した `~/.config/autostart/pomera-outliner.desktop` を削除します。
+
+## 原稿を残す更新と持ち出し
+
+GitHubから更新する場合は、原稿を保存してアプリを終了し、Xfceの黒い端末で次を実行します。SDをMacへ移す必要はありません。
+
+```sh
+sh "$HOME/Applications/pomera-outliner/update.sh"
+```
+
+旧版に `update.sh` がないときだけ、[上位READMEの初回手順](../README.md#githubから更新する)で更新機能を追加してください。更新はアプリ本体だけに適用し、`~/Documents/pomera-outliner/` の原稿と設定を保持します。以下はSDを使う場合の手順です。
+
+アプリを終了して、`~/Documents/pomera-outliner/` 全体をバックアップします。原稿JSON・`.bak` だけでなく、`drafts/`・`pomera-settings.ini`・`session.json` も含めます。保存領域の外へ名前をつけて保存した原稿は、そちらも別途バックアップしてください。新しいソースは共有領域から別フォルダーへコピーして起動を確かめ、正常なら旧アプリと入れ替えます。保存領域はそのまま残し、同じ `--state-dir` を指定します。起動SDの再作成はしません。
+
+Macへ原稿を持ち出すときは、アプリを閉じてから共有領域の自分で用意したバックアップ用フォルダーへ原稿をコピーし、Linuxを正常にシャットダウンします。作業環境ごと保管する場合は、上の保存領域全体もコピーします。完全に電源が切れてからSDを抜き、Macで読み出してください。保存領域を別の場所へ移した場合は、移動後の原稿を `--file` で指定して再開情報を更新します。JSONは構造を保持する保存形式で、純正ポメラのテキスト編集形式とは異なります。
+
+## 実機で残る確認
+
+- キー配列、日本語の変換確定、候補ウィンドウ位置。
+- 1024×600画面での横スクロール・深い階層・長文入力。
+- 保存失敗表示、終了前保存、SDの残容量が少ないときの挙動。
+- 大量原稿の応答速度、起動・スリープ復帰・消費電力。
+
+アプリの終了はLinuxのシャットダウンではありません。終了後にXfceのシャットダウン操作を行ってください。公開Linux側にも復帰や消費電力の確認事項が残っています。[作者の既知の課題](https://www.ekesete.net/log/?p=9565)
+
+## ThinkDraw形式のキャンバス
+
+「＋ → ThinkDraw キャンバス」で作成し、「開く… → ThinkDrawフォルダーを開く…」から既存のフォルダーを開きます。Electronは使用せずQtで描画します。文字・位置・線・グループは元のThinkDrawと同じMarkdownフォルダー形式です。
+
+ポインターなしで操作できます。Escで文字の編集を終え、矢印／Tabで項目を選択、Shift+矢印で移動、Nで追加、Enterで編集します。C → 相手を選ぶ → Enterで線を接続し、Spaceで複数選択してCtrl+Gでグループ化します。Alt+↑で親グループ、Alt+Homeで全体へ戻ります。F1で操作一覧を表示します。実機のキー配列・入力・性能は確認が必要です。
+
+移動・バックアップでは `root.md` だけでなく、各ノードの `.md`・`assets/`・`paper/`・`.thinkdraw/`・`.trash/` を含め、キャンバスのフォルダー全体をコピーしてください。文字サイズはキャンバス単位で保存し、文字の向きは横書きです。詳細は上位のREADMEを参照してください。
+
+## MacとのWi-Fi同期
+
+Linux上で次を実行して同期用のSyncthingを用意します。アプリが専用の設定で起動するので、別途Syncthingの常駐サービスを有効にする必要はありません。
+
+```sh
+sudo apt install syncthing
+```
+
+DM200を2.4GHzのWi-Fiへ接続し、Macも同じLANへ接続します。アプリでCtrl+Alt+Sを押して同期画面を開き、端末名を「DM200」にして同期を開始します。Mac側でも同期を開始し、両方の画面で相手の端末IDを登録してください。Tabで入力欄・ボタンを移動でき、Alt+Iで相手のID欄、Alt+Pで登録です。
+
+以後、両方のアプリを起動している間は、開いた原稿と名前をつけて保存した原稿が同期されます。受信した原稿は同期画面の「原稿」一覧から開けます。オフライン時も編集でき、再接続時に転送します。同時編集は両方の版を残し、「同時編集」タブで比較・採用できます。文字サイズ・縦横設定も原稿とともに移ります。
+
+同期はSD起動Linux上の本アプリ同士で使用します。純正ポメラのテキスト編集画面から直接同期する機能ではありません。詳細・上限・保存先は[上位READMEの同期手順](../README.md#macとdm200のwi-fi同期)を参照してください。実際のDM200とのペアリングとWi-Fi接続は未検証です。

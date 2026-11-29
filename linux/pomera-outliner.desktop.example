@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Pomera Outliner
+Comment=前回の原稿を再開するアウトライナー
+Exec=/home/USER/Applications/pomera-outliner/launch.sh --state-dir /home/USER/Documents/pomera-outliner --fullscreen
+Path=/home/USER/Applications/pomera-outliner
+Terminal=false
+Categories=Office;TextEditor;
+StartupNotify=false

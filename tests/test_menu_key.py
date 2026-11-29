@@ -67,10 +67,9 @@ class MenuKeyTests(unittest.TestCase):
         for widget in (self.window.menuBar(), self.window.toolbar, self.window.footer,
                        self.window.canvas_tools):
             self.assertFalse(widget.isVisible())
-        self.assertTrue(self.window.tab_strip.isVisible())
-        self.assertTrue(self.window.tabs.isVisible())
-        self.assertEqual(self.window.stack.geometry().top(), self.window.tab_strip.geometry().bottom() + 1)
-        self.assertEqual(self.window.stack.geometry().bottom(), self.window.centralWidget().rect().bottom())
+        self.assertFalse(self.window.tab_strip.isVisible())
+        self.assertFalse(self.window.tabs.isVisible())
+        self.assertEqual(self.window.stack.geometry(), self.window.centralWidget().rect())
 
     def open_menu(self, editor, key=Qt.Key_Menu, modifiers=Qt.NoModifier):
         editor.setFocus()

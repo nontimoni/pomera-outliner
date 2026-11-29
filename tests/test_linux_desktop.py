@@ -1,0 +1,189 @@
+"""Exercise guard ownership/lifecycle without grabbing the test host keyboard."""
+import os
+import unittest
+from contextlib import ExitStack
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PyQt5.QtCore import QEvent, Qt
+from PyQt5.QtGui import QInputMethodEvent, QKeyEvent
+from PyQt5.QtWidgets import QApplication, QDialog, QLineEdit, QMenu, QWidget
+from pomera.linux_desktop import LinuxDesktopController
+
+
+class NativeHandle:
+    def __init__(self, succeeds=True, above=False):
+        self.grabs = []
+        self.succeeds = succeeds
+        self.bits = Qt.Window | (Qt.WindowStaysOnTopHint if above else Qt.Widget)
+        self.flag_changes = []
+        self.raised = 0
+
+    def flags(self):
+        return self.bits
+
+    def setFlag(self, flag, on):
+        self.flag_changes.append((flag, on))
+        self.bits = self.bits | flag if on else self.bits & ~flag
+
+    def setKeyboardGrabEnabled(self, grab):
+        self.grabs.append(grab)
+        return self.succeeds
+
+    def raise_(self):
+        self.raised += 1
+
+
+class LinuxDesktopTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.window = QWidget()
+        self.window.show()
+        self.app.processEvents()
+        self.handle = NativeHandle()
+        self.guard = LinuxDesktopController(self.window, platform="linux", qt_platform="xcb")
+        self.guard.timer.stop()
+        self.stack = ExitStack()
+        self.handles = self.stack.enter_context(patch.object(self.guard, "_handle_for", return_value=self.handle))
+        self.active = self.stack.enter_context(patch.object(QApplication, "activeWindow", return_value=self.window))
+        self.popup = self.stack.enter_context(patch.object(QApplication, "activePopupWidget", return_value=None))
+        self.modal = self.stack.enter_context(patch.object(QApplication, "activeModalWidget", return_value=None))
+        self.appstate = self.stack.enter_context(patch.object(QApplication, "applicationState", return_value=Qt.ApplicationActive))
+
+    def tearDown(self):
+        self.guard.close()
+        self.stack.close()
+        self.window.close()
+        self.window.deleteLater()
+        self.app.processEvents()
+
+    def test_native_grab_preserves_widget_focus_and_releases_on_blur(self):
+        editor = QLineEdit(self.window)
+        editor.show()
+        editor.setFocus()
+        focused = self.window.focusWidget()
+        self.guard.refresh()
+        self.guard.refresh()
+        self.assertEqual(self.handle.grabs, [True])
+        self.assertIs(self.window.focusWidget(), focused)
+        self.assertIsNone(QWidget.keyboardGrabber())
+        self.active.return_value = None
+        self.guard.refresh()
+        self.assertEqual(self.handle.grabs, [True, False])
+
+    def test_popup_keeps_qt_grab_then_editor_reacquires(self):
+        self.guard.refresh()
+        menu = QMenu(self.window)
+        self.popup.return_value = menu
+        self.guard.refresh()
+        self.assertEqual(self.handle.grabs, [True])
+        self.assertIsNone(self.guard._held)
+        self.popup.return_value = None
+        self.guard.refresh()
+        self.assertEqual(self.handle.grabs, [True, True])
+
+    def test_owned_dialog_takes_grab_without_ungrabbing_replacement(self):
+        self.guard.refresh()
+        dialog = QDialog(self.window)
+        dialog_handle = NativeHandle()
+        self.modal.return_value = dialog
+        self.handles.side_effect = lambda widget: dialog_handle if widget is dialog else self.handle
+        self.guard.refresh()
+        self.assertEqual(dialog_handle.grabs, [True])
+        self.assertEqual(self.handle.grabs, [True])
+        self.modal.return_value = None
+        self.guard.refresh()
+        self.assertEqual(self.handle.grabs, [True, True])
+        self.assertEqual(dialog_handle.grabs, [True])
+
+    def test_fullscreen_adds_and_restores_only_our_above_hint(self):
+        self.guard.set_fullscreen(True)
+        self.assertTrue(self.handle.flags() & Qt.WindowStaysOnTopHint)
+        self.assertEqual(self.handle.raised, 1)
+        self.guard.refresh()
+        self.assertEqual(self.handle.raised, 1)
+        self.guard.set_fullscreen(False)
+        self.assertFalse(self.handle.flags() & Qt.WindowStaysOnTopHint)
+        self.assertEqual(self.handle.flag_changes, [(Qt.WindowStaysOnTopHint, True),
+                                                   (Qt.WindowStaysOnTopHint, False)])
+        self.handle.bits |= Qt.WindowStaysOnTopHint
+        self.handle.flag_changes.clear()
+        self.guard.set_fullscreen(True)
+        self.guard.release()
+        self.assertTrue(self.handle.flags() & Qt.WindowStaysOnTopHint)
+        self.assertEqual(self.handle.flag_changes, [])
+
+    def test_explicit_handoff_stays_released_until_leave_and_return(self):
+        self.guard.set_fullscreen(True)
+        self.guard.release()
+        self.guard.refresh()
+        self.guard.eventFilter(self.window, QEvent(QEvent.WindowActivate))
+        self.guard.refresh()
+        self.assertEqual(self.handle.grabs, [True, False])
+        self.assertFalse(self.handle.flags() & Qt.WindowStaysOnTopHint)
+        self.guard.eventFilter(self.window, QEvent(QEvent.WindowDeactivate))
+        self.guard.eventFilter(self.window, QEvent(QEvent.WindowActivate))
+        self.guard.refresh()
+        self.assertEqual(self.handle.grabs, [True, False, True])
+
+    def test_hidden_inactive_or_disabled_window_does_not_capture(self):
+        self.appstate.return_value = Qt.ApplicationInactive
+        self.guard.refresh()
+        self.assertEqual(self.handle.grabs, [])
+        self.appstate.return_value = Qt.ApplicationActive
+        self.guard.set_active(False)
+        self.assertEqual(self.handle.grabs, [])
+        self.guard.set_active(True)
+        self.assertEqual(self.handle.grabs, [True])
+        self.window.hide()
+        self.guard.refresh()
+        self.assertEqual(self.handle.grabs, [True, False])
+
+    def test_failure_reported_once_and_can_recover(self):
+        errors = []
+        self.guard.failed.connect(errors.append)
+        self.handle.succeeds = False
+        self.guard.refresh()
+        self.guard.refresh()
+        self.assertEqual(len(errors), 1)
+        self.handle.succeeds = True
+        self.guard.refresh()
+        self.assertIs(self.guard._held, self.handle)
+
+    def test_ime_text_and_shortcuts_are_never_consumed_or_rewritten(self):
+        editor = QLineEdit(self.window)
+        events = [QInputMethodEvent("へんかん", []),
+                  QKeyEvent(QEvent.KeyPress, Qt.Key_Space, Qt.ControlModifier),
+                  QKeyEvent(QEvent.KeyPress, Qt.Key_Menu, Qt.NoModifier),
+                  QKeyEvent(QEvent.KeyPress, Qt.Key_Up, Qt.ControlModifier | Qt.AltModifier)]
+        for event in events:
+            self.assertFalse(self.guard.eventFilter(editor, event))
+        self.assertEqual(events[0].preeditString(), "へんかん")
+
+    def test_close_is_idempotent_and_restores_without_showing_window(self):
+        self.guard.set_fullscreen(True)
+        self.window.hide()
+        self.guard.close()
+        self.guard.close()
+        self.guard.refresh()
+        self.assertEqual(self.handle.grabs, [True, False])
+        self.assertFalse(self.handle.flags() & Qt.WindowStaysOnTopHint)
+        self.assertFalse(self.window.isVisible())
+
+    def test_macos_and_wayland_do_not_touch_keyboard_or_flags(self):
+        for platform, qt_platform in (("darwin", "cocoa"), ("linux", "wayland"), ("linux", "offscreen")):
+            with self.subTest(platform=platform, qt_platform=qt_platform):
+                guard = LinuxDesktopController(self.window, platform=platform, qt_platform=qt_platform)
+                with patch.object(guard, "_handle_for") as get_handle:
+                    self.assertFalse(guard.supported)
+                    guard.set_fullscreen(True)
+                    guard.set_active(True)
+                    guard.close()
+                    get_handle.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

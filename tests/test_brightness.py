@@ -1,0 +1,183 @@
+"""Exercise brightness against temporary files/processes, never the host LCD."""
+import fcntl
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+import unittest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PyQt5.QtCore import QProcess
+from PyQt5.QtTest import QTest
+from PyQt5.QtWidgets import QApplication
+
+from pomera.brightness import BrightnessController, adjust_direct, parse_status, stepped_value
+
+
+class BrightnessTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.sysfs = self.root / "backlights"
+        self.sysfs.mkdir()
+        self.controller = None
+        self.changes, self.errors = [], []
+
+    def tearDown(self):
+        if self.controller is not None:
+            self.controller.close()
+        self.app.processEvents()
+        self.temp.cleanup()
+
+    def device(self, name="backlight", current=128, maximum=255):
+        path = self.sysfs / name
+        path.mkdir()
+        (path / "brightness").write_text(str(current))
+        (path / "max_brightness").write_text(str(maximum))
+        return path
+
+    def make_controller(self, executable="", platform="linux"):
+        self.controller = BrightnessController(platform=platform, executable=executable,
+                                               sysfs_root=self.sysfs)
+        self.controller.changed.connect(self.changes.append)
+        self.controller.failed.connect(self.errors.append)
+        return self.controller
+
+    def command(self, current=128, maximum=255, fail=False):
+        state = self.root / "value"
+        state.write_text(str(current))
+        log = self.root / "calls"
+        script = self.root / "fake backlight"
+        script.write_text(
+            "#!" + sys.executable + "\n"
+            "from pathlib import Path\nimport sys\n"
+            f"state = Path({str(state)!r})\n"
+            f"with Path({str(log)!r}).open('a') as log: log.write(sys.argv[1] + '\\n')\n"
+            f"if {fail!r}:\n    print('permission denied', file=sys.stderr)\n    raise SystemExit(1)\n"
+            f"if sys.argv[1] == 'status': print(state.read_text() + '/{maximum}')\n"
+            "else: state.write_text(str(int(sys.argv[1])))\n")
+        script.chmod(0o755)
+        return script, state, log
+
+    def wait_idle(self):
+        deadline = time.monotonic() + 4
+        while self.controller.process is not None or self.controller.pending:
+            if time.monotonic() > deadline:
+                self.fail("Brightness process did not finish")
+            QTest.qWait(5)
+        self.app.processEvents()
+
+    def test_coarse_step_and_pomera_safe_floor(self):
+        self.assertEqual(stepped_value(128, 255, 10, 41), 154)
+        self.assertEqual(stepped_value(128, 255, -10, 41), 102)
+        self.assertEqual(stepped_value(50, 255, -10, 41), 41)
+        self.assertEqual(stepped_value(250, 255, 10, 41), 255)
+        self.assertEqual(stepped_value(0, 255, 10, 41), 41)
+
+    def test_rejects_bad_status_and_delta_without_writing(self):
+        self.assertEqual(parse_status("128/255\n"), (128, 255))
+        for value in ("128", "256/255", "4/0", "-1/255", "128/255\nextra", "4/9999999999"):
+            with self.assertRaises(ValueError):
+                parse_status(value)
+        path = self.device()
+        controller = self.make_controller()
+        for delta in (None, 0.5, True, 101):
+            with self.assertRaises(ValueError):
+                controller.change(delta)
+        self.assertEqual((path / "brightness").read_text(), "128")
+
+    def test_direct_fallback_steps_and_never_scans_leds(self):
+        path = self.device()
+        led = self.root / "leds" / "charge"
+        led.mkdir(parents=True)
+        (led / "brightness").write_text("1")
+        controller = self.make_controller()
+        self.assertTrue(controller.supported)
+        self.assertTrue(controller.change(-10))
+        self.assertEqual((path / "brightness").read_text(), "102\n")
+        self.assertEqual(self.changes, [40])
+        self.assertEqual((led / "brightness").read_text(), "1")
+
+    def test_other_display_preserves_ten_percent_floor(self):
+        path = self.device("intel_backlight", current=15, maximum=100)
+        self.assertEqual(adjust_direct(self.sysfs, -10), (10, 100))
+        self.assertEqual((path / "brightness").read_text(), "10\n")
+
+    def test_ambiguous_devices_and_other_platform_do_not_write(self):
+        first = self.device()
+        second = self.device("second")
+        controller = self.make_controller()
+        self.assertFalse(controller.change(10))
+        self.assertEqual((first / "brightness").read_text(), "128")
+        self.assertEqual((second / "brightness").read_text(), "128")
+        controller.close()
+        controller = self.make_controller(platform="darwin")
+        self.assertFalse(controller.supported)
+        self.assertFalse(controller.change(10))
+        self.assertEqual((first / "brightness").read_text(), "128")
+
+    def test_direct_fallback_does_not_wait_for_other_backlight_writer(self):
+        path = self.device()
+        controller = self.make_controller()
+        with (path / "brightness").open("r") as other:
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertFalse(controller.change(10))
+        self.assertEqual((path / "brightness").read_text(), "128")
+        self.assertTrue(self.errors)
+
+    def test_command_serializes_repeated_keys_and_direction_changes(self):
+        script, state, log = self.command()
+        controller = self.make_controller(script)
+        for delta in (10, 10, -10):
+            self.assertTrue(controller.change(delta))
+        self.wait_idle()
+        self.assertEqual(state.read_text(), "154")
+        self.assertEqual(log.read_text().splitlines(), ["status", "154", "status", "180", "status", "154"])
+        self.assertEqual(self.changes, [60, 71, 60])
+        self.assertEqual(self.errors, [])
+
+    def test_endpoint_key_order_remains_correct_without_redundant_write(self):
+        script, state, log = self.command(current=240)
+        controller = self.make_controller(script)
+        for delta in (10, 10, -10):
+            controller.change(delta)
+        self.wait_idle()
+        self.assertEqual(state.read_text(), "229")
+        self.assertEqual(log.read_text().splitlines(), ["status", "255", "status", "status", "229"])
+        self.assertEqual(self.changes, [100, 100, 90])
+
+    def test_command_failure_discards_remaining_steps_and_reports_reason(self):
+        script, state, log = self.command(fail=True)
+        controller = self.make_controller(script)
+        controller.change(10)
+        controller.change(10)
+        self.wait_idle()
+        self.assertEqual(state.read_text(), "128")
+        self.assertEqual(log.read_text().splitlines(), ["status"])
+        self.assertEqual(self.changes, [])
+        self.assertIn("permission denied", self.errors[0])
+
+    def test_missing_command_reports_error_without_sudo_fallback(self):
+        controller = self.make_controller(self.root / "missing command")
+        controller.change(10)
+        self.wait_idle()
+        self.assertEqual(len(self.errors), 1)
+        self.assertIn("起動できません", self.errors[0])
+        self.assertEqual(self.changes, [])
+
+    def test_close_stops_commands_and_discards_further_presses(self):
+        script, state, log = self.command()
+        controller = self.make_controller(script)
+        controller.close()
+        self.assertFalse(controller.change(10))
+        self.assertFalse(log.exists())
+        self.assertEqual(state.read_text(), "128")
+
+
+if __name__ == "__main__":
+    unittest.main()

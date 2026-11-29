@@ -1,0 +1,151 @@
+"""Linux controls stay in the menu, preserve drafts and never touch this host."""
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PyQt5.QtCore import QObject, Qt, pyqtSignal
+from PyQt5.QtGui import QInputMethodEvent
+from PyQt5.QtTest import QTest
+from PyQt5.QtWidgets import QApplication
+from pomera.app import MainWindow
+from pomera.model import Outline
+from pomera.storage import AtomicStore
+
+
+class FakeControl(QObject):
+    failed = pyqtSignal(str)
+    changed = pyqtSignal(int)
+
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+    def change(self, delta):
+        self.calls.append(("change", delta))
+
+    def release(self):
+        self.calls.append(("release",))
+
+    def refresh(self):
+        self.calls.append(("refresh",))
+
+    def set_active(self, active):
+        self.calls.append(("set_active", active))
+
+    def close(self):
+        self.calls.append(("close",))
+
+
+class SystemControlsGuiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.brightness = FakeControl()
+        self.desktop = FakeControl()
+        self.addCleanup(patch.stopall)
+        patch("pomera.brightness.BrightnessController", return_value=self.brightness).start()
+        patch("pomera.linux_desktop.LinuxDesktopController", return_value=self.desktop).start()
+        patch("pomera.app.sys.platform", "linux").start()
+        self.warning = patch("pomera.app.QMessageBox.warning").start()
+        self.critical = patch("pomera.app.QMessageBox.critical").start()
+        self.info = patch("pomera.app.QMessageBox.information").start()
+        self.launch = patch("pomera.app.QProcess.startDetached", return_value=(True, 123)).start()
+        self.which = patch("pomera.app.shutil.which", return_value="/usr/bin/xfce4-terminal").start()
+        outline = Outline()
+        outline.appearance = {"font_size": 14, "writing_mode": "horizontal"}
+        outline.set_text(outline.selected_id, "本文")
+        self.store = AtomicStore(Path(self.temp.name) / "outline.json")
+        self.store.save(outline)
+        self.window = MainWindow(outline, self.store)
+        self.window.sleep_controller.timer.stop()
+        self.window.show()
+        self.window.activateWindow()
+        self.app.processEvents()
+
+    def tearDown(self):
+        if self.window.view.composing:
+            self.app.sendEvent(self.window.view.title_edit, QInputMethodEvent())
+        self.window.close()
+        self.window.deleteLater()
+        self.app.processEvents()
+
+    def test_brightness_shortcuts_preserve_outline_and_work_fullscreen(self):
+        self.window.showFullScreen()
+        self.app.processEvents()
+        before = self.window.outline.to_dict()
+        self.window.view.title_edit.setFocus()
+        for key in (Qt.Key_Up, Qt.Key_Down):
+            QTest.keyClick(self.window.view.title_edit, key, Qt.ControlModifier | Qt.AltModifier)
+            self.app.processEvents()
+        self.assertEqual(self.brightness.calls, [("change", 10), ("change", -10)])
+        self.assertEqual(self.window.outline.to_dict(), before)
+        self.assertFalse(self.window.tab_strip.isVisible())
+        self.assertFalse(self.window.footer.isVisible())
+
+    def test_brightness_does_not_interrupt_composition_or_repeat_error_dialogs(self):
+        self.window.view.composing = True
+        self.window.change_brightness(10)
+        self.assertFalse(self.brightness.calls)
+        self.window.view.composing = False
+        self.brightness.failed.emit("permission denied")
+        self.brightness.failed.emit("permission denied")
+        self.assertEqual(self.warning.call_count, 1)
+        self.brightness.changed.emit(50)
+        self.brightness.failed.emit("permission denied")
+        self.assertEqual(self.warning.call_count, 2)
+
+    def test_terminal_menu_saves_then_releases_guard_and_minimizes(self):
+        self.window.view.title_edit.insert("追記")
+        self.window.timer.stop()
+        self.assertTrue(self.window.open_linux_terminal())
+        self.assertIn("追記", self.store.load().nodes[self.window.outline.selected_id].text)
+        self.assertIn(("release",), self.desktop.calls)
+        self.assertTrue(self.window.isMinimized())
+        self.launch.assert_called_once_with("/usr/bin/xfce4-terminal", [], str(self.window.workspace.directory))
+
+    def test_terminal_failure_stays_in_editor_and_reacquires_guard(self):
+        self.launch.return_value = (False, 0)
+        self.assertFalse(self.window.open_linux_terminal())
+        self.assertFalse(self.window.isMinimized())
+        self.assertEqual(self.desktop.calls, [("release",), ("set_active", True)])
+        self.warning.assert_called_once()
+
+    def test_desktop_escape_does_not_close_tabs_or_start_terminal(self):
+        self.window.new_document()
+        self.assertTrue(self.window.open_linux_desktop())
+        self.assertEqual(self.window.tabs.count(), 2)
+        self.assertTrue(self.window.isMinimized())
+        self.assertEqual(self.desktop.calls, [("release",)])
+        self.launch.assert_not_called()
+
+    def test_save_failure_keeps_editor_and_guard_active(self):
+        self.window.view.title_edit.insert("保存が必要")
+        self.window.timer.stop()
+        with patch.object(self.store, "save", side_effect=OSError("disk full")):
+            self.assertFalse(self.window.open_linux_terminal())
+            self.assertFalse(self.window.open_linux_desktop())
+        self.assertFalse(self.desktop.calls)
+        self.assertFalse(self.window.isMinimized())
+        self.launch.assert_not_called()
+
+    def test_linux_actions_are_hidden_and_brightness_disabled_on_mac(self):
+        self.window.close()
+        self.window.deleteLater()
+        self.app.processEvents()
+        with patch("pomera.app.sys.platform", "darwin"):
+            self.window = MainWindow(self.store.load(), self.store)
+        self.assertFalse(self.window.linux_terminal_action.isVisible())
+        self.assertFalse(self.window.linux_desktop_action.isVisible())
+        self.assertTrue(all(not a.isEnabled() for a in self.window.brightness_actions))
+
+
+if __name__ == "__main__":
+    unittest.main()

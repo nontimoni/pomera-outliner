@@ -643,12 +643,6 @@ class MainWindow(QMainWindow):
         new_button.setMenu(new_menu)
         tab_row.addWidget(new_button)
         tab_row.addStretch(1)
-        open_button = QPushButton("開く…")
-        open_menu = QMenu(open_button)
-        open_menu.addAction("原稿ファイルを開く…", self.open_document)
-        open_menu.addAction("ThinkDrawフォルダーを開く…", self.open_canvas_folder)
-        open_button.setMenu(open_menu)
-        tab_row.addWidget(open_button)
         layout.insertWidget(0, tab_strip)
         self.canvas_tools = QWidget()
         canvas_row = QHBoxLayout(self.canvas_tools)
@@ -782,7 +776,7 @@ class MainWindow(QMainWindow):
         reset_font.setShortcut(QKeySequence("Ctrl+Alt+0"))
         reset_font.triggered.connect(lambda: self.set_font_size(14))
         view_menu.addAction(reset_font)
-        view_menu.addAction("全画面（執筆のみ）", self.toggle_fullscreen)
+        view_menu.addAction("全画面（タブと本文）", self.toggle_fullscreen)
         view_menu.addSeparator()
         view_menu.addAction("すべての項目へ戻る", lambda: self.zoom(None))
         view_menu.addAction("親へ戻る", self.zoom_parent)
@@ -843,7 +837,7 @@ class MainWindow(QMainWindow):
             action.setChecked(index == self._active_index)
             action.triggered.connect(lambda checked=False, index=index: self.tabs.setCurrentIndex(index))
         self.command_canvas.menuAction().setVisible(self.is_canvas())
-        self.command_menu.popup(self.centralWidget().mapToGlobal(QPoint(12, 12)))
+        self.command_menu.popup(self.centralWidget().mapToGlobal(QPoint(8, self.tab_strip.geometry().bottom() + 1)))
         self.command_menu.setActiveAction(self.command_menu.actions()[0])
 
     def _restore_menu_focus(self):
@@ -951,19 +945,16 @@ class MainWindow(QMainWindow):
         self._update_fullscreen_ui()
 
     def _update_fullscreen_ui(self):
-        fullscreen = self.isFullScreen()
-        for widget in (self.menuBar(), self.tab_strip, self.toolbar):
-            widget.setVisible(not fullscreen)
-        # Status text and writing hints stay hidden even outside fullscreen.
-        # Sentence mode is available through the keyboard command menu.
-        self.footer.hide()
-        self.canvas_tools.setVisible(self.is_canvas() and not fullscreen)
+        # Both window modes keep only the document tabs and writing surface.
+        # Commands remain available through Menu / Shift+F10 and shortcuts.
+        self.tab_strip.show()
+        for widget in (self.menuBar(), self.toolbar, self.footer, self.canvas_tools):
+            widget.hide()
         layout = self.centralWidget().layout()
-        layout.setContentsMargins(*(0, 0, 0, 0) if fullscreen else (14, 12, 14, 8))
-        layout.setSpacing(0 if fullscreen else 4)
-        policy = Qt.ScrollBarAlwaysOff if fullscreen or self.is_canvas() else Qt.ScrollBarAsNeeded
-        self.view.setHorizontalScrollBarPolicy(policy)
-        self.view.setVerticalScrollBarPolicy(policy)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self.view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.view.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
     def changeEvent(self, event):
         super().changeEvent(event)

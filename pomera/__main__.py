@@ -24,7 +24,7 @@ def main():
     parser = argparse.ArgumentParser(description="Pomera Outliner")
     parser.add_argument("--file", type=Path, help="この原稿を指定して開く（前回の原稿より優先）")
     parser.add_argument("--state-dir", type=Path, help="下書き・設定・前回の原稿を記録するフォルダー")
-    parser.add_argument("--fullscreen", action="store_true", help="タブや操作欄を隠し、執筆領域だけを全画面表示（F11で解除）")
+    parser.add_argument("--fullscreen", action="store_true", help="タブと本文だけを全画面表示（F11で解除）")
     args = parser.parse_args()
     app = QApplication(sys.argv[:1])
     app.setApplicationName("Pomera Outliner")

@@ -3,7 +3,7 @@ from pathlib import Path
 
 from PyQt5.QtCore import QSize, Qt
 from PyQt5.QtGui import QFont, QKeySequence, QPalette
-from PyQt5.QtWidgets import QApplication, QFileDialog, QLineEdit, QShortcut, QToolButton
+from PyQt5.QtWidgets import QApplication, QFileDialog, QLabel, QLineEdit, QShortcut, QToolButton
 
 
 class AppFileDialog(QFileDialog):
@@ -36,8 +36,21 @@ class AppFileDialog(QFileDialog):
         self.setLabelText(QFileDialog.LookIn, "場所")
         self.setLabelText(QFileDialog.FileName, "フォルダー名" if mode == "directory" else "ファイル名")
         self.setLabelText(QFileDialog.FileType, "ファイルの種類")
-        self.setLabelText(QFileDialog.Accept, "保存" if mode == "save" else "開く")
-        self.setLabelText(QFileDialog.Reject, "キャンセル")
+        action = "保存" if mode == "save" else "開く"
+        self.setLabelText(QFileDialog.Accept, action + "（Enter）")
+        self.setLabelText(QFileDialog.Reject, "キャンセル（Esc）")
+
+        path_key = QKeySequence("Ctrl+L").toString(QKeySequence.NativeText)
+        self.keyboard_help = QLabel(
+            "Esc：キャンセルして戻る　 Tab / Shift+Tab：操作場所を移動\n"
+            f"矢印：一覧の選択　 Enter：決定　 {path_key}：名前・パス入力", self)
+        self.keyboard_help.setObjectName("fileDialogKeyboardHelp")
+        self.keyboard_help.setTextFormat(Qt.PlainText)
+        self.keyboard_help.setWordWrap(True)
+        self.keyboard_help.setFocusPolicy(Qt.NoFocus)
+        self.keyboard_help.setContentsMargins(0, 6, 0, 0)
+        grid = self.layout()
+        grid.addWidget(self.keyboard_help, grid.rowCount(), 0, 1, grid.columnCount())
 
         self._apply_theme(parent)
         for button in self.findChildren(QToolButton):
@@ -48,7 +61,7 @@ class AppFileDialog(QFileDialog):
         editor = self.findChild(QLineEdit, "fileNameEdit")
         if editor is not None:
             editor.setAccessibleName("ファイル名またはパス")
-            editor.setToolTip("ファイル名・パスを入力（Ctrl+L）。Tabで移動、Enterで開く・保存、Escで閉じる。")
+            editor.setToolTip(f"ファイル名・パスを入力（{path_key}）。Tabで移動、Enterで開く・保存、Escで閉じる。")
 
     def _apply_theme(self, parent):
         palette = QPalette(parent.palette() if parent is not None else QApplication.palette())

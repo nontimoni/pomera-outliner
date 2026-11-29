@@ -776,7 +776,7 @@ class MainWindow(QMainWindow):
         reset_font.setShortcut(QKeySequence("Ctrl+Alt+0"))
         reset_font.triggered.connect(lambda: self.set_font_size(14))
         view_menu.addAction(reset_font)
-        view_menu.addAction("全画面（タブと本文）", self.toggle_fullscreen)
+        view_menu.addAction("全画面（本文のみ）", self.toggle_fullscreen)
         view_menu.addSeparator()
         view_menu.addAction("すべての項目へ戻る", lambda: self.zoom(None))
         view_menu.addAction("親へ戻る", self.zoom_parent)
@@ -837,7 +837,8 @@ class MainWindow(QMainWindow):
             action.setChecked(index == self._active_index)
             action.triggered.connect(lambda checked=False, index=index: self.tabs.setCurrentIndex(index))
         self.command_canvas.menuAction().setVisible(self.is_canvas())
-        self.command_menu.popup(self.centralWidget().mapToGlobal(QPoint(8, self.tab_strip.geometry().bottom() + 1)))
+        menu_top = self.tab_strip.geometry().bottom() + 1 if self.tab_strip.isVisible() else 8
+        self.command_menu.popup(self.centralWidget().mapToGlobal(QPoint(8, menu_top)))
         self.command_menu.setActiveAction(self.command_menu.actions()[0])
 
     def _restore_menu_focus(self):
@@ -945,9 +946,9 @@ class MainWindow(QMainWindow):
         self._update_fullscreen_ui()
 
     def _update_fullscreen_ui(self):
-        # Both window modes keep only the document tabs and writing surface.
+        # Fullscreen keeps only the writing surface; normal mode adds tabs.
         # Commands remain available through Menu / Shift+F10 and shortcuts.
-        self.tab_strip.show()
+        self.tab_strip.setVisible(not self.isFullScreen())
         for widget in (self.menuBar(), self.toolbar, self.footer, self.canvas_tools):
             widget.hide()
         layout = self.centralWidget().layout()

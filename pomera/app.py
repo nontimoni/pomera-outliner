@@ -36,7 +36,7 @@ THEMES = {
         "border": "#344b68", "error": "#ffacae", "accent": "#4daafc",
     },
     "black": {
-        "background": "#141414", "active": "#222222", "text": "#ffffff",
+        "background": "#000000", "active": "#000000", "text": "#ffffff",
         "muted": "#bebebe", "note": "#ffffff", "completed": "#ffffff",
         "guide": "#393939", "triangle": "#b8b8b8", "branch": "#d0d0d0",
         "bullet": "#adadad", "link": "#dedede", "hover": "#303030",

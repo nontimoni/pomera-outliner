@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from PyQt5.QtCore import Qt, QEvent, QRect, QSettings, QTimer
-from PyQt5.QtGui import QColor, QFont, QFontMetrics, QPainter, QPolygon, QKeySequence, QPalette
+from PyQt5.QtGui import QColor, QContextMenuEvent, QFont, QFontMetrics, QPainter, QPolygon, QKeySequence, QPalette
 from PyQt5.QtCore import QPoint
 from PyQt5.QtWidgets import (
     QAbstractScrollArea, QAction, QActionGroup, QApplication, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
@@ -18,6 +18,7 @@ from PyQt5.QtWidgets import (
 )
 
 from .session import DocumentSession, WorkspaceSession, SaveAsTransitionError, default_save_name
+from .menu_key import BareMenuKey
 
 
 INDENT = 28
@@ -782,6 +783,10 @@ class MainWindow(QMainWindow):
         reset_font.triggered.connect(lambda: self.set_font_size(14))
         view_menu.addAction(reset_font)
         view_menu.addAction("全画面（執筆のみ）", self.toggle_fullscreen)
+        view_menu.addSeparator()
+        view_menu.addAction("すべての項目へ戻る", lambda: self.zoom(None))
+        view_menu.addAction("親へ戻る", self.zoom_parent)
+        self._create_command_menu((file_menu, edit_menu, view_menu))
         # Menu-only shortcuts are disabled when the menu bar is hidden.
         # Associate them with the window too, so saving and tab navigation
         # remain available in the writing-only fullscreen view.
@@ -794,6 +799,97 @@ class MainWindow(QMainWindow):
             self.timer.start()
         from .sync_ui import SyncController
         self.sync_controller = SyncController(self)
+        self.menu_key = BareMenuKey()
+        # An application filter reaches the focused editor before its native
+        # context-menu handling. Scope it to this window and its own menus.
+        QApplication.instance().installEventFilter(self)
+
+    def _create_command_menu(self, source_menus):
+        self.command_menu = QMenu("操作メニュー", self)
+        self.command_menu.setObjectName("commandMenu")
+
+        def copy_menu(source, destination):
+            # Share actions and checked/enabled state, but not QMenus: macOS
+            # may have adopted the original menus into its native menu bar.
+            for action in source.actions():
+                if action.menu() is not None:
+                    copy_menu(action.menu(), destination.addMenu(action.text()))
+                else:
+                    destination.addAction(action)
+
+        for source in source_menus:
+            copy_menu(source, self.command_menu.addMenu(source.title()))
+        self.command_tabs = self.command_menu.addMenu("原稿を切り替える")
+        self.command_canvas = self.command_menu.addMenu("キャンバス")
+        for label, method in (("文字を追加", "add_text"), ("まとめる", "group_selection"), ("全体表示", "fit_all")):
+            self.command_canvas.addAction(label, lambda checked=False, method=method: getattr(self.view, method)())
+        lines = self.command_canvas.addMenu("線でつなぐ")
+        for label, kind in (("線", "line"), ("矢印", "arrow"), ("両矢印", "double"), ("破線", "dashed"), ("部分・全体", "part")):
+            lines.addAction(label, lambda checked=False, kind=kind: self.view.connect_selection(kind))
+        self.command_menu.addSeparator()
+        self.command_menu.addAction("操作一覧", self.help)
+        self.command_menu.aboutToHide.connect(lambda: QTimer.singleShot(0, self._restore_menu_focus))
+
+    def show_command_menu(self):
+        if self.view.composing:
+            return
+        if self.command_menu.isVisible():
+            self.command_menu.close()
+            return
+        self.command_tabs.clear()
+        for index in range(self.tabs.count()):
+            action = self.command_tabs.addAction(self.tabs.tabText(index).replace("&", "&&"))
+            action.setCheckable(True)
+            action.setChecked(index == self._active_index)
+            action.triggered.connect(lambda checked=False, index=index: self.tabs.setCurrentIndex(index))
+        self.command_canvas.menuAction().setVisible(self.is_canvas())
+        self.command_menu.popup(self.centralWidget().mapToGlobal(QPoint(12, 12)))
+        self.command_menu.setActiveAction(self.command_menu.actions()[0])
+
+    def _restore_menu_focus(self):
+        if (self.isVisible() and self.isActiveWindow()
+                and QApplication.activeModalWidget() is None
+                and QApplication.activePopupWidget() is None):
+            # Menu actions may have switched tabs or replaced the editor.
+            self.view.focus_editor()
+
+    @staticmethod
+    def _command_menu_key(event):
+        return ((event.key() == Qt.Key_Menu and event.modifiers() == Qt.NoModifier)
+                or (event.key() == Qt.Key_F10 and event.modifiers() == Qt.ShiftModifier))
+
+    def eventFilter(self, watched, event):
+        if watched is self and event.type() == QEvent.WindowDeactivate:
+            self.menu_key.cancel()
+        if (not self.isVisible() or not isinstance(watched, QWidget)
+                or getattr(self, "view", None) is None):
+            return super().eventFilter(watched, event)
+        window = QWidget.window(watched)
+        owned_menu = isinstance(window, QMenu) and window in self.findChildren(QMenu)
+        if (window is not self and not owned_menu) or QApplication.activeModalWidget() is not None:
+            if event.type() in (QEvent.KeyPress, QEvent.KeyRelease):
+                self.menu_key.cancel()
+            return super().eventFilter(watched, event)
+        kind = event.type()
+        if kind == QEvent.InputMethod or self.view.composing:
+            self.menu_key.cancel()
+        elif kind in (QEvent.KeyPress, QEvent.KeyRelease) and self.menu_key.handle_key(event):
+            self.show_command_menu()
+            event.accept()
+            return True
+        if kind in (QEvent.ShortcutOverride, QEvent.KeyPress, QEvent.KeyRelease) and self._command_menu_key(event):
+            if self.view.composing:
+                return False
+            if kind == QEvent.KeyPress and not event.isAutoRepeat():
+                self.show_command_menu()
+            event.accept()
+            return True
+        if kind == QEvent.ContextMenu and event.reason() == QContextMenuEvent.Keyboard:
+            # Xcb emits this BEFORE Key_Menu. Consume it and let the key
+            # open our menu once, rather than also opening an editor popup.
+            event.accept()
+            return True
+        return super().eventFilter(watched, event)
 
     def is_canvas(self):
         return getattr(self.outline, "kind", "outline") == "thinkdraw"
@@ -1393,6 +1489,8 @@ class MainWindow(QMainWindow):
                     return
         self.sync_controller.close()
         self.workspace.close()
+        self.command_menu.close()
+        self.menu_key.close()
         event.accept()
 
     def toggle_fullscreen(self):
@@ -1416,6 +1514,7 @@ class MainWindow(QMainWindow):
                 "Shift+Enter：改行　Esc：配置操作に戻る\n\n"
                 "Ctrl / Command+Z：元に戻す　Ctrl / Command+0：全体表示\n"
                 "F11：執筆だけの全画面／通常表示\n"
+                "メニューキー／Shift+F10：操作メニュー（矢印・Enter、Escで閉じる）\n"
                 "マウスでも操作できます。右ドラッグで移動、左ドラッグで接続。\n"
                 "ThinkDrawと同じMarkdownフォルダー形式で保存します。")
             return
@@ -1423,4 +1522,4 @@ class MainWindow(QMainWindow):
         move = "Command+Shift" if sys.platform == "darwin" else "Alt+Shift"
         zoom = "Command" if sys.platform == "darwin" else "Alt"
         root_move = "Command+Option+←" if sys.platform == "darwin" else "Alt+Shift+←"
-        QMessageBox.information(self, "キーボードで使う", f"Enter：子項目を追加・カーソル以降を子へ移す\nTab / Shift+Tab：子にする / 一段上の階層へ戻す\n{root_move}：最上位の階層へ移す\n{move}+↑↓：子孫ごと上下へ移動\n{cmd}+↑↓：折りたたみ / 展開\n{zoom}+. / ,：ズーム / 親へ戻る\nShift+Enter：ノートを書く（Escで本文へ）\n{cmd}+Enter：完了の切り替え\n{cmd}+Shift+Backspace：枝を削除\n{cmd}+Z / Shift+Z：元に戻す / やり直す\n{cmd}+S：上書き保存\n{cmd}+Shift+S：名前をつけて保存 → 空の原稿\n{cmd}+O：原稿をタブで開く\n{cmd}+N：新しいタブ　{cmd}+W：タブを閉じる\nCtrl+Tab / Ctrl+Shift+Tab：タブ切替　 F11：全画面\n\n丸い点：ズーム　三角：折りたたみ\n横方向は深い階層・長い行に合わせてスクロールできます。\n\n日本語の変換中は、変換操作を優先します。")
+        QMessageBox.information(self, "キーボードで使う", f"Enter：子項目を追加・カーソル以降を子へ移す\nTab / Shift+Tab：子にする / 一段上の階層へ戻す\n{root_move}：最上位の階層へ移す\n{move}+↑↓：子孫ごと上下へ移動\n{cmd}+↑↓：折りたたみ / 展開\n{zoom}+. / ,：ズーム / 親へ戻る\nShift+Enter：ノートを書く（Escで本文へ）\n{cmd}+Enter：完了の切り替え\n{cmd}+Shift+Backspace：枝を削除\n{cmd}+Z / Shift+Z：元に戻す / やり直す\n{cmd}+S：上書き保存\n{cmd}+Shift+S：名前をつけて保存 → 空の原稿\n{cmd}+O：原稿をタブで開く\n{cmd}+N：新しいタブ　{cmd}+W：タブを閉じる\nCtrl+Tab / Ctrl+Shift+Tab：タブ切替　 F11：全画面\nメニューキー／Shift+F10：操作メニュー（矢印・Enter、Escで閉じる）\n\n丸い点：ズーム　三角：折りたたみ\n横方向は深い階層・長い行に合わせてスクロールできます。\n\n日本語の変換中は、変換操作を優先します。")

@@ -1,0 +1,124 @@
+{
+  "version": 1,
+  "nodes": {
+    "80c6bf0463c14b22928df0f6dbd12200": {
+      "id": "80c6bf0463c14b22928df0f6dbd12200",
+      "text": "考えることから、書くことへ",
+      "note": "階層も、行の長さも、項目の数も。思いつくままに広げる。",
+      "parent": null,
+      "children": [],
+      "collapsed": false,
+      "completed": false
+    },
+    "403f9f6b2d20427ab900078d70c6ef10": {
+      "id": "403f9f6b2d20427ab900078d70c6ef10",
+      "text": "今日のアイデア",
+      "note": "",
+      "parent": null,
+      "children": [
+        "1b5b9f3567e84367822b6badb8a9bd98"
+      ],
+      "collapsed": false,
+      "completed": false
+    },
+    "1b5b9f3567e84367822b6badb8a9bd98": {
+      "id": "1b5b9f3567e84367822b6badb8a9bd98",
+      "text": "まずは一行から書きはじめる",
+      "note": "",
+      "parent": "403f9f6b2d20427ab900078d70c6ef10",
+      "children": [
+        "742f5972a23c466094ff135da6ec8dc3"
+      ],
+      "collapsed": false,
+      "completed": false
+    },
+    "742f5972a23c466094ff135da6ec8dc3": {
+      "id": "742f5972a23c466094ff135da6ec8dc3",
+      "text": "Tab で、もう一段深く",
+      "note": "",
+      "parent": "1b5b9f3567e84367822b6badb8a9bd98",
+      "children": [
+        "0b0c1b4089154192a72f4e6c3e84b1cb"
+      ],
+      "collapsed": false,
+      "completed": false
+    },
+    "0b0c1b4089154192a72f4e6c3e84b1cb": {
+      "id": "0b0c1b4089154192a72f4e6c3e84b1cb",
+      "text": "ひとつの考えを、いくつでも掘り下げる",
+      "note": "",
+      "parent": "742f5972a23c466094ff135da6ec8dc3",
+      "children": [],
+      "collapsed": false,
+      "completed": false
+    },
+    "6c7e1e69c77c458c9ecb92752fa169a7": {
+      "id": "6c7e1e69c77c458c9ecb92752fa169a7",
+      "text": "文章を育てる",
+      "note": "",
+      "parent": null,
+      "children": [
+        "55e3cbe1250c49d9aa9d90af12b20b88",
+        "3fec0712ae504911a1041dada8774aea"
+      ],
+      "collapsed": false,
+      "completed": false
+    },
+    "55e3cbe1250c49d9aa9d90af12b20b88": {
+      "id": "55e3cbe1250c49d9aa9d90af12b20b88",
+      "text": "枝を動かすと、その下の項目も一緒に動く",
+      "note": "",
+      "parent": "6c7e1e69c77c458c9ecb92752fa169a7",
+      "children": [],
+      "collapsed": false,
+      "completed": false
+    },
+    "3fec0712ae504911a1041dada8774aea": {
+      "id": "3fec0712ae504911a1041dada8774aea",
+      "text": "丸い点を押すと、その枝だけに集中できる",
+      "note": "",
+      "parent": "6c7e1e69c77c458c9ecb92752fa169a7",
+      "children": [],
+      "collapsed": false,
+      "completed": false
+    },
+    "cc6d83732d67463283f90d6e4db5d8b6": {
+      "id": "cc6d83732d67463283f90d6e4db5d8b6",
+      "text": "あとで考えること",
+      "note": "",
+      "parent": null,
+      "children": [
+        "419fe501549646078c6e3c89bee8478c"
+      ],
+      "collapsed": true,
+      "completed": false
+    },
+    "419fe501549646078c6e3c89bee8478c": {
+      "id": "419fe501549646078c6e3c89bee8478c",
+      "text": "折りたたんだ中の文章も、きちんと残る",
+      "note": "",
+      "parent": "cc6d83732d67463283f90d6e4db5d8b6",
+      "children": [],
+      "collapsed": false,
+      "completed": false
+    },
+    "13e67ca259754a078e1af4f43aec0416": {
+      "id": "13e67ca259754a078e1af4f43aec0416",
+      "text": "横に長い一行も、そのまま書けます。画面の端に合わせて文章を区切る必要はありません。右へスクロールして、考えを続けていきましょう。",
+      "note": "",
+      "parent": null,
+      "children": [],
+      "collapsed": false,
+      "completed": false
+    }
+  },
+  "roots": [
+    "80c6bf0463c14b22928df0f6dbd12200",
+    "403f9f6b2d20427ab900078d70c6ef10",
+    "6c7e1e69c77c458c9ecb92752fa169a7",
+    "cc6d83732d67463283f90d6e4db5d8b6",
+    "13e67ca259754a078e1af4f43aec0416"
+  ],
+  "focus_id": null,
+  "selected_id": "1b5b9f3567e84367822b6badb8a9bd98"
+}

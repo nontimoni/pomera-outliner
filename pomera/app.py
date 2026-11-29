@@ -952,8 +952,11 @@ class MainWindow(QMainWindow):
 
     def _update_fullscreen_ui(self):
         fullscreen = self.isFullScreen()
-        for widget in (self.menuBar(), self.tab_strip, self.toolbar, self.footer):
+        for widget in (self.menuBar(), self.tab_strip, self.toolbar):
             widget.setVisible(not fullscreen)
+        # Status text and writing hints stay hidden even outside fullscreen.
+        # Sentence mode is available through the keyboard command menu.
+        self.footer.hide()
         self.canvas_tools.setVisible(self.is_canvas() and not fullscreen)
         layout = self.centralWidget().layout()
         layout.setContentsMargins(*(0, 0, 0, 0) if fullscreen else (14, 12, 14, 8))
@@ -1459,7 +1462,7 @@ class MainWindow(QMainWindow):
             previous_error = self.last_error
             self.last_error = error
             self.dirty = True
-            if show_error or (self.isFullScreen() and previous_error is None):
+            if show_error or (not self.status.isVisible() and previous_error is None):
                 QMessageBox.critical(self, "保存できません", "編集中の内容は保持しています。保存先の空き容量・アクセス権を確認して、再度保存してください。\n\n" + str(error))
             self.update_status()
             return False

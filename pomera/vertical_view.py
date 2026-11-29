@@ -462,6 +462,16 @@ class VerticalOutlineView(OutlineView):
         self.viewport().update(frame)
         return True
 
+    def step_items(self, direction):
+        """Anchor the adjacent visible item, independent of screen/column width."""
+        if self.composing or self.edit_id not in self.row_lookup:
+            return
+        row = self.row_lookup[self.edit_id] + direction
+        if 0 <= row < len(self.rows):
+            node_id = self.rows[row][0]
+            self.begin_edit(node_id, cursor=self._cursor_positions.get((node_id, "text"), 0),
+                            reanchor=True)
+
     def page_items(self, direction):
         if self.composing or not self.rows:
             return
@@ -616,7 +626,7 @@ class VerticalOutlineView(OutlineView):
             if self._tab_held and event.key() in (Qt.Key_Up, Qt.Key_Down, Qt.Key_Left, Qt.Key_Right) and event.modifiers() == Qt.NoModifier:
                 self._tab_used = True
                 if event.key() in (Qt.Key_Left, Qt.Key_Right):
-                    self.page_items(1 if event.key() == Qt.Key_Left else -1)
+                    self.step_items(1 if event.key() == Qt.Key_Left else -1)
                 else:
                     self.jump_item_edge(-1 if event.key() == Qt.Key_Up else 1)
                 event.accept()

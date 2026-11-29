@@ -229,11 +229,11 @@ class ItemScrollTests(unittest.TestCase):
         self.tab_jump(Qt.Key_Left)
         self.assertIn((None, None, "left"), self.marker_keys())
         self.assertIn((None, None, "right"), self.marker_keys())
-        for _ in range(10):
+        for _ in range(30):
             self.tab_jump(Qt.Key_Left)
         self.assertNotIn((None, None, "left"), self.marker_keys())
         self.assertIn((None, None, "right"), self.marker_keys())
-        for _ in range(10):
+        for _ in range(30):
             self.tab_jump(Qt.Key_Right)
         self.assertIn((None, None, "left"), self.marker_keys())
         self.assertNotIn((None, None, "right"), self.marker_keys())
@@ -249,7 +249,7 @@ class ItemScrollTests(unittest.TestCase):
                 self.view.rebuild(self.first, field=field, cursor=0)
                 self.assertIn((None, None, "left"), self.marker_keys())
                 self.assertNotIn((None, None, "right"), self.marker_keys())
-                self.tab_jump(Qt.Key_Left)
+                self.key(Qt.Key_Left, Qt.ShiftModifier)
                 self.assertIn((None, None, "left"), self.marker_keys())
                 self.assertIn((None, None, "right"), self.marker_keys())
                 self.assertFalse(any(key[-1] in ("up", "down") for key in self.marker_keys()))
@@ -443,36 +443,100 @@ class ItemScrollTests(unittest.TestCase):
         self.assertEqual(self.view.field_rects(self.view.row_lookup[selected])[0].top(), top + self.view.indent)
         self.assert_caret_visible()
 
-    def test_tab_left_right_page_without_changing_the_hierarchy(self):
+    def test_tab_left_right_step_one_item_without_changing_the_hierarchy(self):
         self.make_siblings()
         before = self.outline.to_dict()
         self.tab_jump(Qt.Key_Left)
         selected = int(self.view.edit_id)
-        self.assertGreater(selected, 1)
+        self.assertEqual(selected, 1)
         self.assertEqual(self.view.field_rects(self.view.row_lookup[self.view.edit_id])[0].top(), 48)
         self.assertEqual(self.outline.to_dict()["nodes"], before["nodes"])
         self.assertEqual(self.outline.roots, before["roots"])
         self.tab_jump(Qt.Key_Right)
-        self.assertLess(int(self.view.edit_id), selected)
+        self.assertEqual(int(self.view.edit_id), 0)
         self.assertEqual(self.outline.to_dict()["nodes"], before["nodes"])
         self.assertTrue(self.view.title_edit.hasFocus())
         self.assert_caret_visible()
 
-    def test_held_tab_survives_internal_page_focus_changes_and_never_indents(self):
+    def test_held_tab_steps_once_per_arrow_and_never_indents(self):
         self.make_siblings(45)
         before = self.outline.to_dict()["nodes"]
         editor = self.view.title_edit
         QTest.keyPress(editor, Qt.Key_Tab)
         self.key(Qt.Key_Left)
         first_page = int(self.view.edit_id)
-        self.assertGreater(first_page, 1)
+        self.assertEqual(first_page, 1)
         self.key(Qt.Key_Left)
         second_page = int(self.view.edit_id)
-        self.assertGreater(second_page, first_page + 1)
+        self.assertEqual(second_page, first_page + 1)
         self.key(Qt.Key_Right)
-        self.assertLess(int(self.view.edit_id), second_page - 1)
+        self.assertEqual(int(self.view.edit_id), second_page - 1)
         QTest.keyRelease(self.view.title_edit, Qt.Key_Tab)
         self.assertEqual(self.outline.to_dict()["nodes"], before)
+
+    def test_tab_step_uses_selected_item_at_every_window_width_and_depth(self):
+        self.make_staircase(20)
+        before = self.outline.to_dict()["nodes"]
+        for width, size in ((640, 16), (1000, 24)):
+            self.window.resize(width, 480)
+            self.window.set_font_size(size)
+            self.app.processEvents()
+            self.view.begin_edit("3", cursor=0)
+            for key, target in ((Qt.Key_Left, "4"), (Qt.Key_Left, "5"), (Qt.Key_Right, "4")):
+                self.tab_jump(key)
+                self.assertEqual(self.view.edit_id, target)
+                frame = self.view.field_rects(self.view.row_lookup[target])[0]
+                self.assertEqual(frame.top(), 48)
+                self.assertEqual(frame.right(), self.view.viewport().width() - 25)
+                self.assertEqual(self.view.horizontalScrollBar().value(), self.view.offsets[int(target)] - 16)
+                self.assertEqual(self.view.field_rects(int(target) + 1)[0].top(), 48 + self.view.indent)
+                self.assert_caret_visible()
+        self.assertEqual(self.outline.to_dict()["nodes"], before)
+
+    def test_tab_step_skips_folded_children_and_stops_at_document_ends(self):
+        self.make_siblings(4)
+        self.outline.nodes["child"] = Node("child", "隠れた子", parent="1")
+        self.outline.nodes["1"].children = ["child"]
+        self.outline.nodes["1"].collapsed = True
+        self.view.rebuild("0", cursor=0)
+        before = self.outline.to_dict()["nodes"]
+        for key, expected in ((Qt.Key_Right, "0"), (Qt.Key_Left, "1"),
+                              (Qt.Key_Left, "2"), (Qt.Key_Left, "3"),
+                              (Qt.Key_Left, "3"), (Qt.Key_Right, "2"),
+                              (Qt.Key_Right, "1"), (Qt.Key_Right, "0")):
+            self.tab_jump(key)
+            self.assertEqual(self.view.edit_id, expected)
+        self.assertEqual(self.outline.to_dict()["nodes"], before)
+
+    def test_tab_step_leaves_wide_text_and_note_for_exactly_the_neighbor(self):
+        self.make_siblings(4)
+        for field in ("text", "note"):
+            for wrap in (False, True):
+                with self.subTest(field=field, wrap=wrap):
+                    setattr(self.outline.nodes["1"], field, "長い文章\n" * 80)
+                    self.window.set_wrap_lines(wrap)
+                    self.view = self.window.view
+                    self.view.rebuild("1", field=field, cursor=90)
+                    before = self.outline.to_dict()["nodes"]
+                    self.tab_jump(Qt.Key_Left)
+                    self.assertEqual(self.view.edit_id, "2")
+                    self.assertEqual(self.view.edit_field, "text")
+                    self.tab_jump(Qt.Key_Right)
+                    self.assertEqual(self.view.edit_id, "1")
+                    self.assertEqual(self.view.field_rects(1)[0].right(), self.view.viewport().width() - 25)
+                    self.assertEqual(self.outline.to_dict()["nodes"], before)
+                    self.assert_caret_visible()
+
+    def test_one_item_menu_moves_and_edits_only_the_adjacent_item(self):
+        self.make_staircase(12)
+        actions = self.window.vertical_navigation_menu.actions()
+        next(action for action in actions if "左へ1項目" in action.text()).trigger()
+        self.assertEqual(self.view.edit_id, "1")
+        self.view.title_edit.insert("追記")
+        self.assertTrue(self.outline.nodes["1"].text.startswith("追記"))
+        self.assertEqual(self.outline.nodes["0"].text, "段落0")
+        next(action for action in actions if "右へ1項目" in action.text()).trigger()
+        self.assertEqual(self.view.edit_id, "0")
 
     def test_tab_horizontal_page_keys_leave_ime_composition_intact(self):
         self.make_siblings()

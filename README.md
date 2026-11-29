@@ -11,6 +11,7 @@ Python 3・PyQt5・PyYAMLを使用します。Python 3が未導入なら、[Pyth
 ターミナルで、このREADMEのある `pomera-outliner` フォルダーに移動し、初回のみ実行します。
 
 ```sh
+chmod +x launch.sh launch.command update.sh
 python3 -m venv .venv
 .venv/bin/python3 -m pip install -r requirements.txt
 ```

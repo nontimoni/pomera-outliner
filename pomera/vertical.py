@@ -8,6 +8,7 @@ plain-text layout, not a complete Japanese publishing/kinsoku engine.
 import bisect
 import math
 import unicodedata
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -232,6 +233,8 @@ class VerticalEditor(QWidget):
         self._last_text = ""
         self._processing_input_method = False
         self._pending_cursor = False
+        self._input_update_depth = 0
+        self._input_update_pending = False
         self._placeholder = ""
         self.preedit = ""
         self.composing = False
@@ -255,22 +258,21 @@ class VerticalEditor(QWidget):
     def _text_changed(self):
         if self._processing_input_method:
             return
-        # Cursor notifications can already have built the new layout before
-        # textChanged arrives. Its text/font key invalidates it when needed.
-        text = self.text()
-        # QTextDocument can notify for preedit formatting alone. Only committed
-        # changes belong in the outline's save/undo transactions.
-        if text != self._last_text:
-            self._last_text = text
-            self.textChanged.emit()
-            if not self._setting:
-                self.textEdited.emit(text)
-        self.layoutChanged.emit()
-        if self._pending_cursor:
-            self._pending_cursor = False
-            self.cursorPositionChanged.emit()
-        self.update()
-        self._update_input_method()
+        with self.input_update_batch():
+            text = self.text()
+            # QTextDocument can notify for preedit formatting alone. Only
+            # committed changes belong in save/undo transactions.
+            if text != self._last_text:
+                self._last_text = text
+                self.textChanged.emit()
+                if not self._setting:
+                    self.textEdited.emit(text)
+            self.layoutChanged.emit()
+            if self._pending_cursor:
+                self._pending_cursor = False
+                self.cursorPositionChanged.emit()
+            self.update()
+            self._update_input_method()
 
     def _cursor_changed(self):
         self._blink_visible = True
@@ -279,12 +281,28 @@ class VerticalEditor(QWidget):
             # the previous document extent, then scrolls again after layout.
             self._pending_cursor = True
             return
-        self.cursorPositionChanged.emit()
-        self.update()
-        self._update_input_method()
+        with self.input_update_batch():
+            self.cursorPositionChanged.emit()
+            self.update()
+            self._update_input_method()
+
+    @contextmanager
+    def input_update_batch(self):
+        """Expose one final caret after layout, clipping and scrolling agree."""
+        self._input_update_depth += 1
+        try:
+            yield
+        finally:
+            self._input_update_depth -= 1
+            if not self._input_update_depth and self._input_update_pending:
+                self._input_update_pending = False
+                self._update_input_method()
 
     def _update_input_method(self):
         if self.hasFocus():
+            if self._input_update_depth:
+                self._input_update_pending = True
+                return
             QApplication.inputMethod().update(Qt.ImQueryInput)
 
     def _display_text(self):
@@ -328,8 +346,13 @@ class VerticalEditor(QWidget):
 
     def caret_rect(self):
         layout = self._layout()
+        return self.content_caret_rect().translated(self._text_origin(layout))
+
+    def content_caret_rect(self):
+        """Caret in layout coordinates, independent of the widget's geometry."""
+        layout = self._layout()
         position = self.cursorPosition() + (self._preedit_cursor if self.preedit else 0)
-        return layout.caret(position).translated(self._text_origin(layout))
+        return layout.caret(position)
 
     def text(self):
         return self._engine.toPlainText()

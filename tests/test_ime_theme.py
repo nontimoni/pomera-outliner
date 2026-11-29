@@ -2,9 +2,10 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from types import SimpleNamespace
 import xml.etree.ElementTree as ET
 
-from pomera.ime_theme import CandidateTheme, SETTINGS, ThemeError, dark_component
+from pomera.ime_theme import CandidateTheme, SETTINGS, THEME, ThemeError, dark_component, restart_input_method
 
 
 MOZC = '''<component><name>com.google.IBus.Mozc</name>
@@ -114,6 +115,49 @@ class CandidateThemeTests(unittest.TestCase):
     def test_unrelated_component_is_rejected(self):
         with self.assertRaises(ThemeError):
             dark_component("<component><name>other</name><exec>other</exec></component>")
+
+    def test_live_restart_uses_private_components_theme_and_restores_engine(self):
+        self.theme.apply()
+        calls = []
+        original_environment = {"DISPLAY": ":0", "GTK_THEME": "Adwaita"}
+        def run(args, **kwargs):
+            calls.append((args, kwargs))
+            return SimpleNamespace(returncode=0, stdout="mozc-jp\n")
+        restart_input_method(self.theme, run=run, environ=original_environment)
+        daemon = next((args, kwargs) for args, kwargs in calls if args[0] == "ibus-daemon")
+        self.assertIn("--replace", daemon[0])
+        self.assertIn("--cache=refresh", daemon[0])
+        self.assertEqual(daemon[1]["env"]["GTK_THEME"], THEME)
+        self.assertEqual(daemon[1]["env"]["IBUS_COMPONENT_PATH"], str(self.theme.private_components))
+        self.assertEqual(original_environment, {"DISPLAY": ":0", "GTK_THEME": "Adwaita"})
+        self.assertIn(["ibus", "engine", "mozc-jp"], [args for args, _ in calls])
+
+    def test_restore_restart_uses_original_environment(self):
+        self.theme.apply()
+        self.theme.restore()
+        calls = []
+        def run(args, **kwargs):
+            calls.append((args, kwargs))
+            return SimpleNamespace(returncode=0, stdout="mozc-jp\n")
+        restart_input_method(self.theme, run=run, environ={"DISPLAY": ":0"})
+        env = next(kwargs["env"] for args, kwargs in calls if args[0] == "ibus-daemon")
+        self.assertNotIn("GTK_THEME", env)
+        self.assertNotIn("IBUS_COMPONENT_PATH", env)
+
+    def test_missing_session_never_replaces_daemon(self):
+        calls = []
+        def run(args, **kwargs):
+            calls.append(args)
+            return SimpleNamespace(returncode=1, stdout="")
+        with self.assertRaises(ThemeError):
+            restart_input_method(self.theme, run=run, environ={})
+        self.assertEqual(calls, [["ibus", "engine"]])
+
+    def test_failed_daemon_restart_is_reported(self):
+        def run(args, **kwargs):
+            return SimpleNamespace(returncode=1 if args[0] == "ibus-daemon" else 0, stdout="mozc-jp\n")
+        with self.assertRaises(ThemeError):
+            restart_input_method(self.theme, run=run, environ={})
 
 
 if __name__ == "__main__":

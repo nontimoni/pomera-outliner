@@ -102,6 +102,36 @@ class RelaunchTests(unittest.TestCase):
         self.assertIn("test execution blocked", dialog.log_text)
         self.assertIn(str(self.state_dir), dialog.log_text)
 
+    def test_ime_helper_completes_before_editor_relaunch(self):
+        directory = self.app_dir / "pomera"
+        directory.mkdir()
+        (directory / "ime_theme.py").write_text(
+            "import sys\nassert sys.argv[1:] == ['--restart']\nprint('日本語入力を再起動しました。')\n")
+        dialog = RelaunchDialog(self.app_dir, self.state_dir, True, "black", refresh_ime=True)
+        self.dialogs.append(dialog)
+        with patch.object(dialog, "restart_app") as restart:
+            dialog.start()
+            self.wait_until_finished(dialog)
+        restart.assert_called_once_with()
+        self.assertIn("日本語入力を再起動", dialog.log_text)
+        helper = build_helper_command(self.app_dir, self.state_dir, refresh_ime=True)
+        self.assertIn("--refresh-ime", helper)
+        self.assertNotIn("--update", helper)
+
+    def test_ime_failure_keeps_error_visible_without_false_success(self):
+        directory = self.app_dir / "pomera"
+        directory.mkdir()
+        (directory / "ime_theme.py").write_text("print('IBusが見つかりません。')\nraise SystemExit(1)\n")
+        dialog = RelaunchDialog(self.app_dir, self.state_dir, refresh_ime=True)
+        self.dialogs.append(dialog)
+        dialog.show()
+        dialog.start()
+        self.wait_until_finished(dialog)
+        self.execv.assert_not_called()
+        self.assertIn("反映できません", dialog.heading.text())
+        self.assertIn("IBusが見つかりません", dialog.log_text)
+        self.assertTrue(dialog.restart_button.isVisible())
+
     def test_successful_real_process_updates_then_restarts_once(self):
         self.fake_updater()
         dialog = self.dialog()

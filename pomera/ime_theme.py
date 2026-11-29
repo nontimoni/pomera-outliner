@@ -1,6 +1,6 @@
 """User-local dark IBus candidates for the DM200 Xfce/startx session.
 
-No daemon restart, root access, polling, or desktop-wide GTK theme changes.
+Configuration is separate from the explicit, post-save restart helper.
 Older Debian Mozc lacks mozc_renderer.enabled; its engine flag is supported.
 """
 import json
@@ -10,7 +10,9 @@ import re
 import shlex
 import stat
 import subprocess
+import sys
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 
 
@@ -203,3 +205,64 @@ class CandidateTheme:
             self._set(key, value)
         self.state.unlink()
         return state["restart"]
+
+
+def restart_input_method(theme=None, *, run=subprocess.run, environ=None,
+                         monotonic=time.monotonic, sleep=time.sleep):
+    """Run only after the editor has saved all tabs and released its session.
+
+    `ibus restart` retains the old daemon environment. Replace the user's
+    daemon explicitly so it loads the private component path and GTK theme.
+    This helper exits before a fresh Qt editor reconnects to the new IBus bus.
+    """
+    theme = theme or CandidateTheme()
+    environment = dict(os.environ if environ is None else environ)
+    if theme.state.exists():
+        state = json.loads(theme.state.read_text(encoding="utf-8"))
+        if not state.get("applied"):
+            raise ThemeError("配色設定の適用が完了していません。先に元の配色へ戻してください。")
+        theme._check_state(state, applied=True)
+        environment["GTK_THEME"] = THEME
+        if state["restart"]:
+            environment["IBUS_COMPONENT_PATH"] = str(theme.private_components)
+
+    def engine_command(*args):
+        return run(["ibus", "engine", *args], text=True, capture_output=True,
+                   timeout=2, check=False)
+
+    try:
+        current = engine_command()
+        engine = current.stdout.strip()
+        if current.returncode or not engine:
+            raise ThemeError("起動中のIBusを確認できません。デスクトップで日本語入力が動く状態から実行してください。")
+        # Detached daemon children must not inherit a captured pipe, otherwise
+        # communicate() waits for the daemon's lifetime instead of its launcher.
+        result = run(["ibus-daemon", "--replace", "--daemonize", "--xim", "--cache=refresh"],
+                     env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, timeout=8, check=False)
+        if result.returncode:
+            raise ThemeError("IBusを再起動できませんでした。設定は保存されています。")
+        deadline = monotonic() + 8
+        while monotonic() < deadline:
+            try:
+                selected = engine_command(engine)
+                active = engine_command() if selected.returncode == 0 else None
+                if active is not None and active.returncode == 0 and active.stdout.strip() == engine:
+                    return
+            except subprocess.TimeoutExpired:
+                pass
+            sleep(0.15)
+        raise ThemeError("IBusの再起動後、元の入力方式の復帰を確認できませんでした。原稿は保存されています。")
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ThemeError("日本語入力の再起動に失敗しました: " + str(error)) from error
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] != ["--restart"]:
+        raise SystemExit("この補助プログラムはアプリの配色設定から実行してください。")
+    try:
+        restart_input_method()
+        print("日本語入力を再起動し、元の入力方式に戻しました。", flush=True)
+    except (ThemeError, OSError, ValueError) as error:
+        print(str(error), file=sys.stderr, flush=True)
+        raise SystemExit(1)

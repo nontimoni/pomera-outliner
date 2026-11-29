@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5.QtCore import QEvent, Qt
@@ -93,6 +94,27 @@ class InputScrollStabilityTests(unittest.TestCase):
         QTest.keyClick(editor, Qt.Key_Up)
         self.assertEqual(len(changes), 1)
         self.assertEqual(editor.cursorPosition(), position - 1)
+
+    def test_ime_only_publishes_final_editor_geometry_and_candidate_position(self):
+        self.window.outline.nodes[self.view.edit_id].note = ""
+        self.view.rebuild()
+        editor = self.view.title_edit
+        input_method = self.app.inputMethod()
+        for preedit in ("k", "か", "かk", "かき", "書き", "書", ""):
+            with self.subTest(preedit=preedit):
+                geometries, positions = [], []
+                original = editor.set_content_view
+                def record_geometry(*args):
+                    original(*args)
+                    geometries.append(editor.geometry().getRect())
+                def record_position(*args):
+                    positions.append(editor.caret_rect().translated(editor.pos()).getRect())
+                with patch.object(editor, "set_content_view", side_effect=record_geometry), \
+                        patch.object(input_method, "update", side_effect=record_position):
+                    self.app.sendEvent(editor, QInputMethodEvent(preedit, []))
+                self.assertEqual(len(geometries), 1, geometries)
+                self.assertEqual(geometries[0], editor.geometry().getRect())
+                self.assertEqual(positions, [editor.caret_rect().translated(editor.pos()).getRect()])
 
 
 if __name__ == "__main__":

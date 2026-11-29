@@ -5,6 +5,7 @@ Qt provides text selection, clipboard integration and platform input methods.
 """
 import bisect
 import html
+import json
 import shutil
 import sys
 from pathlib import Path
@@ -21,6 +22,7 @@ from PyQt5.QtWidgets import (
 from .session import DocumentSession, WorkspaceSession, SaveAsTransitionError, default_save_name
 from .menu_key import BareMenuKey
 from .file_dialog import AppFileDialog as QFileDialog
+from . import __version__
 
 
 INDENT = 28
@@ -724,6 +726,7 @@ class MainWindow(QMainWindow):
         file_menu.addSeparator()
         file_menu.addAction("更新して再起動", lambda: self.restart_application(update=True))
         file_menu.addAction("アプリを再起動", self.restart_application)
+        file_menu.addAction("バージョンと更新情報…", self.show_version)
         file_menu.addAction("終了", self.close)
         edit_menu = self.menuBar().addMenu("編集(&E)")
         edit_menu.addAction("元に戻す", lambda: self.mutate(self.outline.undo))
@@ -759,8 +762,8 @@ class MainWindow(QMainWindow):
         view_menu.addAction(self.wrap_action)
         if sys.platform.startswith("linux"):
             candidate_menu = view_menu.addMenu("変換候補の配色")
-            candidate_menu.addAction("黒い候補ウィンドウにする", lambda: self.set_candidate_theme(True))
-            candidate_menu.addAction("元の配色に戻す", lambda: self.set_candidate_theme(False))
+            candidate_menu.addAction("黒い候補ウィンドウにする（入力・アプリ再起動）", lambda: self.set_candidate_theme(True))
+            candidate_menu.addAction("元の配色に戻す（入力・アプリ再起動）", lambda: self.set_candidate_theme(False))
         for label, shortcut, delta in (("文字を大きく", "Ctrl++", 2), ("文字を小さく", "Ctrl+-", -2)):
             action = QAction(label, self)
             action.setShortcut(QKeySequence(shortcut))
@@ -889,7 +892,7 @@ class MainWindow(QMainWindow):
                 if not source.read(1):
                     raise OSError("再起動に必要なファイルが空です: " + str(path))
 
-    def restart_application(self, update=False):
+    def restart_application(self, update=False, *, refresh_ime=False):
         """Request a handoff only after all manuscripts have safely closed."""
         if self.relaunch_request is not None:
             return False
@@ -912,6 +915,8 @@ class MainWindow(QMainWindow):
             "fullscreen": self.isFullScreen(), "theme": self.theme,
             "update": bool(update),
         }
+        if refresh_ime:
+            self.relaunch_request["refresh_ime"] = True
         if not self.close():
             self.relaunch_request = None
             return False
@@ -984,6 +989,8 @@ class MainWindow(QMainWindow):
             lines.addAction(label, lambda checked=False, kind=kind: self.view.connect_selection(kind))
         self.command_menu.addSeparator()
         self.command_menu.addAction("操作一覧", self.help)
+        version_action = self.command_menu.addAction("Pomera Outliner " + __version__)
+        version_action.setEnabled(False)
         self.command_menu.aboutToHide.connect(lambda: QTimer.singleShot(0, self._restore_menu_focus))
 
     def show_command_menu(self):
@@ -1160,18 +1167,28 @@ class MainWindow(QMainWindow):
         from .ime_theme import CandidateTheme, ThemeError
         try:
             theme = CandidateTheme()
-            restart = theme.apply() if enabled else theme.restore()
+            theme.apply() if enabled else theme.restore()
         except (ThemeError, OSError, ValueError) as error:
             QMessageBox.warning(self, "変換候補の配色を変更できません", str(error))
             return
         finally:
             if self.dirty:
                 self.timer.start()
-        message = ("変換候補を黒背景・白文字に設定しました。" if enabled else "変換候補の設定を元に戻しました。")
-        if restart:
-            message += "\n原稿を保存して、ポメラを再起動すると反映されます。アプリだけの再起動では反映されません。"
-        message += "\nこのユーザーのIBus候補ウィンドウに適用されるため、ほかのアプリでの変換候補も同じ配色になります。"
-        QMessageBox.information(self, "変換候補の配色", message)
+        # closeEvent saves every tab and refuses if input/saving is unfinished.
+        # Only the detached helper replaces IBus, after this Qt client exits.
+        self.restart_application(refresh_ime=True)
+
+    def show_version(self):
+        directory = Path(__file__).resolve().parent.parent
+        message = f"実行中のバージョン: {__version__}\n起動元: {directory}"
+        try:
+            record = json.loads((directory / ".github-update.json").read_text(encoding="utf-8"))
+            if isinstance(record, dict):
+                message += "\n最後のアプリ内更新: " + str(record.get("version", "不明"))
+                message += "\n更新コミット: " + str(record.get("commit", "不明"))[:12]
+        except (OSError, ValueError):
+            message += "\nアプリ内更新の記録: なし（手動配置・Git更新の場合もあります）"
+        QMessageBox.information(self, "バージョンと更新情報", message)
 
     def _replace_text_view(self, mode=None, wrap=None):
         if self.view.composing:

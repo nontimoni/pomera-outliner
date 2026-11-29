@@ -35,7 +35,7 @@ def build_app_command(app_dir, state_dir, fullscreen=False, python=None):
 
 
 def build_helper_command(app_dir, state_dir, fullscreen=False, theme="dark",
-                         update=False, python=None):
+                         update=False, python=None, refresh_ime=False):
     directory = Path(app_dir).expanduser().resolve()
     command = [python or sys.executable, str(directory / "pomera/relaunch.py"),
                "--app-dir", str(directory), "--state-dir",
@@ -44,16 +44,19 @@ def build_helper_command(app_dir, state_dir, fullscreen=False, theme="dark",
         command.append("--fullscreen")
     if update:
         command.append("--update")
+    if refresh_ime:
+        command.append("--refresh-ime")
     return command
 
 
 class RelaunchDialog(QDialog):
-    def __init__(self, app_dir, state_dir, fullscreen=False, theme="dark", update=False):
+    def __init__(self, app_dir, state_dir, fullscreen=False, theme="dark", update=False, refresh_ime=False):
         super().__init__()
         self.app_dir = Path(app_dir).expanduser().resolve()
         self.state_dir = Path(state_dir).expanduser().resolve()
         self.fullscreen = fullscreen
         self.update = update
+        self.refresh_ime = refresh_ime
         self.busy = True
         self.started = False
         self.update_finished = False
@@ -65,10 +68,12 @@ class RelaunchDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 22, 24, 22)
         layout.setSpacing(14)
-        self.heading = QLabel("更新しています…" if update else "アプリを再起動しています…")
+        self.heading = QLabel("日本語入力に配色を反映しています…" if refresh_ime else
+                              "更新しています…" if update else "アプリを再起動しています…")
         self.heading.setObjectName("relaunchHeading")
         layout.addWidget(self.heading)
-        self.description = QLabel("原稿は保存しました。更新が終わると自動で開き直します。"
+        self.description = QLabel("原稿は保存しました。日本語入力を再起動してから、同じ原稿を開き直します。" if refresh_ime else
+                                  "原稿は保存しました。更新が終わると自動で開き直します。"
                                   if update else "保存した原稿を開き直します。")
         self.description.setWordWrap(True)
         self.description.setTextFormat(Qt.PlainText)
@@ -82,7 +87,7 @@ class RelaunchDialog(QDialog):
         self.log.setAccessibleName("更新の詳細")
         self.log.setMinimumHeight(100)
         self.log.setMaximumHeight(180)
-        self.log.setVisible(update)
+        self.log.setVisible(update or refresh_ime)
         layout.addWidget(self.log)
         buttons = QHBoxLayout()
         buttons.addStretch(1)
@@ -103,7 +108,7 @@ class RelaunchDialog(QDialog):
         self.process.errorOccurred.connect(self.process_error)
         self.process.finished.connect(self.process_finished)
         self.apply_theme(theme)
-        self.resize(560, 330 if update else 170)
+        self.resize(560, 330 if update or refresh_ime else 170)
 
     def apply_theme(self, theme):
         background, active, border, selected = THEMES.get(theme, THEMES["dark"])
@@ -129,6 +134,13 @@ class RelaunchDialog(QDialog):
         if self.started:
             return
         self.started = True
+        if self.refresh_ime:
+            helper = self.app_dir / "pomera/ime_theme.py"
+            if not helper.is_file():
+                self.update_failed("日本語入力の反映プログラムが見つかりません: " + str(helper))
+                return
+            self.process.start(sys.executable, [str(helper), "--restart"])
+            return
         if not self.update:
             self.restart_app()
             return
@@ -149,7 +161,7 @@ class RelaunchDialog(QDialog):
 
     def process_error(self, error):
         if error == QProcess.FailedToStart:
-            self.update_failed("更新プログラムを起動できません。\n" + self.process.errorString())
+            self.update_failed("補助プログラムを起動できません。\n" + self.process.errorString())
 
     def process_finished(self, exit_code, exit_status):
         if self.update_finished:
@@ -158,17 +170,18 @@ class RelaunchDialog(QDialog):
         self.append_output(self.decoder.decode(b"", final=True))
         if exit_status == QProcess.NormalExit and exit_code == 0:
             self.update_finished = True
-            self.heading.setText("更新が完了しました")
+            self.heading.setText("日本語入力を再起動しました" if self.refresh_ime else "更新が完了しました")
             self.restart_app()
         else:
-            self.update_failed("更新処理が正常に完了しませんでした。")
+            self.update_failed("日本語入力の再起動を確認できませんでした。" if self.refresh_ime else
+                               "更新処理が正常に完了しませんでした。")
 
     def update_failed(self, message):
         if self.update_finished:
             return
         self.update_finished = True
         self.busy = False
-        self.heading.setText("更新できませんでした")
+        self.heading.setText("日本語入力に反映できませんでした" if self.refresh_ime else "更新できませんでした")
         self.description.setText("保存した原稿を開き直せます。\n" + message)
         self.progress.hide()
         self.log.show()
@@ -178,7 +191,7 @@ class RelaunchDialog(QDialog):
 
     def restart_app(self):
         # A button is never available while the updater is replacing files.
-        if self.update and not self.update_finished:
+        if (self.update or self.refresh_ime) and not self.update_finished:
             return
         self.busy = True
         self.close_button.hide()
@@ -215,10 +228,11 @@ def main(argv=None):
     parser.add_argument("--fullscreen", action="store_true")
     parser.add_argument("--theme", choices=tuple(THEMES), default="dark")
     parser.add_argument("--update", action="store_true")
+    parser.add_argument("--refresh-ime", action="store_true")
     args = parser.parse_args(argv)
     application = QApplication(sys.argv[:1])
     application.setApplicationName("Pomera Outliner")
-    dialog = RelaunchDialog(args.app_dir, args.state_dir, args.fullscreen, args.theme, args.update)
+    dialog = RelaunchDialog(args.app_dir, args.state_dir, args.fullscreen, args.theme, args.update, args.refresh_ime)
     dialog.show()
     QTimer.singleShot(0, dialog.start)
     return application.exec_()

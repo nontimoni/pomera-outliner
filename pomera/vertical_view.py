@@ -115,13 +115,22 @@ class VerticalOutlineView(OutlineView):
             self._in_layout = False
 
     def update_scrollbars(self):
-        self.horizontalScrollBar().setPageStep(self.viewport().width())
-        self.horizontalScrollBar().setSingleStep(max(28, self.metrics.height() + 12))
-        self.horizontalScrollBar().setRange(0, max(0, self.offsets[-1] + 16 - self.viewport().width()))
-        self.verticalScrollBar().setPageStep(self.viewport().height())
-        self.verticalScrollBar().setSingleStep(self.indent)
-        self.set_vertical_pan_range(max(self._row_bottoms, default=0) + 24)
-        self.position_editor()
+        previous = self._in_layout
+        self._in_layout = True
+        try:
+            self.horizontalScrollBar().setPageStep(self.viewport().width())
+            self.horizontalScrollBar().setSingleStep(max(28, self.metrics.height() + 12))
+            self.horizontalScrollBar().setRange(0, max(0, self.offsets[-1] + 16 - self.viewport().width()))
+            self.verticalScrollBar().setPageStep(self.viewport().height())
+            self.verticalScrollBar().setSingleStep(self.indent)
+            self.set_vertical_pan_range(max(self._row_bottoms, default=0) + 24)
+            if not self.loading:
+                self._scroll_to_caret()
+            # Range clamps and caret following have now reached their final
+            # values. Never resize at the intermediate, pre-scroll position.
+            self.position_editor()
+        finally:
+            self._in_layout = previous
         self.viewport().update()
 
     def field_rects(self, row):
@@ -138,8 +147,14 @@ class VerticalOutlineView(OutlineView):
         if self.edit_id not in self.row_lookup or self.edit_id not in self.title_layouts:
             return
         title, note = self.field_rects(self.row_lookup[self.edit_id])
-        self.title_edit.set_content_view(title, self.viewport().rect())
-        self.note_edit.set_content_view(note, self.viewport().rect())
+        with self.title_edit.input_update_batch(), self.note_edit.input_update_batch():
+            self.title_edit.set_content_view(title, self.viewport().rect())
+            self.note_edit.set_content_view(note, self.viewport().rect())
+
+    def scrollContentsBy(self, dx, dy):
+        if not self._in_layout:
+            self.position_editor()
+            self.viewport().update()
 
     def editor_layout_changed(self):
         if (self.loading or self._in_layout or self.edit_id not in self.row_lookup
@@ -197,18 +212,35 @@ class VerticalOutlineView(OutlineView):
     def ensure_caret(self, *_):
         if self.loading or self._in_layout or self.edit_id not in self.row_lookup:
             return
+        self._in_layout = True
+        try:
+            changed = self._scroll_to_caret()
+            if changed:
+                self.position_editor()
+                self.viewport().update()
+        finally:
+            self._in_layout = False
+
+    def _scroll_to_caret(self):
+        if self.edit_id not in self.row_lookup:
+            return False
         editor = self.title_edit if self.edit_field == "text" else self.note_edit
-        caret = editor.caret_rect().translated(editor.pos())
+        title, note = self.field_rects(self.row_lookup[self.edit_id])
+        field = title if self.edit_field == "text" else note
+        origin = field.topLeft() + QPoint(field.width() - editor._layout().width, 0)
+        caret = editor.content_caret_rect().translated(origin)
         horizontal = self.horizontalScrollBar()
+        vertical = self.verticalScrollBar()
+        previous = (horizontal.value(), vertical.value())
         if caret.right() > self.viewport().width() - 24:
             horizontal.setValue(horizontal.value() + caret.right() - self.viewport().width() + 24)
         elif caret.left() < 24:
             horizontal.setValue(horizontal.value() + caret.left() - 24)
-        vertical = self.verticalScrollBar()
         if caret.bottom() > self.viewport().height() - 20:
             vertical.setValue(vertical.value() + caret.bottom() - self.viewport().height() + 20)
         elif caret.top() < 40:
             vertical.setValue(vertical.value() + caret.top() - 40)
+        return previous != (horizontal.value(), vertical.value())
 
     def edited(self, field, text):
         if self.loading or self.edit_id not in self.outline.nodes:

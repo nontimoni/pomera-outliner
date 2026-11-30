@@ -278,6 +278,8 @@ class VerticalEditor(QWidget):
         self._preedit_cursor_visible = True
         self._preedit_cursor_color = None
         self._mouse_anchor = None
+        self._column_goal = None
+        self._moving_column = False
         self._cache = None
         self.wrap_height = None
         self._content_width = None
@@ -298,6 +300,7 @@ class VerticalEditor(QWidget):
             # QTextDocument can notify for preedit formatting alone. Only
             # committed changes belong in save/undo transactions.
             if text != self._last_text:
+                self.reset_column_goal()
                 self._last_text = text
                 self.textChanged.emit()
                 if not self._setting:
@@ -310,6 +313,8 @@ class VerticalEditor(QWidget):
             self._update_input_method()
 
     def _cursor_changed(self):
+        if not self._moving_column:
+            self.reset_column_goal()
         self._blink_visible = True
         if self._processing_input_method or self.text() != self._last_text:
             # Qt reports the new cursor before textChanged. Scrolling now uses
@@ -396,6 +401,7 @@ class VerticalEditor(QWidget):
         return self.text()
 
     def setText(self, text):
+        self.reset_column_goal()
         self._setting = True
         self.preedit = ""
         self.composing = False
@@ -415,12 +421,14 @@ class VerticalEditor(QWidget):
     def setCursorPosition(self, position):
         cursor = self._engine.textCursor()
         cursor.setPosition(max(0, min(utf16_length(self.text()), int(position))))
-        self._engine.setTextCursor(cursor)
+        self.setTextCursor(cursor)
 
     def textCursor(self):
         return self._engine.textCursor()
 
     def setTextCursor(self, cursor):
+        if not self._moving_column:
+            self.reset_column_goal()
         self._engine.setTextCursor(cursor)
 
     def hasSelectedText(self):
@@ -449,6 +457,7 @@ class VerticalEditor(QWidget):
         self.insert(text)
 
     def selectAll(self):
+        self.reset_column_goal()
         self._engine.selectAll()
 
     def cut(self):
@@ -473,6 +482,7 @@ class VerticalEditor(QWidget):
     def setFont(self, font):
         super().setFont(font)
         if hasattr(self, "_engine"):
+            self.reset_column_goal()
             self._engine.setFont(font)
             self._cache = None
             self.layoutChanged.emit()
@@ -506,6 +516,24 @@ class VerticalEditor(QWidget):
                            QTextCursor.KeepAnchor if keep_anchor else QTextCursor.MoveAnchor)
         self.setTextCursor(cursor)
 
+    def reset_column_goal(self):
+        self._column_goal = None
+
+    def move_column(self, direction, keep_anchor=False):
+        """Keep the desired height when crossing shorter or empty columns."""
+        layout = self._layout()
+        position = self.cursorPosition()
+        column, offset = layout.position_location(position)
+        if self._column_goal is None or self._column_goal[0] is not layout:
+            self._column_goal = (layout, offset)
+        target = layout._nearest_position(column + direction, self._column_goal[1], position)
+        self._moving_column = True
+        try:
+            self._move(target, keep_anchor)
+        finally:
+            self._moving_column = False
+        return target != position
+
     def _grapheme_neighbor(self, direction):
         finder = QTextBoundaryFinder(QTextBoundaryFinder.Grapheme, self.text())
         finder.setPosition(self.cursorPosition())
@@ -523,15 +551,14 @@ class VerticalEditor(QWidget):
         shift = bool(mods & Qt.ShiftModifier)
         key = event.key()
         if not self.preedit and simple and key in (Qt.Key_Up, Qt.Key_Down, Qt.Key_Left, Qt.Key_Right):
-            if key in (Qt.Key_Up, Qt.Key_Down):
-                if self.hasSelectedText() and not shift:
-                    cursor = self.textCursor()
-                    target = cursor.selectionStart() if key == Qt.Key_Up else cursor.selectionEnd()
-                else:
-                    target = self._grapheme_neighbor(-1 if key == Qt.Key_Up else 1)
+            if self.hasSelectedText() and not shift:
+                cursor = self.textCursor()
+                target = cursor.selectionStart() if key in (Qt.Key_Up, Qt.Key_Right) else cursor.selectionEnd()
+                self._move(target)
+            elif key in (Qt.Key_Up, Qt.Key_Down):
+                self._move(self._grapheme_neighbor(-1 if key == Qt.Key_Up else 1), shift)
             else:
-                target = self._layout().adjacent_column(self.cursorPosition(), 1 if key == Qt.Key_Left else -1)
-            self._move(target, shift)
+                self.move_column(1 if key == Qt.Key_Left else -1, shift)
             event.accept()
         elif not self.preedit and simple and key in (Qt.Key_Home, Qt.Key_End):
             layout = self._layout()
@@ -550,6 +577,7 @@ class VerticalEditor(QWidget):
             self._engine.process_key(event)
 
     def inputMethodEvent(self, event):
+        self.reset_column_goal()
         original = event
         event = themed_preedit_event(event, self.palette())
         self.preedit = event.preeditString()

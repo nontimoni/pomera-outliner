@@ -338,7 +338,7 @@ class VerticalOutlineView(OutlineView):
             editor = self.title_edit if field == "text" else self.note_edit
             self._cursor_positions[(node_id, field)] = python_position(editor.text(), editor.cursorPosition())
 
-    def begin_edit(self, node_id, field="text", cursor=None, *, reanchor=False, page_offset=0):
+    def begin_edit(self, node_id, field="text", cursor=None, *, reanchor=False, page_offset=0, entry_direction=0):
         if node_id not in self.row_lookup:
             return
         self.remember_cursor()
@@ -370,6 +370,14 @@ class VerticalOutlineView(OutlineView):
             editor.setCursorPosition(utf16_position(text, max(0, min(len(text), cursor))))
             self._loaded_field = (node_id, field)
             self.recalculate_offsets()
+            if entry_direction:
+                # Enter through the adjacent edge, retaining this item's
+                # remembered reading height rather than its distant column.
+                layout = editor._layout()
+                column = 0 if entry_direction > 0 else layout.columns - 1
+                position = editor.cursorPosition()
+                _, offset = layout.position_location(position)
+                editor.setCursorPosition(layout._nearest_position(column, offset, position))
             if reanchor:
                 self.horizontalScrollBar().setValue(self.offsets[self.row_lookup[node_id]] - 16 + page_offset)
                 self.verticalScrollBar().setValue(0)
@@ -699,17 +707,15 @@ class VerticalOutlineView(OutlineView):
             return True
         if key in (Qt.Key_Left, Qt.Key_Right) and mods == (Qt.ControlModifier | Qt.ShiftModifier):
             # Keep column-wise text selection available alongside page keys.
-            target = editor._layout().adjacent_column(editor.cursorPosition(), 1 if key == Qt.Key_Left else -1)
-            if target == editor.cursorPosition():
+            if not editor.move_column(1 if key == Qt.Key_Left else -1, True):
                 editor._engine.process_key(event)
-            else:
-                editor._move(target, True)
             return True
         if key in (Qt.Key_Up, Qt.Key_Down) and mods == Qt.AltModifier:
             self.pan_vertical(-1 if key == Qt.Key_Up else 1)
             return True
         if key in (Qt.Key_Up, Qt.Key_Down, Qt.Key_Left, Qt.Key_Right) and mods in (Qt.NoModifier, Qt.ShiftModifier):
             if mods == Qt.NoModifier and key in (Qt.Key_Up, Qt.Key_Down):
+                editor.reset_column_goal()
                 return self.scroll_item_at_edge(-1 if key == Qt.Key_Up else 1, editor)
             if mods == Qt.NoModifier and not editor.hasSelectedText() and editor is self.title_edit and key in (Qt.Key_Left, Qt.Key_Right):
                 layout = editor._layout()
@@ -719,7 +725,8 @@ class VerticalOutlineView(OutlineView):
                     row = self.row_lookup[self.edit_id] + (1 if key == Qt.Key_Left else -1)
                     if 0 <= row < len(self.rows):
                         node_id = self.rows[row][0]
-                        self.begin_edit(node_id, cursor=self._cursor_positions.get((node_id, "text"), 0))
+                        self.begin_edit(node_id, cursor=self._cursor_positions.get((node_id, "text"), 0),
+                                        entry_direction=1 if key == Qt.Key_Left else -1)
                         return True
             return False
         return super().handle_key(event, editor)

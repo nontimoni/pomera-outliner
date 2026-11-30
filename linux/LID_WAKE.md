@@ -7,6 +7,7 @@
 - ポメラの蓋を閉じて開くと、画面に何も表示されない。
 - 電源ボタンを一度押すと、一度点いてから消える。
 - もう一度押すと表示される。
+- 追加報告では「蓋を閉じてもスリープしていないかもしれない。開けても点かない」。蓋を閉じた際のスリープ移行も未確認として扱う。
 
 画面だけが消灯しているのか、OSがスリープ中なのか、復帰直後に再びスリープするのかは、見た目だけでは確定できない。実機ログは未取得。実機で使用中のアプリ・カーネル・SDイメージの版も、この報告では未確認。
 
@@ -25,7 +26,26 @@
 
 「画面だけ消灯していて、最初の電源操作で表示が戻った後、その操作によるスリープに入った」という順序は報告と整合する。ただし、これは仮説。蓋からの復帰不良、復帰後の表示ドライバー、電源イベントの重複なども実機の記録で区別する必要がある。
 
-## 最初の確認
+## 蓋の検知とスリープ移行の確認
+
+現在の優先確認は、logindが蓋の開閉を記録しているか、その後にスリープへ入っているか。画面が暗いことだけをスリープの証拠にはしない。
+
+原稿を保存してから蓋を一度閉じて開く。画面を操作できる状態へ戻した直後に、メニューキー → **Linux → 端末を開く**で次の一行を実行する。
+
+```sh
+journalctl -b -u systemd-logind -u systemd-suspend.service -n 30 --no-pager
+```
+
+出力の写真またはテキストを確認する。logindには蓋の入力を受けた際の `Lid closed.` / `Lid opened.` の記録があり、スリープ要求やsystemd-suspend側の開始・終了記録と時刻を照合できる。
+
+- 蓋の開閉の記録があれば、少なくともその入力がlogindに届いたことが分かる。
+- 開閉の記録があってスリープしない場合は、電源設定、他のソフトによる抑止、スリープ要求の失敗などを調べる。
+- スリープと復帰の記録があれば、表示・バックライトの復帰と、電源ボタンの追加操作の順序を調べる。
+- 記録がない場合も、直近30行より古い、ログの保存・閲覧権限、異なる電源管理などがあり得る。蓋センサーの故障とは断定しない。空の出力や権限エラーもそのまま確認する。
+
+このコマンドはログを読むだけで、電源設定は変更しない。画面を戻すために電源ボタンを押した場合は、その回数も合わせて記録する。
+
+## 通常キーでの復帰確認（前回の提案）
 
 1. 原稿をCtrl＋Sで保存する。
 2. 蓋を閉じてから開き、5秒ほど待つ。
@@ -67,4 +87,5 @@ done
 - [Xfceの電源設定](https://github.com/ichinomoto/dm200_tools/blob/v2/rootfs_script/files-x/etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-power-manager.xml)
 - [DM200用スリープ設定](https://github.com/ichinomoto/dm200_tools/blob/v2/rootfs_script/files/etc/systemd/sleep.conf.d/60-pomera-sleep.conf)
 - [DM200のデバイスツリー](https://github.com/ichinomoto/linux/blob/pomera/linux-6.18.y/arch/arm/boot/dts/rockchip/rk3128-pomera-dm200.dts)
+- [systemd-logindの蓋入力とログ処理](https://github.com/systemd/systemd/blob/main/src/login/logind-button.c)
 - [アプリの明るさ復元](../pomera/brightness.py)・[スリープ／蓋の通知](../pomera/power.py)・[既存の復帰対策](RESUME.md)

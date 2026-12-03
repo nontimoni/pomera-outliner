@@ -526,6 +526,36 @@ class VerticalOutlineView(OutlineView):
             self.begin_edit(node_id, cursor=self._cursor_positions.get((node_id, "text"), 0),
                             reanchor=True)
 
+    def advance_tail_view(self):
+        """Hide one leading item while continuing to edit the final item."""
+        active_row = self.row_lookup[self.edit_id]
+        for row in self.visible_row_indices():
+            node_id, _ = self.rows[row]
+            title, note = self.field_rects(row)
+            left = note.left() if self.outline.nodes[node_id].note else title.left()
+            if left >= self.viewport().width() or title.right() < 0:
+                continue
+            if row >= active_row:
+                return  # The active item is already the rightmost one.
+            anchor = row + 1
+            previous = self._in_layout
+            self._in_layout = True
+            try:
+                with self.title_edit.input_update_batch(), self.note_edit.input_update_batch():
+                    self._stair_base_depth = self.rows[anchor][1]
+                    # Reflow at the new step height before choosing the final
+                    # horizontal position; do not reload or move the caret.
+                    self._measure_offsets()
+                    self._update_scroll_ranges()
+                    self.horizontalScrollBar().setValue(self.offsets[anchor] - 16)
+                    self.verticalScrollBar().setValue(0)
+                    self._scroll_to_caret(allow_rebase=False)
+                    self.position_editor()
+            finally:
+                self._in_layout = previous
+            self.viewport().update()
+            return
+
     def page_items(self, direction):
         if self.composing or not self.rows:
             return
@@ -727,6 +757,9 @@ class VerticalOutlineView(OutlineView):
                         node_id = self.rows[row][0]
                         self.begin_edit(node_id, cursor=self._cursor_positions.get((node_id, "text"), 0),
                                         entry_direction=1 if key == Qt.Key_Left else -1)
+                        return True
+                    if key == Qt.Key_Left:
+                        self.advance_tail_view()
                         return True
             return False
         return super().handle_key(event, editor)

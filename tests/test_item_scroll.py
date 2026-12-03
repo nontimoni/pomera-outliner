@@ -399,6 +399,151 @@ class ItemScrollTests(unittest.TestCase):
         self.view.rebuild("0", cursor=0)
         self.app.processEvents()
 
+    def test_left_at_last_item_hides_one_rightmost_item_per_press(self):
+        self.make_staircase(3)
+        self.view.begin_edit("2", cursor=1)
+        before = self.outline.to_dict()
+        self.window.dirty = False
+        for anchor in (1, 2, 2):
+            self.key(Qt.Key_Left)
+            self.assertEqual(self.view.edit_id, "2")
+            self.assertEqual(self.view.title_edit.cursorPosition(), 1)
+            self.assertEqual(self.view.horizontalScrollBar().value(), self.view.offsets[anchor] - 16)
+            self.assertEqual(self.view.field_rects(anchor)[0].top(), 48)
+            self.assertGreaterEqual(self.view.field_rects(anchor - 1)[0].left(), self.view.viewport().width())
+            self.assert_caret_visible()
+            self.assertEqual(self.outline.to_dict(), before)
+            self.assertFalse(self.window.dirty)
+        self.view.title_edit.insert("追記")
+        self.assertEqual(self.outline.nodes["2"].text, "段追記落2")
+
+    def test_left_at_last_item_moves_through_its_columns_before_panning(self):
+        self.make_staircase(3)
+        self.outline.nodes["2"].text = "甲乙\n丙丁"
+        self.view.rebuild("2", cursor=1)
+        self.key(Qt.Key_Left)
+        self.assertEqual(self.view.title_edit.cursorPosition(), 4)
+        self.assertEqual(self.view.horizontalScrollBar().value(), 0)
+        self.key(Qt.Key_Left)
+        self.assertEqual(self.view.title_edit.cursorPosition(), 4)
+        self.assertEqual(self.view.horizontalScrollBar().value(), self.view.offsets[1] - 16)
+        self.assert_caret_visible()
+
+    def test_left_at_last_item_removes_whole_leading_item_including_note(self):
+        self.make_staircase(3)
+        self.outline.nodes["0"].text = "甲\n乙\n丙"
+        self.outline.nodes["0"].note = "注\n記"
+        self.view.rebuild("2", cursor=1)
+        self.assertEqual(self.view.horizontalScrollBar().value(), 0)
+        before = self.outline.to_dict()
+        self.key(Qt.Key_Left)
+        self.assertEqual(self.view.horizontalScrollBar().value(), self.view.offsets[1] - 16)
+        self.assertGreaterEqual(self.view.field_rects(0)[1].left(), self.view.viewport().width())
+        self.assertEqual(self.view.field_rects(1)[0].top(), 48)
+        self.assertEqual(self.outline.to_dict(), before)
+
+    def test_left_at_last_item_skips_folded_children(self):
+        self.make_staircase(3)
+        self.outline.nodes["0"].children = ["1"]
+        self.outline.nodes["0"].collapsed = True
+        self.outline.nodes["1"].children = []
+        self.outline.nodes["2"].parent = None
+        self.outline.roots = ["0", "2"]
+        self.view.rebuild("2", cursor=1)
+        before = self.outline.to_dict()
+        self.key(Qt.Key_Left)
+        self.assertEqual([node_id for node_id, _ in self.view.rows], ["0", "2"])
+        self.assertEqual(self.view.field_rects(1)[0].right(), self.view.viewport().width() - 25)
+        self.assertEqual(self.view.edit_id, "2")
+        self.assertEqual(self.outline.to_dict(), before)
+
+    def test_left_at_last_item_reflows_wrapped_text_without_moving_caret(self):
+        self.make_staircase(3)
+        self.outline.nodes["2"].text = "長い文章" * 12
+        self.window.set_wrap_lines(True)
+        self.view.rebuild("2", cursor=48)
+        before = self.outline.to_dict()
+        old_height = self.view.field_rects(2)[0].height()
+        for anchor in (1, 2):
+            self.key(Qt.Key_Left)
+            self.assertEqual(self.view.title_edit.cursorPosition(), 48)
+            self.assertEqual(self.view.horizontalScrollBar().value(), self.view.offsets[anchor] - 16)
+            self.assertEqual(self.view.field_rects(anchor)[0].top(), 48)
+            self.assert_caret_visible()
+        self.assertGreater(self.view.field_rects(2)[0].height(), old_height)
+        self.assertEqual(self.outline.to_dict(), before)
+
+    def test_left_at_last_item_preserves_selection_and_ime_handling(self):
+        self.make_staircase(3)
+        self.view.begin_edit("2", cursor=0)
+        editor = self.view.title_edit
+        editor.setSelection(0, 2)
+        self.key(Qt.Key_Left)
+        self.assertFalse(editor.hasSelectedText())
+        self.assertEqual(editor.cursorPosition(), 2)
+        self.assertEqual(self.view.horizontalScrollBar().value(), 0)
+        self.app.sendEvent(editor, QInputMethodEvent("へんかん", []))
+        self.key(Qt.Key_Left)
+        self.assertEqual(editor.preedit, "へんかん")
+        self.assertEqual(self.view.horizontalScrollBar().value(), 0)
+
+    def test_left_at_last_item_stops_when_it_is_already_the_only_item(self):
+        self.make_staircase(1)
+        before = self.outline.to_dict()
+        for _ in range(4):
+            self.key(Qt.Key_Left)
+        self.assertEqual(self.view.horizontalScrollBar().value(), 0)
+        self.assertEqual(self.outline.to_dict(), before)
+        self.assert_caret_visible()
+
+    def test_left_at_last_item_allows_right_to_return_to_hidden_items(self):
+        self.make_staircase(3)
+        self.view.begin_edit("2", cursor=1)
+        self.key(Qt.Key_Left)
+        self.key(Qt.Key_Left)
+        self.assertEqual(self.view.field_rects(2)[0].top(), 48)
+        for target in ("1", "0"):
+            self.key(Qt.Key_Right)
+            self.assertEqual(self.view.edit_id, target)
+            self.assert_caret_visible()
+            self.assert_rightmost_step_at_top()
+
+    def test_left_at_last_item_steps_from_an_already_scrolled_deep_view(self):
+        for width, size in ((640, 16), (1000, 24)):
+            with self.subTest(width=width, font=size):
+                self.window.resize(width, 480)
+                self.window.set_font_size(size)
+                self.make_staircase(25)
+                self.view.begin_edit("24", cursor=1)
+                before = self.outline.to_dict()
+                leading = next(row for row in self.view.visible_row_indices()
+                               if self.view.field_rects(row)[0].left() < self.view.viewport().width()
+                               and self.view.field_rects(row)[0].right() >= 0)
+                self.assertGreater(leading, 0)
+                for anchor in range(leading + 1, 25):
+                    self.key(Qt.Key_Left)
+                    self.assertEqual(self.view.horizontalScrollBar().value(), self.view.offsets[anchor] - 16)
+                    self.assertGreaterEqual(self.view.field_rects(anchor - 1)[0].left(), self.view.viewport().width())
+                    self.assertEqual(self.view.field_rects(anchor)[0].top(), 48)
+                    self.assertEqual(self.view.title_edit.cursorPosition(), 1)
+                    self.assert_caret_visible()
+                self.assertEqual(self.outline.to_dict(), before)
+
+    def test_left_at_last_item_keeps_unicode_cursor_and_local_scroll_valid(self):
+        self.make_staircase(3)
+        self.outline.nodes["2"].text = "あ😀か\u3099" * 40
+        self.view.rebuild("2", cursor=160)
+        before = self.outline.to_dict()
+        position = self.view.title_edit.cursorPosition()
+        self.assertGreater(self.view.item_scroll(), 0)
+        for anchor in (1, 2):
+            self.key(Qt.Key_Left)
+            self.assertEqual(self.view.title_edit.cursorPosition(), position)
+            self.assertEqual(self.view.field_rects(anchor)[0].top(), 48)
+            self.assertLessEqual(self.view.item_scroll(), self.view.item_scroll_maximum())
+            self.assert_caret_visible()
+        self.assertEqual(self.outline.to_dict(), before)
+
     def test_opening_a_deep_selection_keeps_parent_child_steps(self):
         self.make_staircase(12)
         self.outline.selected_id = "7"

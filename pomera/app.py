@@ -1184,9 +1184,9 @@ class MainWindow(QMainWindow):
 
     def _update_fullscreen_ui(self):
         # Both modes keep the writing surface full-size. F3 reveals the tabs
-        # as an overlay; switching manuscripts must not cancel a held key.
+        # as an overlay; switching manuscripts must keep the tabs visible.
         peek = getattr(self, "tab_peek", None)
-        if peek is None or not peek.held:
+        if peek is None or not peek.active:
             self.tab_strip.hide()
         else:
             peek.place()
@@ -1861,7 +1861,7 @@ class MainWindow(QMainWindow):
                 "文字の編集中：\nEnter：次の文字　Tab：線でつながった文字\n"
                 "Shift+Enter：改行　Esc：配置操作に戻る\n\n"
                 "Ctrl / Command+Z：元に戻す　Ctrl / Command+0：全体表示\n"
-                "F3を押している間：原稿タブ表示、Tab／Shift+Tabで切替\n"
+                "F3：原稿タブの表示／非表示　表示中は←→で切替（Escでも閉じる）\n"
                 "F11：執筆だけの全画面／通常表示\n"
                 "メニューキー／Shift+F10：操作メニュー（矢印・Enter、Escで閉じる）\n"
                 "マウスでも操作できます。右ドラッグで移動、左ドラッグで接続。\n"
@@ -1887,4 +1887,4 @@ class MainWindow(QMainWindow):
                          "Tab単独：離したときに子項目へ\n"
                          "Shift+←→：文字選択（Shift+↑↓は画面送り）\n"
                          "Alt+←→：画面全体の左右移動\n\n")
-        QMessageBox.information(self, "キーボードで使う", vertical_keys + f"Enter：子項目を追加・カーソル以降を子へ移す\n文頭でEnterのあとBackspace：空の親へ本文を戻す\nTab / Shift+Tab：子にする / 一段上の階層へ戻す\n{root_move}：最上位の階層へ移す\n{move}+↑↓：子孫ごと上下へ移動\n{cmd}+↑↓：折りたたみ / 展開\n{zoom}+. / ,：ズーム / 親へ戻る\nShift+Enter：ノートを書く（Escで本文へ）\n{cmd}+Enter：完了の切り替え\n{cmd}+Shift+Backspace：枝を削除\n{cmd}+Z / Shift+Z：元に戻す / やり直す\n{cmd}+S：保存（Newは名前を指定、以後は上書き）\n{cmd}+Shift+S：名前をつけて保存 → 空の原稿\n{cmd}+Shift+W：文章の折り返しを切り替え\n{cmd}+O：原稿をタブで開く\n{cmd}+N：新しいタブ　{cmd}+W：タブを閉じる\nF3を押している間：原稿タブ表示、Tab / Shift+Tabで切替\nCtrl+Tab / Ctrl+Shift+Tab：タブ切替　 F11：全画面\nメニューキー／Shift+F10：操作メニュー（矢印・Enter、Escで閉じる）\n\n丸い点：ズーム　三角：折りたたみ\n折り返しオン：横書きは右端、縦書きは下端で次の行・列へ。\n折り返しオフ：長い行はスクロールして読めます。\n\n日本語の変換中は、変換操作を優先します。")
+        QMessageBox.information(self, "キーボードで使う", vertical_keys + f"Enter：子項目を追加・カーソル以降を子へ移す\n文頭でEnterのあとBackspace：空の親へ本文を戻す\nTab / Shift+Tab：子にする / 一段上の階層へ戻す\n{root_move}：最上位の階層へ移す\n{move}+↑↓：子孫ごと上下へ移動\n{cmd}+↑↓：折りたたみ / 展開\n{zoom}+. / ,：ズーム / 親へ戻る\nShift+Enter：ノートを書く（Escで本文へ）\n{cmd}+Enter：完了の切り替え\n{cmd}+Shift+Backspace：枝を削除\n{cmd}+Z / Shift+Z：元に戻す / やり直す\n{cmd}+S：保存（Newは名前を指定、以後は上書き）\n{cmd}+Shift+S：名前をつけて保存 → 空の原稿\n{cmd}+Shift+W：文章の折り返しを切り替え\n{cmd}+O：原稿をタブで開く\n{cmd}+N：新しいタブ　{cmd}+W：タブを閉じる\nF3：原稿タブの表示／非表示　表示中は←→で切替（Escでも閉じる）\nCtrl+Tab / Ctrl+Shift+Tab：タブ切替　 F11：全画面\nメニューキー／Shift+F10：操作メニュー（矢印・Enter、Escで閉じる）\n\n丸い点：ズーム　三角：折りたたみ\n折り返しオン：横書きは右端、縦書きは下端で次の行・列へ。\n折り返しオフ：長い行はスクロールして読めます。\n\n日本語の変換中は、変換操作を優先します。")

@@ -11,7 +11,7 @@ class TabPeekController(QObject):
         self.strip = window.tab_strip
         self.shell = window.centralWidget()
         self.application = QApplication.instance()
-        self.held = False
+        self.active = False
         self._closed = False
         self.strip.hide()
         self.application.installEventFilter(self)
@@ -19,17 +19,17 @@ class TabPeekController(QObject):
     def place(self):
         height = min(self.shell.height(), self.strip.sizeHint().height())
         self.strip.setGeometry(0, 0, self.shell.width(), max(0, height))
-        if self.held:
+        if self.active:
             self.strip.raise_()
 
     def reveal(self):
-        self.held = True
+        self.active = True
         self.place()
         self.strip.show()
         self.strip.raise_()
 
     def cancel(self):
-        self.held = False
+        self.active = False
         self.strip.hide()
 
     def eventFilter(self, watched, event):
@@ -43,13 +43,6 @@ class TabPeekController(QObject):
             self.place()
         elif watched is self.strip and kind in (QEvent.LayoutRequest, QEvent.StyleChange):
             self.place()
-        # Clear the hold before checking focus: a dialog or a different editor
-        # can receive the release after a tab switch or another command.
-        if kind == QEvent.KeyRelease and event.key() == self.key and self.held:
-            if not event.isAutoRepeat():
-                self.cancel()
-            event.accept()
-            return True
         if (kind == QEvent.Show and isinstance(watched, QWidget) and watched.isWindow()
                 and watched is not self.window and watched.windowType() != Qt.ToolTip):
             self.cancel()
@@ -69,12 +62,22 @@ class TabPeekController(QObject):
         if self.window.view.composing:
             self.cancel()
             return False
-        if event.key() == self.key and (self.held or event.modifiers() == Qt.NoModifier):
+        if event.key() == self.key and event.modifiers() == Qt.NoModifier:
             if kind == QEvent.KeyPress and not event.isAutoRepeat():
-                self.reveal()
+                self.cancel() if self.active else self.reveal()
             event.accept()
             return True
-        if self.held and event.key() in (Qt.Key_Tab, Qt.Key_Backtab) and event.modifiers() in (Qt.NoModifier, Qt.ShiftModifier):
+        if self.active and event.key() in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Escape) and event.modifiers() == Qt.NoModifier:
+            if kind == QEvent.KeyPress:
+                if event.key() == Qt.Key_Escape:
+                    self.cancel()
+                else:
+                    step = -1 if event.key() == Qt.Key_Left else 1
+                    index = max(0, min(self.window.tabs.count() - 1, self.window._active_index + step))
+                    self.window.tabs.setCurrentIndex(index)
+            event.accept()
+            return True
+        if self.active and event.key() in (Qt.Key_Tab, Qt.Key_Backtab) and event.modifiers() in (Qt.NoModifier, Qt.ShiftModifier):
             if kind == QEvent.KeyPress:
                 step = -1 if event.key() == Qt.Key_Backtab or event.modifiers() & Qt.ShiftModifier else 1
                 self.window.tabs.setCurrentIndex((self.window._active_index + step) % self.window.tabs.count())

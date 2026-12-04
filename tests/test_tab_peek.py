@@ -1,4 +1,4 @@
-"""Held-key document tabs must not relayout or edit the manuscript."""
+"""Toggleable document tabs must not relayout or edit the manuscript."""
 import os
 from pathlib import Path
 import tempfile
@@ -67,9 +67,12 @@ class TabPeekTests(unittest.TestCase):
     def release(self):
         QTest.keyRelease(self.editor, Qt.Key_F3)
 
+    def toggle(self):
+        QTest.keyClick(self.editor, Qt.Key_F3)
+
     def assert_hidden(self):
         self.assertFalse(self.window.tab_strip.isVisible())
-        self.assertFalse(self.window.tab_peek.held)
+        self.assertFalse(self.window.tab_peek.active)
 
     def snapshot(self):
         view, editor = self.window.view, self.editor
@@ -102,12 +105,15 @@ class TabPeekTests(unittest.TestCase):
                             self.app.processEvents()
                             self.assertEqual(self.snapshot(), before)
                             self.release()
+                            self.assertTrue(self.window.tab_strip.isVisible())
+                            self.assertEqual(self.snapshot(), before)
+                            self.toggle()
                             self.assert_hidden()
                             self.app.processEvents()
                             self.assertEqual(self.snapshot(), before)
                             self.assertEqual(self.window.outline.to_dict(), document)
 
-    def test_switch_while_held_then_release_in_new_editor(self):
+    def test_tab_shortcuts_keep_visible_until_f3_in_new_editor(self):
         self.window.new_document()
         self.window.view.title_edit.insert("別の原稿")
         self.window.save()
@@ -115,7 +121,7 @@ class TabPeekTests(unittest.TestCase):
         self.app.processEvents()
         before = [state.outline.to_dict() for state in self.window._tab_states]
         old_editor = self.editor
-        self.press()
+        self.toggle()
         QTest.keyClick(old_editor, Qt.Key_Tab)
         self.app.processEvents()
         self.assertEqual(self.window._active_index, 1)
@@ -126,12 +132,90 @@ class TabPeekTests(unittest.TestCase):
         self.assertTrue(self.window.tab_strip.isVisible())
         QTest.keyClick(self.editor, Qt.Key_Tab)
         self.assertEqual(self.window._active_index, 1)
-        self.release()
+        self.toggle()
         self.assert_hidden()
         self.assertEqual([state.outline.to_dict() for state in self.window._tab_states], before)
         self.assertFalse(self.window.view._tab_held)
         QTest.keyClick(self.editor, Qt.Key_Tab, Qt.ControlModifier)
         self.assertEqual(self.window._active_index, 0)
+        self.assert_hidden()
+
+    def test_plain_arrows_switch_tabs_without_moving_text_carets(self):
+        for mode in ("horizontal", "vertical"):
+            self.window.set_writing_mode(mode)
+            self.window.view.begin_edit(self.first, "note", cursor=40)
+            self.editor.setSelection(40, 3)
+            self.app.processEvents()
+            first_cursor = self.editor.textCursor()
+            first_selection = (first_cursor.position(), first_cursor.anchor())
+            first_scroll = dict(self.window.view._item_scroll)
+            if self.window.tabs.count() == 1:
+                self.window.new_document()
+                self.window.view.title_edit.insert("別の文章も保持する")
+                self.window.save()
+            else:
+                self.window.tabs.setCurrentIndex(1)
+            self.window.set_writing_mode(mode)
+            self.window.view.title_edit.setCursorPosition(5)
+            self.window.save()
+            self.window.tabs.setCurrentIndex(0)
+            before = [state.outline.to_dict() for state in self.window._tab_states]
+            self.toggle()
+            QTest.keyClick(self.editor, Qt.Key_Left)  # Clamp at the first tab.
+            self.assertEqual(self.window._active_index, 0)
+            self.assertTrue(self.window.tab_strip.isVisible())
+            QTest.keyClick(self.editor, Qt.Key_Right)
+            self.assertEqual(self.window._active_index, 1)
+            self.assertEqual(self.editor.cursorPosition(), 5)
+            QTest.keyClick(self.editor, Qt.Key_Right)  # Clamp at the last tab.
+            self.assertEqual(self.window._active_index, 1)
+            self.assertEqual(self.editor.cursorPosition(), 5)
+            QTest.keyClick(self.editor, Qt.Key_Left)
+            self.assertEqual(self.window._active_index, 0)
+            cursor = self.editor.textCursor()
+            self.assertEqual((cursor.position(), cursor.anchor()), first_selection)
+            self.assertEqual(self.window.view._item_scroll, first_scroll)
+            self.assertTrue(self.window.tab_strip.isVisible())
+            self.assertEqual([state.outline.to_dict() for state in self.window._tab_states], before)
+            self.toggle()
+            self.assert_hidden()
+
+    def test_single_tab_arrows_are_consumed_and_editing_returns_after_close(self):
+        self.window.view.begin_edit(self.first, cursor=10)
+        before = self.snapshot()
+        document = self.window.outline.to_dict()
+        self.toggle()
+        for key in (Qt.Key_Left, Qt.Key_Right):
+            QTest.keyClick(self.editor, key)
+            self.assertEqual(self.window._active_index, 0)
+            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(self.window.outline.to_dict(), document)
+        self.toggle()
+        self.assert_hidden()
+        QTest.keyClick(self.editor, Qt.Key_Left)
+        self.assertEqual(self.editor.cursorPosition(), 9)
+        self.toggle()
+        QTest.keyClick(self.editor, Qt.Key_Escape)
+        self.assert_hidden()
+        QTest.keyClick(self.editor, Qt.Key_Right)
+        self.assertEqual(self.editor.cursorPosition(), 10)
+
+    def test_canvas_arrows_switch_manuscripts_without_moving_canvas_selection(self):
+        self.window.new_document(kind="thinkdraw")
+        view = self.window.view
+        node = self.window.outline.create_text("そのままの配置", 100, 90)
+        view.rebuild()
+        view._select_keyboard(node)
+        before = self.window.outline.to_dict()
+        QTest.keyClick(view, Qt.Key_F3)
+        self.assertTrue(self.window.tab_strip.isVisible())
+        QTest.keyClick(view, Qt.Key_Left)
+        self.assertEqual(self.window._active_index, 0)
+        QTest.keyClick(self.editor, Qt.Key_Right)
+        self.assertEqual(self.window._active_index, 1)
+        self.assertEqual(self.window.outline.to_dict(), before)
+        self.assertEqual(view.selection, {node})
+        QTest.keyClick(view, Qt.Key_F3)
         self.assert_hidden()
 
     def test_auto_repeat_does_not_hide_or_reopen_cancelled_overlay(self):
@@ -148,22 +232,16 @@ class TabPeekTests(unittest.TestCase):
         self.assertTrue(self.window.tab_strip.isVisible())
         self.release()
 
-    def test_modal_and_foreign_target_release_clear_held_state(self):
+    def test_modal_closes_tabs_and_its_f3_does_not_reopen_them(self):
         dialog = QDialog(self.window)
         try:
-            self.press()
-            with patch.object(QApplication, "activeModalWidget", return_value=dialog):
-                QTest.keyRelease(dialog, Qt.Key_F3)
-                self.assert_hidden()
-                self.press()
-                self.assert_hidden()
-            self.press()
+            self.toggle()
             self.assertTrue(self.window.tab_strip.isVisible())
             dialog.setModal(True)
             dialog.show()
             self.app.processEvents()
             self.assert_hidden()
-            QTest.keyPress(dialog, Qt.Key_F3)
+            QTest.keyClick(dialog, Qt.Key_F3)
             self.assert_hidden()
         finally:
             dialog.close()
@@ -229,10 +307,13 @@ class TabPeekTests(unittest.TestCase):
         self.assertIs(self.app.focusWidget(), self.editor)
         geometry = self.window.stack.geometry()
         self.release()
+        self.assertTrue(self.window.tab_strip.isVisible())
+        self.toggle()
+        self.assert_hidden()
         self.app.processEvents()
         self.assertEqual(self.window.stack.geometry(), geometry)
 
-    def test_tab_tooltip_does_not_cancel_the_hold(self):
+    def test_tab_tooltip_does_not_hide_tabs(self):
         self.press()
         try:
             QToolTip.showText(self.window.tabs.mapToGlobal(QPoint(10, 10)),
@@ -241,6 +322,8 @@ class TabPeekTests(unittest.TestCase):
             self.assertTrue(QToolTip.isVisible())
             self.assertTrue(self.window.tab_strip.isVisible())
             self.release()
+            self.assertTrue(self.window.tab_strip.isVisible())
+            self.toggle()
             self.assert_hidden()
         finally:
             QToolTip.hideText()

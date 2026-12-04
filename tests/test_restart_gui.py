@@ -140,6 +140,33 @@ class RestartGuiTests(unittest.TestCase):
         self.assertFalse(self.window.relaunch_request["update"])
         self.assertFalse(self.window.relaunch_request["fullscreen"])
 
+    def test_cover_is_ready_after_all_saves_but_before_editor_closes(self):
+        states = self.dirty_two_tabs()
+        called = []
+        def prepare():
+            self.assertTrue(self.window.isVisible())
+            self.assertIsNotNone(self.window.workspace.lock)
+            self.assertEqual([self.outline_text(state.store.load()) for state in states],
+                             ["保存済みファイルの未保存編集", "New タブの未保存編集"])
+            called.append(True)
+        self.window.prepare_relaunch = prepare
+        self.assertTrue(self.window.restart_application())
+        self.assertEqual(called, [True])
+        self.assertIsNone(self.window.workspace.lock)
+
+    def test_failed_cover_keeps_saved_editor_open_and_usable(self):
+        self.window.view.title_edit.insert("保存してから起動画面を用意")
+        self.window.timer.stop()
+        def fail():
+            raise OSError("起動画面を表示できません")
+        self.window.prepare_relaunch = fail
+        self.assertFalse(self.window.restart_application())
+        self.assert_restart_aborted()
+        self.assertEqual(self.outline_text(self.window.store.load()), "保存してから起動画面を用意")
+        self.window.view.title_edit.insert("さらに編集")
+        self.assertTrue(self.window.dirty)
+        self.errors.assert_called_once()
+
     def test_candidate_theme_saves_all_tabs_before_requesting_ibus_restart(self):
         states = self.dirty_two_tabs()
         with patch("pomera.ime_theme.CandidateTheme") as backend:

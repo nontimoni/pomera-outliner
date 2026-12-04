@@ -276,6 +276,8 @@ class Setup:
         # Disabling also works if Xfce/startx has since been removed.
         if sys.platform != 'linux' or os.geteuid() == 0:
             raise SetupError('Linux の通常ユーザーで、sudo を付けず実行してください。')
+        if (self.home / '.local/state/pomera-outliner-quiet-boot/active.json').exists():
+            raise SetupError('先に Linux メニューの「起動時の黒画面を解除」を実行してください。')
         with self.lock():
             record = self.read_record()
             if not record:

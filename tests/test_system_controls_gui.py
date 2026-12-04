@@ -1,5 +1,6 @@
 """Linux controls stay in the menu, preserve drafts and never touch this host."""
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -133,6 +134,23 @@ class SystemControlsGuiTests(unittest.TestCase):
         self.assertFalse(self.window.isMinimized())
         self.assertEqual(self.desktop.calls, [("release",), ("set_active", True)])
         self.warning.assert_called_once()
+
+    def test_quiet_boot_menu_uses_current_workspace_without_closing_editor(self):
+        workspace = self.window.workspace
+        lock = workspace.lock
+        self.window.view.title_edit.insert("設定前の原稿")
+        self.window.timer.stop()
+        self.assertTrue(self.window.configure_quiet_boot("enable"))
+        executable, arguments, directory = self.launch.call_args.args
+        self.assertEqual(executable, "/usr/bin/xfce4-terminal")
+        self.assertEqual(arguments, ["--disable-server", "--hold", "--execute", sys.executable,
+                                    "-m", "pomera.quiet_boot", "enable", "--state-dir",
+                                    str(self.window.workspace.directory.resolve())])
+        self.assertTrue((Path(directory) / "pomera/quiet_boot.py").is_file())
+        self.assertIs(self.window.workspace, workspace)
+        self.assertIs(self.window.workspace.lock, lock)
+        self.assertTrue(self.window.isVisible())
+        self.assertIn("設定前の原稿", self.store.load().nodes[self.window.outline.selected_id].text)
 
     def test_desktop_escape_does_not_close_tabs_or_start_terminal(self):
         self.window.new_document()

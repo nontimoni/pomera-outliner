@@ -1,7 +1,7 @@
 """Standalone update/restart window, executed after the editor releases its locks.
 
-This file deliberately imports no other Pomera modules. The updater may replace
-those files while this small, already-loaded program remains on screen.
+Only the standalone startup screen is imported, before any update begins.
+Both modules are already loaded while the updater replaces application files.
 """
 import argparse
 import codecs
@@ -9,12 +9,16 @@ import os
 from pathlib import Path
 import sys
 
-from PyQt5.QtCore import QProcess, QTimer, Qt
+from PyQt5.QtCore import QEventLoop, QProcess, QTimer, Qt
 from PyQt5.QtGui import QColor, QPalette
 from PyQt5.QtWidgets import (
     QApplication, QDialog, QHBoxLayout, QLabel, QPlainTextEdit, QProgressBar,
     QPushButton, QVBoxLayout,
 )
+if __package__:
+    from .startup import exec_with_cover, finish_cover, set_cover_message, start_cover
+else:
+    from startup import exec_with_cover, finish_cover, set_cover_message, start_cover
 
 
 LOG_LIMIT = 12000
@@ -65,30 +69,40 @@ class RelaunchDialog(QDialog):
         self.setWindowTitle("Pomera Outliner")
         self.setObjectName("relaunchWindow")
         self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
+        self.setWindowFlag(Qt.FramelessWindowHint, True)
+        self.setCursor(Qt.BlankCursor)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 22, 24, 22)
         layout.setSpacing(14)
-        self.heading = QLabel("日本語入力に配色を反映しています…" if refresh_ime else
-                              "更新しています…" if update else "アプリを再起動しています…")
+        layout.addStretch(1)
+        self.heading = QLabel("日本語入力を反映中…" if refresh_ime else
+                              "更新中…" if update else "再起動中…")
         self.heading.setObjectName("relaunchHeading")
+        self.heading.setAlignment(Qt.AlignCenter)
         layout.addWidget(self.heading)
         self.description = QLabel("原稿は保存しました。日本語入力を再起動してから、同じ原稿を開き直します。" if refresh_ime else
                                   "原稿は保存しました。更新が終わると自動で開き直します。"
                                   if update else "保存した原稿を開き直します。")
         self.description.setWordWrap(True)
         self.description.setTextFormat(Qt.PlainText)
+        self.description.hide()
         layout.addWidget(self.description)
         self.progress = QProgressBar()
         self.progress.setRange(0, 0)
         self.progress.setTextVisible(False)
+        self.progress.hide()
         layout.addWidget(self.progress)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setAccessibleName("更新の詳細")
         self.log.setMinimumHeight(100)
         self.log.setMaximumHeight(180)
-        self.log.setVisible(update or refresh_ime)
+        self.log.hide()
         layout.addWidget(self.log)
+        self.hint = QLabel("Enter: 開き直す　Esc: 閉じる　F2: 詳細")
+        self.hint.setAlignment(Qt.AlignCenter)
+        self.hint.hide()
+        layout.addWidget(self.hint)
         buttons = QHBoxLayout()
         buttons.addStretch(1)
         self.close_button = QPushButton("閉じる")
@@ -99,6 +113,7 @@ class RelaunchDialog(QDialog):
         self.restart_button.setDefault(True)
         buttons.addWidget(self.restart_button)
         layout.addLayout(buttons)
+        layout.addStretch(1)
         self.close_button.hide()
         self.restart_button.hide()
         self.process = QProcess(self)
@@ -108,10 +123,10 @@ class RelaunchDialog(QDialog):
         self.process.errorOccurred.connect(self.process_error)
         self.process.finished.connect(self.process_finished)
         self.apply_theme(theme)
-        self.resize(560, 330 if update or refresh_ime else 170)
+        self.resize(1000, 640)
 
     def apply_theme(self, theme):
-        background, active, border, selected = THEMES.get(theme, THEMES["dark"])
+        background, active, border, selected = THEMES["black"]
         palette = QPalette()
         for role, color in ((QPalette.Window, background), (QPalette.Base, active),
                             (QPalette.Button, active), (QPalette.WindowText, "#ffffff"),
@@ -134,6 +149,7 @@ class RelaunchDialog(QDialog):
         if self.started:
             return
         self.started = True
+        set_cover_message(self.heading.text())
         if self.refresh_ime:
             helper = self.app_dir / "pomera/ime_theme.py"
             if not helper.is_file():
@@ -184,10 +200,21 @@ class RelaunchDialog(QDialog):
         self.heading.setText("日本語入力に反映できませんでした" if self.refresh_ime else "更新できませんでした")
         self.description.setText("保存した原稿を開き直せます。\n" + message)
         self.progress.hide()
-        self.log.show()
+        self.show_recovery()
+
+    def show_recovery(self):
+        self.setCursor(Qt.ArrowCursor)
+        self.description.show()
+        self.hint.show()
         self.close_button.show()
         self.restart_button.show()
         self.restart_button.setFocus()
+        self.showFullScreen() if self.fullscreen else self.show()
+        QApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
+        QApplication.sync()
+        finish_cover()
+        self.raise_()
+        self.activateWindow()
 
     def restart_app(self):
         # A button is never available while the updater is replacing files.
@@ -196,22 +223,33 @@ class RelaunchDialog(QDialog):
         self.busy = True
         self.close_button.hide()
         self.restart_button.hide()
+        self.description.hide()
+        self.log.hide()
+        self.hint.hide()
+        self.heading.setText("起動中…")
+        self.setCursor(Qt.BlankCursor)
         command = build_app_command(self.app_dir, self.state_dir, self.fullscreen)
         try:
+            start_cover(self.fullscreen, "起動中…")
             os.chdir(self.app_dir)
-            os.execv(command[0], command)
+            exec_with_cover(command)
         except OSError as error:
             self.busy = False
             self.heading.setText("アプリを再起動できません")
-            self.description.setText("原稿は保存されています。下の詳細を確認し、再試行できます。")
+            self.description.setText("原稿は保存されています。F2で詳細を確認し、再試行できます。")
             self.append_output("\n再起動エラー: " + str(error) + "\n起動スクリプト: "
                                + str(self.app_dir / "launch.sh") + "\n原稿の保存領域: " + str(self.state_dir))
-            self.log.show()
             self.progress.hide()
-            self.close_button.show()
             self.restart_button.setText("再試行")
-            self.restart_button.show()
-            self.restart_button.setFocus()
+            self.hint.setText("Enter: 再試行　Esc: 閉じる　F2: 詳細")
+            self.show_recovery()
+
+    def keyPressEvent(self, event):
+        if not self.busy and event.key() == Qt.Key_F2:
+            self.log.setVisible(not self.log.isVisible())
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def reject(self):
         if not self.busy:
@@ -233,7 +271,7 @@ def main(argv=None):
     application = QApplication(sys.argv[:1])
     application.setApplicationName("Pomera Outliner")
     dialog = RelaunchDialog(args.app_dir, args.state_dir, args.fullscreen, args.theme, args.update, args.refresh_ime)
-    dialog.show()
+    dialog.showFullScreen() if args.fullscreen else dialog.show()
     QTimer.singleShot(0, dialog.start)
     return application.exec_()
 

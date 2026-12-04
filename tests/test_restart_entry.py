@@ -2,6 +2,8 @@
 import argparse
 import fcntl
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -121,6 +123,46 @@ class RestartEntryTests(unittest.TestCase):
             result = entry.run_window(self.args, self.application)
         self.assertEqual(result, self.request)
         self.assertEqual(calls, ["unlock", "delete", "deferred-delete"])
+
+    def test_visible_startup_tool_cannot_block_real_event_loop_update_handoff(self):
+        # A remaining Qt.Tool permits lastWindowClosed but prevents the event
+        # loop from quitting. Exercise the real loop in a fresh process.
+        script = r'''
+import argparse
+from types import SimpleNamespace
+from unittest.mock import patch
+from PyQt5.QtCore import QTimer
+from PyQt5.QtWidgets import QApplication, QWidget
+from pomera import __main__ as entry
+from pomera.startup import StartupScreen
+app = QApplication([])
+seen = []
+class StillCovered(StartupScreen):
+    def finish_when_ready(self, window):
+        pass
+class Editor(QWidget):
+    def __init__(self, *args, **kwargs):
+        super().__init__()
+        self.relaunch_request = {'state_dir': '.', 'fullscreen': False, 'theme': 'black', 'update': True}
+        QTimer.singleShot(50, self.close)
+workspace = SimpleNamespace(active_index=0, sessions=[SimpleNamespace(store=object())],
+                            outlines=[object()], close=lambda: seen.append('unlock'))
+def watchdog():
+    seen.append('stuck')
+    app.exit(7)
+QTimer.singleShot(500, watchdog)
+with patch('pomera.startup.StartupScreen', StillCovered), \
+        patch('pomera.session.WorkspaceSession.restore', return_value=workspace), \
+        patch('pomera.app.MainWindow', Editor):
+    result = entry.run_window(argparse.Namespace(file=None, state_dir=None, fullscreen=False), app)
+assert 'stuck' not in seen, seen
+assert result['update'] is True and seen == ['unlock'], (result, seen)
+print('update handoff returned after closing the editor')
+'''
+        result = subprocess.run([sys.executable, "-c", script], capture_output=True,
+                                text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("update handoff returned", result.stdout)
 
 
 if __name__ == "__main__":

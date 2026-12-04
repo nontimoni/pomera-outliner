@@ -336,8 +336,10 @@ def main(argv=None):
             ensure_app_closed(app_dir, args.state_dir)
             print("更新ファイルをダウンロードしています…", flush=True)
             data = read_remote(f"https://codeload.github.com/{REPOSITORY}/zip/{commit}")
+            print("更新ファイルを検証しています…", flush=True)
             files = validate_archive(data, commit)
             ensure_app_closed(app_dir, args.state_dir)
+            print("更新を適用しています…", flush=True)
             backup = apply_update(app_dir, files, commit)
         print("更新完了: Pomera Outliner " + version_from_source(files["pomera/__init__.py"]))
         if backup:

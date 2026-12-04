@@ -68,6 +68,9 @@ def run_application(args, app, app_directory):
 def run_window(args, app):
     from .startup import StartupScreen, phase_message, set_cover_message, start_cover
     screen = StartupScreen(args.fullscreen)
+    # A visible top-level Tool can keep Qt's event loop alive after the last
+    # editor closes, preventing run_application from ever executing the helper.
+    app.lastWindowClosed.connect(screen.dismiss)
     screen.present()
     set_cover_message("起動中…")
     workspace = window = None
@@ -91,6 +94,7 @@ def run_window(args, app):
         screen.fail("アプリを起動できません", str(error))
         return 1
     finally:
+        app.lastWindowClosed.disconnect(screen.dismiss)
         screen.dismiss()
         if workspace is not None:
             workspace.close()

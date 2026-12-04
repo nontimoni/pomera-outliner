@@ -197,6 +197,53 @@ class RelaunchTests(unittest.TestCase):
         self.execv.assert_not_called()
         self.assertTrue(dialog.busy)
 
+    def test_busy_update_shows_live_phase_and_f2_details_without_interrupting(self):
+        (self.app_dir / "update.py").write_text(
+            "import pathlib,time\n"
+            "print('更新ファイルをダウンロードしています…', flush=True)\n"
+            "deadline=time.monotonic()+2\n"
+            "while not pathlib.Path('release').exists() and time.monotonic()<deadline: time.sleep(.01)\n")
+        dialog = self.dialog()
+        with patch.object(dialog, "restart_app") as restart:
+            dialog.start()
+            deadline = time.monotonic() + 1
+            while "ダウンロード" not in dialog.log_text and time.monotonic() < deadline:
+                QTest.qWait(10)
+            self.assertEqual(dialog.heading.text(), "ダウンロード中…")
+            self.assertTrue(dialog.busy)
+            self.assertEqual(dialog.process.state(), QProcess.Running)
+            QTest.keyClick(dialog, Qt.Key_F2)
+            self.assertTrue(dialog.log.isVisible())
+            self.assertIn("ダウンロード", dialog.log.toPlainText())
+            dialog.show_busy_hint()
+            self.assertIn("F2", dialog.hint.text())
+            self.assertNotIn("Esc", dialog.hint.text())
+            QTest.keyClick(dialog, Qt.Key_Escape)
+            self.assertTrue(dialog.isVisible())
+            self.assertEqual(dialog.process.state(), QProcess.Running)
+            (self.app_dir / "release").touch()
+            self.wait_until_finished(dialog)
+        restart.assert_called_once_with()
+
+    def test_update_dialog_releases_old_cover_before_starting_child(self):
+        self.fake_updater()
+        dialog = self.dialog()
+        steps = []
+        with patch.object(dialog, "grab", side_effect=lambda: steps.append("ready")), \
+                patch("pomera.relaunch.finish_cover", side_effect=lambda: steps.append("uncover")), \
+                patch.object(dialog.process, "start", side_effect=lambda *args: steps.append("updater")):
+            dialog.start()
+        self.assertEqual(steps, ["ready", "uncover", "updater"])
+
+    def test_failed_update_restores_recovery_hint_after_slow_status(self):
+        dialog = self.dialog()
+        dialog.show_busy_hint()
+        self.assertNotIn("Esc", dialog.hint.text())
+        dialog.update_failed("ネットワークに接続できません")
+        self.assertIn("Esc", dialog.hint.text())
+        self.assertIn("Enter", dialog.hint.text())
+        self.assertFalse(dialog.slow_timer.isActive())
+
     def test_output_bounds_and_incremental_utf8_preserve_troubleshooting_tail(self):
         dialog = self.dialog()
         encoded = "日本語".encode("utf-8")

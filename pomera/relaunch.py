@@ -122,6 +122,9 @@ class RelaunchDialog(QDialog):
         self.process.readyReadStandardOutput.connect(self.read_output)
         self.process.errorOccurred.connect(self.process_error)
         self.process.finished.connect(self.process_finished)
+        self.slow_timer = QTimer(self)
+        self.slow_timer.setSingleShot(True)
+        self.slow_timer.timeout.connect(self.show_busy_hint)
         self.apply_theme(theme)
         self.resize(1000, 640)
 
@@ -150,6 +153,14 @@ class RelaunchDialog(QDialog):
             return
         self.started = True
         set_cover_message(self.heading.text())
+        # This dialog now owns the black screen. Release the separate cover
+        # so it cannot hide live progress, errors, or the F2 diagnostics key.
+        self.grab()
+        finish_cover()
+        self.raise_()
+        self.activateWindow()
+        if self.update or self.refresh_ime:
+            self.slow_timer.start(10000)
         if self.refresh_ime:
             helper = self.app_dir / "pomera/ime_theme.py"
             if not helper.is_file():
@@ -174,6 +185,20 @@ class RelaunchDialog(QDialog):
 
     def read_output(self):
         self.append_output(self.decoder.decode(bytes(self.process.readAllStandardOutput())))
+        if self.busy and self.update and not self.update_finished:
+            phases = (("GitHubの更新版を確認しています", "更新を確認中…"),
+                      ("更新ファイルをダウンロードしています", "ダウンロード中…"),
+                      ("更新ファイルを検証しています", "更新内容を確認中…"),
+                      ("更新を適用しています", "更新を適用中…"))
+            for prefix, message in reversed(phases):
+                if prefix in self.log_text:
+                    self.heading.setText(message)
+                    break
+
+    def show_busy_hint(self):
+        if self.busy and not self.update_finished:
+            self.hint.setText("F2: 詳細を表示／非表示（更新は続行）")
+            self.hint.show()
 
     def process_error(self, error):
         if error == QProcess.FailedToStart:
@@ -182,6 +207,7 @@ class RelaunchDialog(QDialog):
     def process_finished(self, exit_code, exit_status):
         if self.update_finished:
             return
+        self.slow_timer.stop()
         self.read_output()
         self.append_output(self.decoder.decode(b"", final=True))
         if exit_status == QProcess.NormalExit and exit_code == 0:
@@ -197,6 +223,8 @@ class RelaunchDialog(QDialog):
             return
         self.update_finished = True
         self.busy = False
+        self.slow_timer.stop()
+        self.hint.setText("Enter: 開き直す　Esc: 閉じる　F2: 詳細")
         self.heading.setText("日本語入力に反映できませんでした" if self.refresh_ime else "更新できませんでした")
         self.description.setText("保存した原稿を開き直せます。\n" + message)
         self.progress.hide()
@@ -245,7 +273,7 @@ class RelaunchDialog(QDialog):
             self.show_recovery()
 
     def keyPressEvent(self, event):
-        if not self.busy and event.key() == Qt.Key_F2:
+        if event.key() == Qt.Key_F2:
             self.log.setVisible(not self.log.isVisible())
             event.accept()
             return

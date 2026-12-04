@@ -3,7 +3,7 @@ import bisect
 import math
 
 from PyQt5.QtCore import QEvent, QPoint, QRect, QRectF, Qt, pyqtSignal
-from PyQt5.QtGui import QColor, QFont, QKeyEvent, QPainter, QPolygon, QTextCursor, QTextDocument, QTextOption
+from PyQt5.QtGui import QColor, QFont, QFontMetricsF, QKeyEvent, QPainter, QPolygon, QTextCursor, QTextDocument, QTextOption
 from PyQt5.QtWidgets import QPlainTextEdit
 
 from .app import OutlineView, python_position, utf16_position
@@ -139,6 +139,7 @@ class WrappedOutlineView(OutlineView):
         self._loaded_field = None
         self._tab_held = self._tab_used = False
         self._overflow_indicators = []
+        self._item_spacing = None
         super().__init__(window)
 
     def create_editors(self):
@@ -199,38 +200,72 @@ class WrappedOutlineView(OutlineView):
 
     def node_height(self, node_id):
         has_note = self.outline.nodes[node_id].note or (node_id == self.edit_id and self.edit_field == "note")
-        return self.field_height(node_id, "text") + (self.field_height(node_id, "note") + 8 if has_note else 0)
+        # Match a vertical item's one-column extent (column + padding + gap).
+        # Native line spacing *within* wrapped paragraphs stays unchanged.
+        font_key = self.font_body.toString()
+        if self._item_spacing is None or self._item_spacing[0] != font_key:
+            metrics = QFontMetricsF(self.font_body)
+            column = max(10, math.ceil(max(metrics.horizontalAdvance("あ"), metrics.height()) * 1.45))
+            self._item_spacing = (font_key, column + 8)
+        height = self.field_height(node_id, "text") + (self.field_height(node_id, "note") + 8 if has_note else 0)
+        return max(height, self._item_spacing[1]) + 28
+
+    def _measure_offsets(self):
+        self.widths = [self.node_width(node_id, depth) for node_id, depth in self.rows]
+        self.documents = {key: value for key, value in self.documents.items() if key[0] in self.row_lookup}
+        self._cursor_positions = {key: value for key, value in self._cursor_positions.items() if key[0] in self.outline.nodes}
+        self._item_scroll = {key: value for key, value in self._item_scroll.items() if key[0] in self.outline.nodes}
+        if self.edit_id in self.row_lookup:
+            width = self.field_width(self.rows[self.row_lookup[self.edit_id]][1])
+            self.title_edit.resize(width, self.title_edit.height())
+            self.note_edit.resize(width, self.note_edit.height())
+        self.offsets = [16]
+        for node_id, _ in self.rows:
+            self.offsets.append(self.offsets[-1] + self.node_height(node_id))
 
     def recalculate_offsets(self):
         if self._reflowing:
             return
         self._reflowing = True
         try:
-            self.widths = [self.node_width(node_id, depth) for node_id, depth in self.rows]
-            self.documents = {key: value for key, value in self.documents.items() if key[0] in self.row_lookup}
-            self._cursor_positions = {key: value for key, value in self._cursor_positions.items() if key[0] in self.outline.nodes}
-            self._item_scroll = {key: value for key, value in self._item_scroll.items() if key[0] in self.outline.nodes}
-            if self.edit_id in self.row_lookup:
-                width = self.field_width(self.rows[self.row_lookup[self.edit_id]][1])
-                self.title_edit.resize(width, self.title_edit.height())
-                self.note_edit.resize(width, self.note_edit.height())
-            super().recalculate_offsets()
+            self._measure_offsets()
+            self.update_scrollbars()
         finally:
             self._reflowing = False
 
-    def update_scrollbars(self):
+    def _update_scroll_ranges(self):
         self.verticalScrollBar().setPageStep(self.viewport().height())
         self.verticalScrollBar().setSingleStep(self.title_height)
-        # The last item may be deliberately brought to the top, one item at
-        # a time. This range never grows from pressing beyond the last item.
         self.verticalScrollBar().setRange(0, max(0, self.offsets[-1] + 16 - self.viewport().height(),
                                                 self.offsets[-2] - 16 if self.rows else 0))
         self.horizontalScrollBar().setPageStep(self.viewport().width())
         self.horizontalScrollBar().setSingleStep(self.indent)
         maximum = max(self.widths, default=0)
         self.horizontalScrollBar().setRange(0, max(0, maximum + 24 - self.viewport().width()))
-        self.position_editor()
-        self.viewport().update()
+
+    def update_scrollbars(self, damage=None):
+        previous = self._reflowing
+        self._reflowing = True
+        old_view = (self.horizontalScrollBar().value(), self.verticalScrollBar().value(), self.viewport().size())
+        try:
+            # The last item may be deliberately brought to the top, one item
+            # at a time. Pressing past the last item never expands this range.
+            self._update_scroll_ranges()
+            # Range clamps may emit scrollContentsBy synchronously. Apply only
+            # the final geometry, after both ranges have reached their bounds.
+            self.position_editor()
+        finally:
+            self._reflowing = previous
+        new_view = (self.horizontalScrollBar().value(), self.verticalScrollBar().value(), self.viewport().size())
+        if damage is None or old_view != new_view:
+            self.viewport().update()
+        else:
+            self.viewport().update(damage.intersected(self.viewport().rect()))
+
+    def scrollContentsBy(self, dx, dy):
+        if not self._reflowing:
+            self.position_editor()
+            self.viewport().update()
 
     def position_editor(self):
         if self.edit_id not in self.row_lookup:
@@ -393,10 +428,18 @@ class WrappedOutlineView(OutlineView):
         leader = max(0, bisect.bisect_right(self.offsets, bar.value() + 16) - 1)
         if leader >= self.row_lookup[self.edit_id]:
             return
-        self._stair_base_depth = self.rows[leader + 1][1]
-        self.recalculate_offsets()
-        bar.setValue(self.offsets[leader + 1] - 16)
-        self.update_overflow_indicators()
+        previous = self._reflowing
+        self._reflowing = True
+        try:
+            self._stair_base_depth = self.rows[leader + 1][1]
+            self._measure_offsets()
+            self._update_scroll_ranges()
+            bar.setValue(self.offsets[leader + 1] - 16)
+            self.horizontalScrollBar().setValue(0)
+            self.position_editor()
+        finally:
+            self._reflowing = previous
+        self.viewport().update()
 
     def update_overflow_indicators(self, *_):
         if not self.rows or self.loading:
@@ -405,7 +448,8 @@ class WrappedOutlineView(OutlineView):
         viewport = self.viewport().rect()
         sy = self.verticalScrollBar().value()
         hints = []
-        start = max(0, bisect.bisect_right(self.offsets, sy) - 1)
+        # The 16px leading margin is not another partially visible item.
+        start = max(0, bisect.bisect_right(self.offsets, sy + 16) - 1)
         for row in range(start, len(self.rows)):
             node_id, depth = self.rows[row]
             y = self.offsets[row] - sy + 4
@@ -463,7 +507,12 @@ class WrappedOutlineView(OutlineView):
             if delta:
                 for index in range(row + 1, len(self.offsets)):
                     self.offsets[index] += delta
-            self.update_scrollbars()
+            top = self.offsets[row] - self.verticalScrollBar().value()
+            # Unchanged row heights leave other items stationary. A wrap or
+            # newline changes the positions below this row, but not above it.
+            height = self.viewport().height() - top if delta else old_height
+            damage = QRect(0, top, self.viewport().width(), height)
+            self.update_scrollbars(damage)
         finally:
             self._reflowing = False
         self.ensure_caret()
@@ -476,15 +525,16 @@ class WrappedOutlineView(OutlineView):
     def paintEvent(self, event):
         colors = self.window.colors
         painter = QPainter(self.viewport())
+        painter.setClipRect(event.rect())
         painter.fillRect(event.rect(), QColor(colors["background"]))
         sy, sx = self.verticalScrollBar().value(), self.horizontalScrollBar().value()
-        start = max(0, bisect.bisect_right(self.offsets, sy) - 1)
+        start = max(0, bisect.bisect_right(self.offsets, sy + max(16, event.rect().top())) - 1)
         for row in range(start, len(self.rows)):
             node_id, depth = self.rows[row]
             node = self.outline.nodes[node_id]
             depth = self.display_depth(depth)
             y, x = self.offsets[row] - sy, 48 + depth * self.indent - sx
-            if y > self.viewport().height():
+            if y > event.rect().bottom():
                 break
             active = node_id == self.edit_id
             if active:
@@ -527,6 +577,10 @@ class WrappedOutlineView(OutlineView):
 
     def mousePressEvent(self, event):
         row = bisect.bisect_right(self.offsets, event.y() + self.verticalScrollBar().value()) - 1
+        first = max(0, bisect.bisect_right(self.offsets, self.verticalScrollBar().value() + 16) - 1)
+        if row < first:
+            self.focus_editor()
+            return
         if event.button() == Qt.LeftButton and 0 <= row < len(self.rows):
             node_id, depth = self.rows[row]
             x = 48 + self.display_depth(depth) * self.indent - self.horizontalScrollBar().value()
@@ -543,7 +597,7 @@ class WrappedOutlineView(OutlineView):
                     QApplication.inputMethod().commit()
                     if self.composing:
                         return
-                field = "note" if event.y() - y >= self.field_height(node_id, "text") else "text"
+                field = "note" if self.outline.nodes[node_id].note and event.y() - y >= self.field_height(node_id, "text") else "text"
                 self.begin_edit(node_id, field)
                 editor = self.title_edit if field == "text" else self.note_edit
                 editor.setTextCursor(editor.cursorForPosition(event.pos() - editor.pos()))

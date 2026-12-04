@@ -22,6 +22,7 @@ from PyQt5.QtWidgets import (
 from .session import DocumentSession, WorkspaceSession, SaveAsTransitionError, default_save_name
 from .menu_key import BareMenuKey
 from .ime import ThemedLineEdit, ThemedPlainTextEdit
+from .battery import read_battery_status
 from .file_dialog import AppFileDialog as QFileDialog
 from . import __version__
 
@@ -1054,7 +1055,15 @@ class MainWindow(QMainWindow):
         self.command_menu.addAction("操作一覧", self.help)
         version_action = self.command_menu.addAction("Pomera Outliner " + __version__)
         version_action.setEnabled(False)
+        self.battery_action = self.command_menu.addAction("バッテリー残量：未取得")
+        self.battery_action.setEnabled(False)
+        # Read only when the menu opens; no polling or power helper process
+        # is needed while the user is writing.
+        self.command_menu.aboutToShow.connect(self.refresh_battery_status)
         self.command_menu.aboutToHide.connect(lambda: QTimer.singleShot(0, self._restore_menu_focus))
+
+    def refresh_battery_status(self):
+        self.battery_action.setText(read_battery_status().menu_text)
 
     def show_command_menu(self):
         if self.view.composing:

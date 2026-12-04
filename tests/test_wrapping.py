@@ -71,7 +71,10 @@ class WrappingTests(unittest.TestCase):
         self.window.set_wrap_lines(False)
         self.assertEqual(self.window.view.title_edit._layout().columns, 1)
         self.assertGreater(self.window.view.item_scroll_maximum(), 0)
-        self.assertEqual(self.window.view.verticalScrollBar().maximum(), 0)
+        # Unwrapped text/notes now contribute their hidden continuation to
+        # explicit whole-view scrolling, without automatically moving it.
+        self.assertGreater(self.window.view.verticalScrollBar().maximum(), 0)
+        self.assertEqual(self.window.view.verticalScrollBar().value(), 0)
 
     def test_horizontal_title_note_resize_and_native_caret_navigation(self):
         self.window.set_wrap_lines(True)

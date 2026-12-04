@@ -143,9 +143,18 @@ class VerticalOutlineView(OutlineView):
                 note_width, note_height = current.width, current.height
         has_note = self.outline.nodes[node_id].note or (node_id == self.edit_id and self.edit_field == "note")
         width = title_width + (note_width + 10 if has_note else 0) + ITEM_GAP
-        height = max(title_height, note_height) if has_note else title_height
+        # Whole-screen panning must include text below a fixed editing frame.
+        # Each field's saved local scroll has already consumed part of it.
+        height = max(0, title_height - self.item_scroll(node_id, "text"))
+        if has_note:
+            height = max(height, note_height - self.item_scroll(node_id, "note"))
         # The larger clickable empty field is not manuscript content.
-        return width, 48 + self.display_depth(depth) * self.indent + min(height, self.frame_height(depth))
+        return width, 48 + self.display_depth(depth) * self.indent + height
+
+    def _refresh_item_scroll_extent(self, node_id):
+        row = self.row_lookup[node_id]
+        self._row_bottoms[row] = self.row_extent(node_id, self.rows[row][1])[1]
+        self.set_vertical_pan_range(max(self._row_bottoms, default=0) + 24)
 
     def field_sizes(self, node_id):
         title = self.title_layouts[node_id]
@@ -156,7 +165,10 @@ class VerticalOutlineView(OutlineView):
                 title_width = max(title_width, self.title_edit.needed_width())
             else:
                 note_width = max(note_width, self.note_edit.needed_width())
-        height = self.frame_height(self.rows[self.row_lookup[node_id]][1])
+        # The frame's top moves with the whole page, but its lower clipping
+        # edge stays on screen so newly revealed continuation can be painted.
+        # Keep wrap_height/frame_height independent of this pan: no reflow.
+        height = self.frame_height(self.rows[self.row_lookup[node_id]][1]) + self.verticalScrollBar().value()
         return title_width, height, note_width, height
 
     def recalculate_offsets(self):
@@ -429,19 +441,28 @@ class VerticalOutlineView(OutlineView):
         if allow_rebase and (horizontal.value() != previous[0] or needs_room) and self._rebase_visible_staircase():
             self._scroll_to_caret(allow_rebase=False)
             return True
-        # Whole-view vertical movement is only needed to recover an off-screen
-        # frame after explicit panning. Long text scrolls within its own frame.
-        if field.top() < 0 or field.top() > self.viewport().height() - 40:
+        # A panned frame may begin above the screen while its caret is still
+        # visible. Recover only an actually hidden caret, not that frame top.
+        caret = editor.content_caret_rect()
+        scroll = self.item_scroll()
+        screen_top = field.top() + caret.top() - scroll
+        if field.top() > self.viewport().height() - 40:
             vertical.setValue(vertical.value() + field.top() - 48)
             title, note = self.field_rects(self.row_lookup[self.edit_id])
             field = title if self.edit_field == "text" else note
-        caret = editor.content_caret_rect()
-        scroll = self.item_scroll()
-        if caret.top() - scroll < 0:
-            scroll = max(0, caret.top() - layout.padding)
-        elif caret.bottom() - scroll >= field.height():
-            scroll = caret.bottom() - field.height() + 1
+        elif screen_top < 0 and vertical.value() > 0:
+            vertical.setValue(max(0, vertical.value() + screen_top - layout.padding))
+            title, note = self.field_rects(self.row_lookup[self.edit_id])
+            field = title if self.edit_field == "text" else note
+        visible_top = max(0, -field.top())
+        visible_bottom = min(field.height(), self.viewport().height() - field.top())
+        if caret.top() - scroll < visible_top:
+            scroll = max(0, caret.top() - visible_top - layout.padding)
+        elif caret.bottom() - scroll >= visible_bottom:
+            scroll = caret.bottom() - visible_bottom + 1
         self._item_scroll[(self.edit_id, self.edit_field)] = max(0, min(self.item_scroll_maximum(), scroll))
+        if self.item_scroll() != previous[2]:
+            self._refresh_item_scroll_extent(self.edit_id)
         return previous != (horizontal.value(), vertical.value(), self.item_scroll())
 
     def _visible_stair_depth(self):
@@ -496,9 +517,12 @@ class VerticalOutlineView(OutlineView):
         frame = self.field_rects(self.row_lookup[self.edit_id])[0 if self.edit_field == "text" else 1]
         scroll = self.item_scroll()
         caret, next_caret = layout.caret(position), layout.caret(target)
-        if not (0 <= caret.top() - scroll and caret.bottom() - scroll < frame.height()):
+        visible_top = max(0, -frame.top())
+        visible_bottom = min(frame.height(), self.viewport().height() - frame.top())
+        if not (visible_top <= caret.top() - scroll and caret.bottom() - scroll < visible_bottom):
             return False
-        outside = next_caret.top() - scroll < 0 if direction < 0 else next_caret.bottom() - scroll >= frame.height()
+        outside = (next_caret.top() - scroll < visible_top if direction < 0
+                   else next_caret.bottom() - scroll >= visible_bottom)
         if not outside:
             return False
         maximum = self.item_scroll_maximum()
@@ -506,14 +530,19 @@ class VerticalOutlineView(OutlineView):
             return False
         previous = self._in_layout
         self._in_layout = True
+        old_global_scroll = self.verticalScrollBar().value()
         try:
             with editor.input_update_batch():
                 self._item_scroll[(self.edit_id, self.edit_field)] = max(0, min(maximum, scroll + next_caret.top() - caret.top()))
+                self._refresh_item_scroll_extent(self.edit_id)
                 editor.setCursorPosition(target)
                 self.position_editor()
         finally:
             self._in_layout = previous
-        self.viewport().update(frame)
+        if self.verticalScrollBar().value() != old_global_scroll:
+            self.viewport().update()
+        else:
+            self.viewport().update(frame)
         return True
 
     def step_items(self, direction):
@@ -589,6 +618,7 @@ class VerticalOutlineView(OutlineView):
                 position = 0 if direction < 0 else utf16_position(editor.text(), len(editor.text()))
                 editor.setCursorPosition(position)
                 self._item_scroll[(self.edit_id, self.edit_field)] = 0 if direction < 0 else self.item_scroll_maximum()
+                self._refresh_item_scroll_extent(self.edit_id)
                 self._scroll_to_caret()
                 self.position_editor()
         finally:

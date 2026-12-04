@@ -1,0 +1,151 @@
+"""Menu-only battery information must not interrupt keyboard editing."""
+import itertools
+import os
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PyQt5.QtCore import QEvent, Qt
+from PyQt5.QtGui import QInputMethodEvent, QTextCursor
+from PyQt5.QtTest import QTest
+from PyQt5.QtWidgets import QApplication
+
+from pomera.app import MainWindow
+from pomera.model import Outline
+from pomera.storage import AtomicStore
+
+
+class BatteryMenuTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        reader = patch("pomera.app.read_battery_status")
+        self.reader = reader.start()
+        self.addCleanup(reader.stop)
+        self.reader.return_value = SimpleNamespace(menu_text="バッテリー残量：78%（充電中）")
+        self.outline = Outline()
+        self.outline.appearance = {"font_size": 16, "writing_mode": "horizontal"}
+        self.first = self.outline.selected_id
+        self.outline.set_text(self.first, "あ😀いうえお")
+        self.outline.set_note(self.first, "か😀きくけこ")
+        store = AtomicStore(Path(self.temp.name) / "outline.json")
+        store.save(self.outline)
+        self.window = MainWindow(self.outline, store)
+        self.window.showFullScreen()
+        self.window.activateWindow()
+        self.app.processEvents()
+
+    def tearDown(self):
+        self.window.command_menu.close()
+        if self.window.view.composing:
+            self.app.sendEvent(self.editor(), QInputMethodEvent())
+        self.app.processEvents()
+        self.window.close()
+        self.window.deleteLater()
+        self.app.sendPostedEvents(None, QEvent.DeferredDelete)
+        self.temp.cleanup()
+
+    def editor(self):
+        view = self.window.view
+        return view.title_edit if view.edit_field == "text" else view.note_edit
+
+    def key(self, target, key, modifiers=Qt.NoModifier):
+        QTest.keyClick(target, key, modifiers)
+        self.app.processEvents()
+
+    def open_menu(self):
+        self.editor().setFocus()
+        self.key(self.editor(), Qt.Key_Menu)
+        menu = self.window.command_menu
+        self.assertTrue(menu.isVisible())
+        return menu
+
+    def test_read_once_per_open_and_show_newest_reading_on_reopen(self):
+        self.reader.assert_not_called()
+        self.editor().insert("追記")
+        self.app.processEvents()
+        self.reader.assert_not_called()
+        menu = self.open_menu()
+        self.reader.assert_called_once_with()
+        action = self.window.battery_action
+        self.assertEqual(action.text(), "バッテリー残量：78%（充電中）")
+        self.assertIs(menu.actions()[-1], action)
+        self.assertTrue(action.isVisible())
+        self.assertFalse(action.isEnabled())
+        self.assertTrue(menu.rect().contains(menu.actionGeometry(action)))
+        self.reader.return_value = SimpleNamespace(menu_text="バッテリー残量：77%（放電中）")
+        self.key(menu, Qt.Key_Down)
+        self.reader.assert_called_once_with()
+        self.assertEqual(action.text(), "バッテリー残量：78%（充電中）")
+        self.key(menu, Qt.Key_Escape)
+        self.app.processEvents()
+        self.reader.assert_called_once_with()
+        self.open_menu()
+        self.assertEqual(self.reader.call_count, 2)
+        self.assertEqual(action.text(), "バッテリー残量：77%（放電中）")
+
+    def test_unavailable_reading_is_distinct_from_real_zero_percent(self):
+        for label in ("バッテリー残量：取得できません", "バッテリー残量：0%（放電中）"):
+            with self.subTest(label=label):
+                self.reader.return_value = SimpleNamespace(menu_text=label)
+                menu = self.open_menu()
+                self.assertEqual(self.window.battery_action.text(), label)
+                self.key(menu, Qt.Key_Escape)
+
+    def test_file_then_down_edit_navigation_skips_battery_information(self):
+        menu = self.open_menu()
+        first = menu.actions()[0]
+        self.assertTrue(first.text().startswith("ファイル"))
+        self.assertIs(menu.activeAction(), first)
+        QTest.qWait(350)  # Include Qt's delayed submenu-open behavior.
+        self.assertFalse(first.menu().isVisible())
+        self.key(menu, Qt.Key_Down)
+        self.assertTrue(menu.activeAction().text().startswith("編集"))
+        self.assertIs(self.app.activePopupWidget(), menu)
+        self.assertFalse(menu.activeAction().menu().isVisible())
+        for unused in range(len(menu.actions()) + 2):
+            self.key(menu, Qt.Key_Down)
+            self.assertIsNot(menu.activeAction(), self.window.battery_action)
+        self.reader.assert_called_once_with()
+
+    def test_menu_info_keeps_document_editor_and_selection_unchanged(self):
+        for mode, field in itertools.product(("horizontal", "vertical"), ("text", "note")):
+            with self.subTest(mode=mode, field=field):
+                self.window.set_writing_mode(mode)
+                view = self.window.view
+                view.begin_edit(self.first, field)
+                editor = self.editor()
+                cursor = editor.textCursor()
+                cursor.setPosition(5)
+                cursor.setPosition(1, QTextCursor.KeepAnchor)
+                editor.setTextCursor(cursor)
+                before = (cursor.position(), cursor.anchor(), cursor.selectedText())
+                document = self.outline.to_dict()
+                menu = self.open_menu()
+                self.key(menu, Qt.Key_Escape)
+                self.assertIs(self.window.view, view)
+                self.assertEqual(view.edit_field, field)
+                self.assertIs(self.app.focusWidget(), editor)
+                cursor = editor.textCursor()
+                self.assertEqual((cursor.position(), cursor.anchor(), cursor.selectedText()), before)
+                self.assertEqual(self.outline.to_dict(), document)
+                self.assertTrue(self.window.isFullScreen())
+                self.assertFalse(self.window.footer.isVisible())
+
+    def test_composing_input_does_not_open_menu_or_read_battery(self):
+        self.app.sendEvent(self.editor(), QInputMethodEvent("へんかん", []))
+        self.assertTrue(self.window.view.composing)
+        self.key(self.editor(), Qt.Key_Menu)
+        self.assertFalse(self.window.command_menu.isVisible())
+        self.reader.assert_not_called()
+        self.assertTrue(self.window.view.composing)
+
+
+if __name__ == "__main__":
+    unittest.main()

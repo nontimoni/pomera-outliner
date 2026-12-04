@@ -134,7 +134,7 @@ class RestartGuiTests(unittest.TestCase):
         self.assertIn("更新して再起動", actions)
         self.assertFalse(self.window.menuBar().isVisible())
         self.assertFalse(self.window.footer.isVisible())
-        self.assertTrue(self.window.tabs.isVisible())
+        self.assertFalse(self.window.tabs.isVisible())
         actions["アプリを再起動"].trigger()
         self.assertFalse(self.window.isVisible())
         self.assertFalse(self.window.relaunch_request["update"])

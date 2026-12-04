@@ -609,8 +609,9 @@ class MainWindow(QMainWindow):
         self.writing_button.toggled.connect(lambda checked: self.set_writing_mode("vertical" if checked else "horizontal"))
         top.addWidget(self.writing_button)
         layout.addWidget(self.toolbar)
-        tab_strip = self.tab_strip = QWidget()
+        tab_strip = self.tab_strip = QWidget(shell)
         tab_strip.setObjectName("tabStrip")
+        tab_strip.hide()
         tab_row = QHBoxLayout(tab_strip)
         tab_row.setContentsMargins(0, 0, 0, 0)
         tab_row.setSpacing(0)
@@ -624,12 +625,14 @@ class MainWindow(QMainWindow):
         self.tabs.setDrawBase(False)
         self.tabs.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         self.tabs.setAccessibleName("原稿タブ")
+        self.tabs.setFocusPolicy(Qt.NoFocus)
         self.tabs.setExpanding(False)
         self.tabs.setTabsClosable(False)
         self.tabs.setUsesScrollButtons(True)
         self.tabs.setElideMode(Qt.ElideMiddle)
         tab_row.addWidget(self.tabs)
         new_button = QPushButton("＋")
+        new_button.setFocusPolicy(Qt.NoFocus)
         new_button.setFixedWidth(44)
         new_button.setStyleSheet("padding: 0 16px 0 4px;")
         new_button.setToolTip("New")
@@ -640,7 +643,7 @@ class MainWindow(QMainWindow):
         new_button.setMenu(new_menu)
         tab_row.addWidget(new_button)
         tab_row.addStretch(1)
-        layout.insertWidget(0, tab_strip)
+        # The tab strip overlays the shell; it never takes space from the editor.
         self.canvas_tools = QWidget()
         canvas_row = QHBoxLayout(self.canvas_tools)
         canvas_row.setContentsMargins(0, 0, 0, 0)
@@ -844,6 +847,8 @@ class MainWindow(QMainWindow):
         # An application filter reaches the focused editor before its native
         # context-menu handling. Scope it to this window and its own menus.
         QApplication.instance().installEventFilter(self)
+        from .tab_peek import TabPeekController
+        self.tab_peek = TabPeekController(self, Qt.Key_F3)
         # Qt calls application filters in reverse installation order: observe
         # activity before our menu handler consumes the physical Menu key.
         from .power import IdleSleepController
@@ -866,6 +871,7 @@ class MainWindow(QMainWindow):
         self.sleep_controller.record_activity()
         self.brightness_controller.restore_after_wake()
         self.menu_key.cancel()
+        self.tab_peek.cancel()
         # Restore the editor only if this is still the active application.
         # Do not activate/raise a window over a lock screen or another app.
         QTimer.singleShot(0, self._restore_menu_focus)
@@ -982,6 +988,7 @@ class MainWindow(QMainWindow):
 
     def _prepare_for_sleep(self):
         """Persist every open manuscript before asking Linux to suspend."""
+        self.tab_peek.cancel()
         if self.sync_controller._pending_reloads:
             return False
         if any(state.view is not None and state.view.composing for state in self._tab_states):
@@ -1176,9 +1183,13 @@ class MainWindow(QMainWindow):
         self._update_fullscreen_ui()
 
     def _update_fullscreen_ui(self):
-        # Fullscreen keeps only the writing surface; normal mode adds tabs.
-        # Commands remain available through Menu / Shift+F10 and shortcuts.
-        self.tab_strip.setVisible(not self.isFullScreen())
+        # Both modes keep the writing surface full-size. F3 reveals the tabs
+        # as an overlay; switching manuscripts must not cancel a held key.
+        peek = getattr(self, "tab_peek", None)
+        if peek is None or not peek.held:
+            self.tab_strip.hide()
+        else:
+            peek.place()
         for widget in (self.menuBar(), self.toolbar, self.footer, self.canvas_tools):
             widget.hide()
         layout = self.centralWidget().layout()
@@ -1824,6 +1835,7 @@ class MainWindow(QMainWindow):
         self.brightness_controller.close()
         self.desktop_controller.close()
         self.pointer_controller.close()
+        self.tab_peek.close()
         self.workspace.close()
         self.command_menu.close()
         self.menu_key.close()
@@ -1849,6 +1861,7 @@ class MainWindow(QMainWindow):
                 "文字の編集中：\nEnter：次の文字　Tab：線でつながった文字\n"
                 "Shift+Enter：改行　Esc：配置操作に戻る\n\n"
                 "Ctrl / Command+Z：元に戻す　Ctrl / Command+0：全体表示\n"
+                "F3を押している間：原稿タブ表示、Tab／Shift+Tabで切替\n"
                 "F11：執筆だけの全画面／通常表示\n"
                 "メニューキー／Shift+F10：操作メニュー（矢印・Enter、Escで閉じる）\n"
                 "マウスでも操作できます。右ドラッグで移動、左ドラッグで接続。\n"
@@ -1874,4 +1887,4 @@ class MainWindow(QMainWindow):
                          "Tab単独：離したときに子項目へ\n"
                          "Shift+←→：文字選択（Shift+↑↓は画面送り）\n"
                          "Alt+←→：画面全体の左右移動\n\n")
-        QMessageBox.information(self, "キーボードで使う", vertical_keys + f"Enter：子項目を追加・カーソル以降を子へ移す\n文頭でEnterのあとBackspace：空の親へ本文を戻す\nTab / Shift+Tab：子にする / 一段上の階層へ戻す\n{root_move}：最上位の階層へ移す\n{move}+↑↓：子孫ごと上下へ移動\n{cmd}+↑↓：折りたたみ / 展開\n{zoom}+. / ,：ズーム / 親へ戻る\nShift+Enter：ノートを書く（Escで本文へ）\n{cmd}+Enter：完了の切り替え\n{cmd}+Shift+Backspace：枝を削除\n{cmd}+Z / Shift+Z：元に戻す / やり直す\n{cmd}+S：保存（Newは名前を指定、以後は上書き）\n{cmd}+Shift+S：名前をつけて保存 → 空の原稿\n{cmd}+Shift+W：文章の折り返しを切り替え\n{cmd}+O：原稿をタブで開く\n{cmd}+N：新しいタブ　{cmd}+W：タブを閉じる\nCtrl+Tab / Ctrl+Shift+Tab：タブ切替　 F11：全画面\nメニューキー／Shift+F10：操作メニュー（矢印・Enter、Escで閉じる）\n\n丸い点：ズーム　三角：折りたたみ\n折り返しオン：横書きは右端、縦書きは下端で次の行・列へ。\n折り返しオフ：長い行はスクロールして読めます。\n\n日本語の変換中は、変換操作を優先します。")
+        QMessageBox.information(self, "キーボードで使う", vertical_keys + f"Enter：子項目を追加・カーソル以降を子へ移す\n文頭でEnterのあとBackspace：空の親へ本文を戻す\nTab / Shift+Tab：子にする / 一段上の階層へ戻す\n{root_move}：最上位の階層へ移す\n{move}+↑↓：子孫ごと上下へ移動\n{cmd}+↑↓：折りたたみ / 展開\n{zoom}+. / ,：ズーム / 親へ戻る\nShift+Enter：ノートを書く（Escで本文へ）\n{cmd}+Enter：完了の切り替え\n{cmd}+Shift+Backspace：枝を削除\n{cmd}+Z / Shift+Z：元に戻す / やり直す\n{cmd}+S：保存（Newは名前を指定、以後は上書き）\n{cmd}+Shift+S：名前をつけて保存 → 空の原稿\n{cmd}+Shift+W：文章の折り返しを切り替え\n{cmd}+O：原稿をタブで開く\n{cmd}+N：新しいタブ　{cmd}+W：タブを閉じる\nF3を押している間：原稿タブ表示、Tab / Shift+Tabで切替\nCtrl+Tab / Ctrl+Shift+Tab：タブ切替　 F11：全画面\nメニューキー／Shift+F10：操作メニュー（矢印・Enter、Escで閉じる）\n\n丸い点：ズーム　三角：折りたたみ\n折り返しオン：横書きは右端、縦書きは下端で次の行・列へ。\n折り返しオフ：長い行はスクロールして読めます。\n\n日本語の変換中は、変換操作を優先します。")

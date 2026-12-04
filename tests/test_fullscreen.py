@@ -72,16 +72,16 @@ class FullscreenTests(unittest.TestCase):
         self.assertEqual(self.window.view.horizontalScrollBarPolicy(), Qt.ScrollBarAlwaysOff)
         self.assertEqual(self.window.view.verticalScrollBarPolicy(), Qt.ScrollBarAlwaysOff)
 
-    def test_direct_fullscreen_hides_tabs_and_normal_restores_only_tabs(self):
+    def test_direct_fullscreen_and_normal_both_keep_tabs_hidden(self):
         # This is the same entry point used by --fullscreen, not the menu toggle.
         self.window.showFullScreen()
         self.app.processEvents()
         self.assert_writing_only()
         self.window.showNormal()
         self.app.processEvents()
-        self.assertTrue(self.window.tab_strip.isVisible())
-        self.assertTrue(self.window.tabs.isVisible())
-        self.assertEqual(self.window.stack.geometry().top(), self.window.tab_strip.geometry().bottom() + 1)
+        self.assertFalse(self.window.tab_strip.isVisible())
+        self.assertFalse(self.window.tabs.isVisible())
+        self.assertEqual(self.window.stack.geometry(), self.window.centralWidget().rect())
         for widget in (self.window.menuBar(), self.window.toolbar):
             self.assertFalse(widget.isVisible())
         for mode in ("horizontal", "vertical"):

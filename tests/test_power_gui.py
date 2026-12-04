@@ -125,8 +125,8 @@ class PowerGuiTests(unittest.TestCase):
                        self.window.footer, self.window.status,
                        self.window.canvas_tools):
             self.assertFalse(widget.isVisible())
-        self.assertEqual(self.window.tab_strip.isVisible(), not fullscreen)
-        self.assertEqual(self.window.tabs.isVisible(), not fullscreen)
+        self.assertFalse(self.window.tab_strip.isVisible())
+        self.assertFalse(self.window.tabs.isVisible())
         self.assertTrue(self.window.view.isVisible())
 
     def test_prepare_saves_all_dirty_tabs_and_records_reopen_paths(self):

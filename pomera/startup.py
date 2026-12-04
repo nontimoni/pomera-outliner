@@ -22,6 +22,7 @@ from PyQt5.QtWidgets import QApplication, QLabel, QMessageBox, QVBoxLayout, QWid
 COVER_FD = "POMERA_TRANSITION_FD"
 COVER_PID = "POMERA_TRANSITION_PID"
 BOOT_FIFO = "POMERA_BOOT_COVER"
+RECOVERY_TIMEOUT_MS = 30000
 _children = []
 
 
@@ -162,6 +163,9 @@ class StartupScreen(QWidget):
         self.allow_close = False
         self.target = None
         self.finishing = False
+        self.recovery_timer = QTimer(self)
+        self.recovery_timer.setSingleShot(True)
+        self.recovery_timer.timeout.connect(self.release_cover)
         self.setWindowTitle("Pomera Outliner")
         self.setCursor(Qt.BlankCursor)
         palette = self.palette()
@@ -180,6 +184,7 @@ class StartupScreen(QWidget):
         self.resize(1000, 640)
 
     def present(self):
+        self.recovery_timer.start(RECOVERY_TIMEOUT_MS)
         self.showFullScreen() if self.fullscreen else self.show()
         QApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
         QApplication.sync()
@@ -187,23 +192,46 @@ class StartupScreen(QWidget):
     def finish_when_ready(self, window):
         self.target = window
         window.installEventFilter(self)
+        if window.isVisible():
+            self.queue_ready()
 
-    def eventFilter(self, watched, event):
-        if watched is self.target and event.type() == QEvent.Paint and not self.finishing:
+    def queue_ready(self):
+        if not self.finishing:
             self.finishing = True
             QTimer.singleShot(0, self.editor_ready)
+
+    def eventFilter(self, watched, event):
+        # X11 may defer Paint while our opaque cover obscures the editor.
+        # Show is delivered even then; render explicitly on the next turn.
+        if watched is self.target and event.type() in (QEvent.Show, QEvent.Paint):
+            self.queue_ready()
         return False
 
     def editor_ready(self):
         if self.target is None:
             return
-        self.target.removeEventFilter(self)
-        QApplication.sync()
+        if not self.target.isVisible():
+            self.finishing = False
+            return
+        # QWidget.grab renders the complete widget tree without depending on
+        # a native expose event. The image is temporary and is never saved.
+        self.target.grab()
+        self.release_cover()
+
+    def release_cover(self):
+        target = self.target
         finish_cover()
         self.dismiss()
-        self.target.raise_()
-        self.target.activateWindow()
-        self.target = None
+        if target is not None and target.isVisible():
+            target.raise_()
+            target.activateWindow()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self.release_cover()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def fail(self, title, detail):
         if self.target is not None:
@@ -211,6 +239,7 @@ class StartupScreen(QWidget):
             self.target = None
         self.heading.setText(title)
         self.present()
+        self.recovery_timer.stop()
         finish_cover()
         message = QMessageBox(QMessageBox.Critical, title,
                               "起動を続けられません。Enterで閉じます。", QMessageBox.Ok, self)
@@ -219,6 +248,10 @@ class StartupScreen(QWidget):
         message.exec_()
 
     def dismiss(self):
+        self.recovery_timer.stop()
+        if self.target is not None:
+            self.target.removeEventFilter(self)
+            self.target = None
         self.allow_close = True
         self.close()
 
@@ -274,6 +307,10 @@ class PipeCover(StartupScreen):
         self.dismiss()
         QApplication.quit()
 
+    def release_cover(self):
+        # The updater/editor is a different process and keeps running.
+        self.stop()
+
 
 class BootCover(StartupScreen):
     """Cover Xfce startup, then shed Qt while waiting for the X session."""
@@ -306,7 +343,7 @@ class BootCover(StartupScreen):
             self.allow_close = True
             return
         self.poll.start(250)
-        QTimer.singleShot(60000, self.slow_start)
+        QTimer.singleShot(5000, self.slow_start)
 
     def read_ready(self):
         self.buffer = (self.buffer + os.read(self.fd, 4096))[-4096:]
@@ -352,6 +389,9 @@ class BootCover(StartupScreen):
         except OSError:
             # Keep the live desktop session alive even if exec is unavailable.
             self.poll.start(250)
+
+    def release_cover(self):
+        self.release_desktop()
 
 
 def main():

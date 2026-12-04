@@ -14,7 +14,7 @@ from typing import Optional, Tuple
 
 _STATUS_LABELS = {
     "Charging": "充電中",
-    "Discharging": "放電中",
+    "Discharging": "バッテリー使用中",
     "Full": "満充電",
     "Not charging": "充電していません",
     "Unknown": "状態不明",

@@ -1057,13 +1057,30 @@ class MainWindow(QMainWindow):
         version_action.setEnabled(False)
         self.battery_action = self.command_menu.addAction("バッテリー残量：未取得")
         self.battery_action.setEnabled(False)
-        # Read only when the menu opens; no polling or power helper process
-        # is needed while the user is writing.
-        self.command_menu.aboutToShow.connect(self.refresh_battery_status)
+        # Keep a visible menu current after plugging/unplugging the charger,
+        # without polling while the user is writing.
+        self.battery_refresh_timer = QTimer(self)
+        self.battery_refresh_timer.setInterval(1000)
+        self.battery_refresh_timer.timeout.connect(self.refresh_visible_battery_status)
+        self.command_menu.aboutToShow.connect(self.start_battery_updates)
+        self.command_menu.aboutToHide.connect(self.battery_refresh_timer.stop)
         self.command_menu.aboutToHide.connect(lambda: QTimer.singleShot(0, self._restore_menu_focus))
 
+    def start_battery_updates(self):
+        # aboutToShow arrives before isVisible() becomes true.
+        self.refresh_battery_status()
+        self.battery_refresh_timer.start()
+
+    def refresh_visible_battery_status(self):
+        if not self.isVisible() or not self.command_menu.isVisible():
+            self.battery_refresh_timer.stop()
+            return
+        self.refresh_battery_status()
+
     def refresh_battery_status(self):
-        self.battery_action.setText(read_battery_status().menu_text)
+        label = read_battery_status().menu_text
+        if self.battery_action.text() != label:
+            self.battery_action.setText(label)
 
     def show_command_menu(self):
         if self.view.composing:
@@ -1922,6 +1939,7 @@ class MainWindow(QMainWindow):
         self.pointer_controller.close()
         self.tab_peek.close()
         self.workspace.close()
+        self.battery_refresh_timer.stop()
         self.command_menu.close()
         self.menu_key.close()
         event.accept()

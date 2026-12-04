@@ -10,7 +10,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5.QtCore import QEvent, Qt
 from PyQt5.QtGui import QInputMethodEvent, QTextCursor
-from PyQt5.QtTest import QTest
+from PyQt5.QtTest import QSignalSpy, QTest
 from PyQt5.QtWidgets import QApplication
 
 from pomera.app import MainWindow
@@ -66,32 +66,122 @@ class BatteryMenuTests(unittest.TestCase):
         self.assertTrue(menu.isVisible())
         return menu
 
-    def test_read_once_per_open_and_show_newest_reading_on_reopen(self):
+    def test_open_reads_immediately_and_closed_menu_does_not_poll(self):
+        timer = self.window.battery_refresh_timer
+        self.assertEqual(timer.interval(), 1000)
+        timer.setInterval(30)
+        self.assertFalse(timer.isActive())
         self.reader.assert_not_called()
         self.editor().insert("追記")
-        self.app.processEvents()
+        QTest.qWait(100)
         self.reader.assert_not_called()
         menu = self.open_menu()
         self.reader.assert_called_once_with()
+        self.assertTrue(timer.isActive())
         action = self.window.battery_action
         self.assertEqual(action.text(), "バッテリー残量：78%（充電中）")
         self.assertIs(menu.actions()[-1], action)
         self.assertTrue(action.isVisible())
         self.assertFalse(action.isEnabled())
         self.assertTrue(menu.rect().contains(menu.actionGeometry(action)))
-        self.reader.return_value = SimpleNamespace(menu_text="バッテリー残量：77%（放電中）")
-        self.key(menu, Qt.Key_Down)
-        self.reader.assert_called_once_with()
-        self.assertEqual(action.text(), "バッテリー残量：78%（充電中）")
+        self.reader.return_value = SimpleNamespace(menu_text="バッテリー残量：77%（バッテリー使用中）")
         self.key(menu, Qt.Key_Escape)
-        self.app.processEvents()
-        self.reader.assert_called_once_with()
+        self.assertFalse(timer.isActive())
+        count = self.reader.call_count
+        QTest.qWait(100)
+        self.assertEqual(self.reader.call_count, count)
         self.open_menu()
-        self.assertEqual(self.reader.call_count, 2)
-        self.assertEqual(action.text(), "バッテリー残量：77%（放電中）")
+        self.assertEqual(self.reader.call_count, count + 1)
+        self.assertEqual(action.text(), "バッテリー残量：77%（バッテリー使用中）")
+
+    def test_open_menu_updates_charging_without_reopening_or_losing_selection(self):
+        self.reader.return_value = SimpleNamespace(menu_text="バッテリー残量：77%（バッテリー使用中）")
+        self.window.battery_refresh_timer.setInterval(30)
+        menu = self.open_menu()
+        action = self.window.battery_action
+        self.assertEqual(action.text(), "バッテリー残量：77%（バッテリー使用中）")
+        self.key(menu, Qt.Key_Down)
+        selected = menu.activeAction()
+        self.assertTrue(selected.text().startswith("編集"))
+        self.reader.return_value = SimpleNamespace(menu_text="バッテリー残量：77%（充電中）")
+        count = self.reader.call_count
+        QTest.qWait(110)
+        self.assertGreater(self.reader.call_count, count)
+        self.assertEqual(action.text(), "バッテリー残量：77%（充電中）")
+        self.assertTrue(menu.isVisible())
+        self.assertIs(menu.activeAction(), selected)
+        self.assertIs(self.app.activePopupWidget(), menu)
+        self.assertFalse(selected.menu().isVisible())
+        self.assertTrue(menu.rect().contains(menu.actionGeometry(action)))
+        self.reader.return_value = SimpleNamespace(menu_text="バッテリー残量：76%（バッテリー使用中）")
+        QTest.qWait(110)
+        self.assertEqual(action.text(), "バッテリー残量：76%（バッテリー使用中）")
+        self.assertIs(menu.activeAction(), selected)
+
+    def test_unchanged_readings_do_not_reapply_action_text(self):
+        self.window.battery_refresh_timer.setInterval(30)
+        self.open_menu()
+        action = self.window.battery_action
+        changes = QSignalSpy(action.changed)
+        count = self.reader.call_count
+        QTest.qWait(110)
+        self.assertGreater(self.reader.call_count, count)
+        self.assertEqual(len(changes), 0)
+        self.reader.return_value = SimpleNamespace(menu_text="バッテリー残量：78%（満充電）")
+        QTest.qWait(110)
+        self.assertEqual(action.text(), "バッテリー残量：78%（満充電）")
+        self.assertEqual(len(changes), 1)
+        QTest.qWait(110)
+        self.assertEqual(len(changes), 1)
+
+    def test_window_close_stops_refresh_even_with_menu_open(self):
+        self.window.battery_refresh_timer.setInterval(30)
+        self.open_menu()
+        self.assertTrue(self.window.battery_refresh_timer.isActive())
+        self.window.close()
+        self.app.processEvents()
+        self.assertFalse(self.window.battery_refresh_timer.isActive())
+        count = self.reader.call_count
+        QTest.qWait(100)
+        self.assertEqual(self.reader.call_count, count)
+
+    def test_refresh_keeps_submenu_open_and_escape_only_stops_at_root(self):
+        self.window.battery_refresh_timer.setInterval(30)
+        menu = self.open_menu()
+        self.key(menu, Qt.Key_Down)
+        selected = menu.activeAction()
+        submenu = selected.menu()
+        self.key(menu, Qt.Key_Right)
+        self.assertTrue(submenu.isVisible())
+        self.assertIs(self.app.activePopupWidget(), submenu)
+        submenu_selection = submenu.activeAction()
+        focus = self.app.focusWidget()
+        count = self.reader.call_count
+        self.reader.return_value = SimpleNamespace(menu_text="バッテリー残量：77%（バッテリー使用中）")
+        QTest.qWait(110)
+        self.assertGreater(self.reader.call_count, count)
+        self.assertEqual(self.window.battery_action.text(), "バッテリー残量：77%（バッテリー使用中）")
+        self.assertTrue(menu.isVisible())
+        self.assertTrue(submenu.isVisible())
+        self.assertIs(menu.activeAction(), selected)
+        self.assertIs(submenu.activeAction(), submenu_selection)
+        self.assertIs(self.app.activePopupWidget(), submenu)
+        self.assertIs(self.app.focusWidget(), focus)
+        self.key(submenu, Qt.Key_Escape)
+        self.assertFalse(submenu.isVisible())
+        self.assertTrue(menu.isVisible())
+        self.assertTrue(self.window.battery_refresh_timer.isActive())
+        count = self.reader.call_count
+        QTest.qWait(80)
+        self.assertGreater(self.reader.call_count, count)
+        self.key(menu, Qt.Key_Escape)
+        self.assertFalse(self.window.battery_refresh_timer.isActive())
+        count = self.reader.call_count
+        QTest.qWait(80)
+        self.assertEqual(self.reader.call_count, count)
 
     def test_unavailable_reading_is_distinct_from_real_zero_percent(self):
-        for label in ("バッテリー残量：取得できません", "バッテリー残量：0%（放電中）"):
+        for label in ("バッテリー残量：取得できません", "バッテリー残量：0%（バッテリー使用中）"):
             with self.subTest(label=label):
                 self.reader.return_value = SimpleNamespace(menu_text=label)
                 menu = self.open_menu()
@@ -115,6 +205,7 @@ class BatteryMenuTests(unittest.TestCase):
         self.reader.assert_called_once_with()
 
     def test_menu_info_keeps_document_editor_and_selection_unchanged(self):
+        self.window.battery_refresh_timer.setInterval(30)
         for mode, field in itertools.product(("horizontal", "vertical"), ("text", "note")):
             with self.subTest(mode=mode, field=field):
                 self.window.set_writing_mode(mode)
@@ -128,6 +219,9 @@ class BatteryMenuTests(unittest.TestCase):
                 before = (cursor.position(), cursor.anchor(), cursor.selectedText())
                 document = self.outline.to_dict()
                 menu = self.open_menu()
+                count = self.reader.call_count
+                QTest.qWait(80)
+                self.assertGreater(self.reader.call_count, count)
                 self.key(menu, Qt.Key_Escape)
                 self.assertIs(self.window.view, view)
                 self.assertEqual(view.edit_field, field)
@@ -143,6 +237,7 @@ class BatteryMenuTests(unittest.TestCase):
         self.assertTrue(self.window.view.composing)
         self.key(self.editor(), Qt.Key_Menu)
         self.assertFalse(self.window.command_menu.isVisible())
+        self.assertFalse(self.window.battery_refresh_timer.isActive())
         self.reader.assert_not_called()
         self.assertTrue(self.window.view.composing)
 

@@ -33,11 +33,11 @@ class BatteryTests(unittest.TestCase):
         self.assertEqual(snapshot, {path.name: path.read_bytes() for path in device.iterdir()})
         (device / "capacity").write_text("75\n", encoding="ascii")
         (device / "status").write_text("Discharging\n", encoding="ascii")
-        self.assertEqual(self.read().menu_text, "バッテリー残量：75%（放電中）")
+        self.assertEqual(self.read().menu_text, "バッテリー残量：75%（バッテリー使用中）")
 
     def test_zero_and_full_percent_do_not_invent_charging_status(self):
         device = self.device(capacity=0, status="Discharging")
-        self.assertEqual(self.read().menu_text, "バッテリー残量：0%（放電中）")
+        self.assertEqual(self.read().menu_text, "バッテリー残量：0%（バッテリー使用中）")
         (device / "capacity").write_text("100\n", encoding="ascii")
         (device / "status").write_text("Not charging\n", encoding="ascii")
         self.assertEqual(self.read().menu_text, "バッテリー残量：100%（充電していません）")
@@ -128,7 +128,7 @@ class BatteryTests(unittest.TestCase):
         self.device("BAT0", capacity=20, status="Discharging")
         self.device("BAT1")
         self.assertEqual(self.read().menu_text,
-                         "バッテリー残量：BAT0 20%（放電中） ／ BAT1 取得できません ／ BAT2 80%（満充電）")
+                         "バッテリー残量：BAT0 20%（バッテリー使用中） ／ BAT1 取得できません ／ BAT2 80%（満充電）")
 
     def test_other_platform_does_not_read_sysfs(self):
         for platform in ("darwin", "win32"):

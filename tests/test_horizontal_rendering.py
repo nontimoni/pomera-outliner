@@ -183,7 +183,7 @@ class HorizontalRenderingTests(unittest.TestCase):
         for size in (12, 16, 24, 36):
             self.window.set_font_size(size)
             self.view.rebuild(self.first, cursor=0)
-            expected = VerticalLayout("短い本文", self.view.font_body).width + 28
+            expected = VerticalLayout("短い本文", self.view.font_body).width + 14
             self.assertEqual(self.view.offsets[1] - self.view.offsets[0], expected)
             self.outline.set_text(self.first, "長い文章" * 100)
             self.window.set_wrap_lines(True)
@@ -191,7 +191,7 @@ class HorizontalRenderingTests(unittest.TestCase):
             layout = self.view.title_edit.document().firstBlock().layout()
             self.assertGreater(layout.lineCount(), 1)
             # No extra inter-item gap is injected into wrapped display lines.
-            self.assertLess(layout.lineAt(1).y() - layout.lineAt(0).y(), expected - 28)
+            self.assertLess(layout.lineAt(1).y() - layout.lineAt(0).y(), expected - 14)
             self.outline.set_text(self.first, "短い本文")
             self.window.set_wrap_lines(False)
 

@@ -6,7 +6,7 @@ from PyQt5.QtCore import QEvent, QPoint, QRect, QRectF, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QFontMetricsF, QKeyEvent, QPainter, QPolygon, QTextCursor, QTextDocument, QTextOption
 from PyQt5.QtWidgets import QPlainTextEdit
 
-from .app import OutlineView, python_position, utf16_position
+from .app import ITEM_GAP, OutlineView, python_position, utf16_position
 from .ime import ThemedPlainTextEdit
 from .vertical_view import OverflowIndicator
 
@@ -208,7 +208,7 @@ class WrappedOutlineView(OutlineView):
             column = max(10, math.ceil(max(metrics.horizontalAdvance("あ"), metrics.height()) * 1.45))
             self._item_spacing = (font_key, column + 8)
         height = self.field_height(node_id, "text") + (self.field_height(node_id, "note") + 8 if has_note else 0)
-        return max(height, self._item_spacing[1]) + 28
+        return max(height, self._item_spacing[1]) + ITEM_GAP
 
     def _measure_offsets(self):
         self.widths = [self.node_width(node_id, depth) for node_id, depth in self.rows]

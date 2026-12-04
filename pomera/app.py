@@ -29,6 +29,7 @@ from . import __version__
 INDENT = 28
 TITLE_HEIGHT = 38
 NOTE_LINE = 24
+ITEM_GAP = 14
 THEME_LABELS = {"dark": "青系", "black": "黒系", "green": "緑系"}
 
 THEMES = {

@@ -5,7 +5,7 @@ from PyQt5.QtCore import QEvent, QPoint, QRect, QRectF, Qt
 from PyQt5.QtGui import QColor, QFont, QKeyEvent, QPainter, QPolygon
 from PyQt5.QtWidgets import QApplication, QWidget
 
-from .app import OutlineView, python_position, utf16_position
+from .app import ITEM_GAP, OutlineView, python_position, utf16_position
 from .vertical import VerticalEditor, VerticalLayout, draw_vertical_text
 
 
@@ -86,7 +86,7 @@ class VerticalOutlineView(OutlineView):
             note = self.committed_layout(node_id, "note", node.note, self.font_note)
         self.title_layouts[node_id] = title
         self.note_layouts[node_id] = note
-        return title.width + (note.width + 10 if node.note or (node_id == self.edit_id and self.edit_field == "note") else 0) + 28
+        return title.width + (note.width + 10 if node.note or (node_id == self.edit_id and self.edit_field == "note") else 0) + ITEM_GAP
 
     def committed_layout(self, node_id, field, text, font):
         # The active editor has already laid out the same committed text for
@@ -142,7 +142,7 @@ class VerticalOutlineView(OutlineView):
             else:
                 note_width, note_height = current.width, current.height
         has_note = self.outline.nodes[node_id].note or (node_id == self.edit_id and self.edit_field == "note")
-        width = title_width + (note_width + 10 if has_note else 0) + 28
+        width = title_width + (note_width + 10 if has_note else 0) + ITEM_GAP
         height = max(title_height, note_height) if has_note else title_height
         # The larger clickable empty field is not manuscript content.
         return width, 48 + self.display_depth(depth) * self.indent + min(height, self.frame_height(depth))
@@ -476,7 +476,7 @@ class VerticalOutlineView(OutlineView):
             self._stair_base_depth = depth
             self._measure_offsets()
             self._update_scroll_ranges()
-            horizontal.setValue(self.offsets[row] - 16 + min(within, self.widths[row] - 28))
+            horizontal.setValue(self.offsets[row] - 16 + min(within, self.widths[row] - ITEM_GAP))
             self.verticalScrollBar().setValue(0)
             return True
         return False
@@ -609,7 +609,10 @@ class VerticalOutlineView(OutlineView):
         # Columns run right to left. Search the cumulative widths instead of
         # calculating field rectangles for every off-screen outline item.
         right = self.viewport().width() - 8 + self.horizontalScrollBar().value()
-        start = max(0, bisect.bisect_right(self.offsets, right - self.viewport().width() - 32) - 1)
+        # The leading 24px gutter is not a partially visible previous item.
+        # This also keeps tail stepping from choosing an already hidden item
+        # again when the inter-item gap is narrower than the gutter.
+        start = max(0, bisect.bisect_right(self.offsets, self.horizontalScrollBar().value() + 16) - 1)
         stop = min(len(self.rows), bisect.bisect_left(self.offsets, right + 32) + 1)
         return range(start, stop)
 

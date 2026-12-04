@@ -410,7 +410,7 @@ class ItemScrollTests(unittest.TestCase):
             self.assertEqual(self.view.title_edit.cursorPosition(), 1)
             self.assertEqual(self.view.horizontalScrollBar().value(), self.view.offsets[anchor] - 16)
             self.assertEqual(self.view.field_rects(anchor)[0].top(), 48)
-            self.assertGreaterEqual(self.view.field_rects(anchor - 1)[0].left(), self.view.viewport().width())
+            self.assertNotIn(anchor - 1, self.view.visible_row_indices())
             self.assert_caret_visible()
             self.assertEqual(self.outline.to_dict(), before)
             self.assertFalse(self.window.dirty)
@@ -438,7 +438,7 @@ class ItemScrollTests(unittest.TestCase):
         before = self.outline.to_dict()
         self.key(Qt.Key_Left)
         self.assertEqual(self.view.horizontalScrollBar().value(), self.view.offsets[1] - 16)
-        self.assertGreaterEqual(self.view.field_rects(0)[1].left(), self.view.viewport().width())
+        self.assertNotIn(0, self.view.visible_row_indices())
         self.assertEqual(self.view.field_rects(1)[0].top(), 48)
         self.assertEqual(self.outline.to_dict(), before)
 
@@ -523,7 +523,7 @@ class ItemScrollTests(unittest.TestCase):
                 for anchor in range(leading + 1, 25):
                     self.key(Qt.Key_Left)
                     self.assertEqual(self.view.horizontalScrollBar().value(), self.view.offsets[anchor] - 16)
-                    self.assertGreaterEqual(self.view.field_rects(anchor - 1)[0].left(), self.view.viewport().width())
+                    self.assertNotIn(anchor - 1, self.view.visible_row_indices())
                     self.assertEqual(self.view.field_rects(anchor)[0].top(), 48)
                     self.assertEqual(self.view.title_edit.cursorPosition(), 1)
                     self.assert_caret_visible()

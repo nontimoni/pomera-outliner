@@ -72,7 +72,9 @@ class EditorPerformanceTests(unittest.TestCase):
                 for row, (node_id, _) in enumerate(view.rows):
                     title, note = view.field_rects(row)
                     left = note.left() if self.window.outline.nodes[node_id].note else title.left()
-                    if title.right() >= 0 and left <= view.viewport().width():
+                    # A previous item left only in the leading 24px gutter
+                    # is hidden after item-by-item page movement.
+                    if title.right() >= 0 and left < view.viewport().width() - 24:
                         exposed.add(row)
                 self.assertTrue(exposed.issubset(visible))
                 self.assertLess(len(visible), 100)

@@ -109,7 +109,7 @@ class HorizontalNavigationTests(unittest.TestCase):
         self.view.begin_edit(self.first, "note")
         self.assertEqual((self.view.note_edit.cursorPosition(), self.view.item_scroll()), (250, note_scroll))
 
-    def test_tab_chord_steps_one_item_and_does_not_indent(self):
+    def test_tab_chord_steps_without_structure_changes_then_root_tab_attaches(self):
         third = self.outline.add_after(self.second, "三番目")
         self.view.rebuild(self.first, cursor=0)
         before = self.outline.to_dict()["nodes"]

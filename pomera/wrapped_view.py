@@ -683,6 +683,9 @@ class WrappedOutlineView(OutlineView):
                     self._tab_held, self._tab_used = True, False
                 event.accept()
                 return True
+            if self._tab_held and event.key() in (Qt.Key_Shift, Qt.Key_Control, Qt.Key_Alt, Qt.Key_Meta):
+                # A modifier pressed after Tab cancels its pending bare-key action.
+                self._tab_used = True
             if self._tab_held and event.key() in (Qt.Key_Up, Qt.Key_Down, Qt.Key_Left, Qt.Key_Right) and event.modifiers() == Qt.NoModifier:
                 self._tab_used = True
                 if event.key() in (Qt.Key_Up, Qt.Key_Down):
@@ -696,9 +699,9 @@ class WrappedOutlineView(OutlineView):
                 super().handle_key(QKeyEvent(QEvent.KeyPress, Qt.Key_Tab, Qt.NoModifier), editor)
         elif event.type() == QEvent.KeyRelease and event.key() == Qt.Key_Tab and self._tab_held:
             if not event.isAutoRepeat():
-                indent = not self._tab_used and not self.composing
+                toggle = not self._tab_used and event.modifiers() == Qt.NoModifier and not self.composing
                 self._tab_held = self._tab_used = False
-                if indent:
+                if toggle:
                     super().handle_key(QKeyEvent(QEvent.KeyPress, Qt.Key_Tab, Qt.NoModifier), editor)
             event.accept()
             return True

@@ -312,7 +312,7 @@ class ItemScrollTests(unittest.TestCase):
         self.assertEqual(self.outline.to_dict(), before)
         self.assert_caret_visible()
 
-    def test_tab_alone_still_indents_on_release_and_shift_tab_outdents(self):
+    def test_tab_on_root_attaches_on_release_and_shift_tab_outdents(self):
         self.view.begin_edit(self.second, cursor=0)
         editor = self.view.title_edit
         QTest.keyPress(editor, Qt.Key_Tab)
@@ -621,7 +621,7 @@ class ItemScrollTests(unittest.TestCase):
             self.assert_caret_visible()
         self.assertEqual(self.outline.to_dict()["nodes"], before)
 
-    def test_tab_indents_page_anchor_visibly_and_undo_redo_restore_the_step(self):
+    def test_tab_attaches_root_page_anchor_visibly_and_undo_redo_restore_the_step(self):
         self.make_siblings()
         self.key(Qt.Key_Left, Qt.ShiftModifier)
         selected = self.view.edit_id

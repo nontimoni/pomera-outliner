@@ -224,7 +224,10 @@ class StairGroupTests(unittest.TestCase):
                 self.assertAlmostEqual(prior, 48 + raw_depth * view.indent, delta=1)
                 self.assertAlmostEqual(active, 48, delta=1)
                 self.assert_group(window, mode)
-                self.key(window, Qt.Key_Tab)
+                # This checks staircase invalidation after an indent. Tab
+                # now toggles whole-manuscript root level for child items.
+                window.mutate(lambda: outline.indent("Q3"), "Q3")
+                self.app.processEvents()
                 self.assertEqual(outline.nodes["Q3"].parent, "P3")
                 self.assertAlmostEqual(self.positions(window, mode, ("Q3",))[0], 48 + view.indent, delta=1)
                 self.assert_group(window, mode)

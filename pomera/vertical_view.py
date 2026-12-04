@@ -754,12 +754,12 @@ class VerticalOutlineView(OutlineView):
         self.ensure_caret()
 
     def eventFilter(self, editor, event):
-        # Tab is a physical key, not a Qt modifier. Defer its normal indent
-        # until release so Tab+arrows never indent before navigation.
+        # Tab is a physical key, not a Qt modifier. Defer its root-level toggle
+        # until release so Tab+arrows never change hierarchy before navigation.
         if event.type() == QEvent.FocusOut:
             # begin_edit hides/shows editors while changing the page/field.
             # Keep a held chord through that internal focus transfer, while
-            # a real focus loss still cancels pending indentation.
+            # a real focus loss still cancels the pending hierarchy change.
             if not self.loading:
                 self._tab_held = self._tab_used = False
         elif event.type() == QEvent.KeyPress and not self.composing and not editor.preedit:
@@ -768,6 +768,9 @@ class VerticalOutlineView(OutlineView):
                     self._tab_held, self._tab_used = True, False
                 event.accept()
                 return True
+            if self._tab_held and event.key() in (Qt.Key_Shift, Qt.Key_Control, Qt.Key_Alt, Qt.Key_Meta):
+                # A modifier pressed after Tab cancels its pending bare-key action.
+                self._tab_used = True
             if self._tab_held and event.key() in (Qt.Key_Up, Qt.Key_Down, Qt.Key_Left, Qt.Key_Right) and event.modifiers() == Qt.NoModifier:
                 self._tab_used = True
                 if event.key() in (Qt.Key_Left, Qt.Key_Right):
@@ -781,9 +784,9 @@ class VerticalOutlineView(OutlineView):
                 super().handle_key(QKeyEvent(QEvent.KeyPress, Qt.Key_Tab, Qt.NoModifier), editor)
         elif event.type() == QEvent.KeyRelease and event.key() == Qt.Key_Tab and self._tab_held:
             if not event.isAutoRepeat():
-                indent = not self._tab_used and not self.composing and not editor.preedit
+                toggle = not self._tab_used and event.modifiers() == Qt.NoModifier and not self.composing and not editor.preedit
                 self._tab_held = self._tab_used = False
-                if indent:
+                if toggle:
                     super().handle_key(QKeyEvent(QEvent.KeyPress, Qt.Key_Tab, Qt.NoModifier), editor)
             event.accept()
             return True

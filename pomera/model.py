@@ -34,6 +34,7 @@ class Outline:
         # None marks legacy/new documents whose display preferences have not
         # yet been initialized by the editor. Preferences travel with the file.
         self.appearance: Optional[dict] = None
+        self._root_level_origins: Dict[str, dict] = {}
         self._undo: List[dict] = []
         self._redo: List[dict] = []
         self._edit_key = None
@@ -59,6 +60,11 @@ class Outline:
         }
         if self.appearance is not None:
             data["appearance"] = dict(self.appearance)
+        if self._root_level_origins:
+            data["root_level_origins"] = {
+                node_id: dict(origin)
+                for node_id, origin in self._root_level_origins.items()
+            }
         return data
 
     @classmethod
@@ -146,12 +152,37 @@ class Outline:
             invalid("invalid focus ID")
         if not isinstance(selected, str) or selected not in parsed:
             invalid("invalid selection ID")
+        raw_origins = data.get("root_level_origins", {})
+        if not isinstance(raw_origins, dict):
+            invalid("root_level_origins must be an object")
+        origins = {}
+        for node_id, origin in raw_origins.items():
+            if node_id not in parsed or parsed[node_id].parent is not None:
+                invalid("root-level origin must belong to a root item")
+            if not isinstance(origin, dict):
+                invalid("root-level origin must be an object")
+            parent_id = origin.get("parent_id")
+            if not isinstance(parent_id, str) or not parent_id:
+                invalid("root-level origin parent must be a node ID")
+            index = origin.get("index")
+            if type(index) is not int or index < 0:
+                invalid("root-level origin index must be a nonnegative integer")
+            restored_origin = {"parent_id": parent_id, "index": index}
+            for key in ("previous_sibling_id", "next_sibling_id", "focus_id"):
+                value = origin.get(key)
+                if value is not None and (not isinstance(value, str) or not value):
+                    invalid("root-level origin " + key + " must be a node ID or null")
+                restored_origin[key] = value
+            # Referenced items may have been deleted or moved since promotion.
+            # Keep that origin so Tab cannot silently choose a different parent.
+            origins[node_id] = restored_origin
         outline = cls.__new__(cls)
         outline.nodes = parsed
         outline.roots = list(roots)
         outline.focus_id = focus
         outline.selected_id = selected
         outline.appearance = appearance
+        outline._root_level_origins = origins
         outline._undo = []
         outline._redo = []
         outline._edit_key = None
@@ -191,6 +222,7 @@ class Outline:
         self.roots = restored.roots
         self.focus_id = restored.focus_id
         self.selected_id = restored.selected_id
+        self._root_level_origins = restored._root_level_origins
         # Undo/redo changes manuscript editing, not display settings.
         self.boundary()
 
@@ -292,6 +324,7 @@ class Outline:
         parent.children.append(node_id)
         parent.collapsed = False
         self.nodes[node_id].parent = parent_id
+        self._root_level_origins.pop(node_id, None)
         self.selected_id = node_id
         return True
 
@@ -307,6 +340,7 @@ class Outline:
         siblings = self._siblings(parent_id)
         siblings.insert(siblings.index(parent_id) + 1, node_id)
         node.parent = parent.parent
+        self._root_level_origins.pop(node_id, None)
         self.selected_id = node_id
         return True
 
@@ -323,7 +357,83 @@ class Outline:
         self.nodes[node.parent].children.remove(node_id)
         self.roots.insert(self.roots.index(root_id) + 1, node_id)
         node.parent = None
+        self._root_level_origins.pop(node_id, None)
         self.focus_id = None
+        self.selected_id = node_id
+        return True
+
+    def toggle_root_level(self, node_id: str) -> bool:
+        """Promote a branch, or restore its saved parent and sibling position.
+
+        A root without a saved origin becomes a child of the preceding visible
+        item. Origins contain structure only, so edits made while promoted stay
+        with the branch when it returns.
+        """
+        node = self.nodes[node_id]
+        if node.parent is not None:
+            siblings = self._siblings(node_id)
+            index = siblings.index(node_id)
+            origin = {
+                "parent_id": node.parent,
+                "index": index,
+                "previous_sibling_id": siblings[index - 1] if index else None,
+                "next_sibling_id": siblings[index + 1] if index + 1 < len(siblings) else None,
+                "focus_id": self.focus_id,
+            }
+            self.promote_to_root(node_id)
+            self._root_level_origins[node_id] = origin
+            return True
+
+        origin = self._root_level_origins.get(node_id)
+        if origin is not None:
+            parent_id = origin["parent_id"]
+            if parent_id not in self.nodes:
+                self.boundary()
+                return False
+            ancestors = set()
+            current = parent_id
+            while current is not None:
+                if current == node_id:
+                    self.boundary()
+                    return False
+                ancestors.add(current)
+                current = self.nodes[current].parent
+            parent = self.nodes[parent_id]
+            if origin["next_sibling_id"] in parent.children:
+                index = parent.children.index(origin["next_sibling_id"])
+            elif origin["previous_sibling_id"] in parent.children:
+                index = parent.children.index(origin["previous_sibling_id"]) + 1
+            else:
+                index = min(origin["index"], len(parent.children))
+            self._record()
+            self.roots.remove(node_id)
+            parent.children.insert(index, node_id)
+            node.parent = parent_id
+            self._root_level_origins.pop(node_id)
+            focus_id = origin["focus_id"]
+            self.focus_id = focus_id if focus_id == node_id or focus_id in ancestors else None
+            # The restored item must remain reachable by the editor even if a
+            # containing branch was collapsed while the item was at root level.
+            if self.focus_id != node_id:
+                current = parent_id
+                while current is not None and current != self.focus_id:
+                    self.nodes[current].collapsed = False
+                    current = self.nodes[current].parent
+            self.selected_id = node_id
+            return True
+
+        rows = self.visible_rows()
+        row = next((index for index, (current, _) in enumerate(rows) if current == node_id), 0)
+        if row == 0:
+            self.boundary()
+            return False
+        parent_id = rows[row - 1][0]
+        self._record()
+        self.roots.remove(node_id)
+        parent = self.nodes[parent_id]
+        parent.children.append(node_id)
+        parent.collapsed = False
+        node.parent = parent_id
         self.selected_id = node_id
         return True
 
@@ -372,6 +482,7 @@ class Outline:
             deleted.add(current)
             stack.extend(self.nodes[current].children)
             del self.nodes[current]
+            self._root_level_origins.pop(current, None)
         if not self.roots:
             blank = Node(uuid4().hex)
             self.nodes[blank.id] = blank
@@ -405,6 +516,7 @@ class Outline:
         parent.completed = parent.completed or node.completed
         parent.collapsed = False
         del self.nodes[node_id]
+        self._root_level_origins.pop(node_id, None)
         self.selected_id = parent.id
         return parent.id, 0
 
@@ -434,6 +546,7 @@ class Outline:
         previous.collapsed = False
         siblings.pop(index)
         del self.nodes[node_id]
+        self._root_level_origins.pop(node_id, None)
         self.selected_id = previous_id
         return previous_id, cursor
 

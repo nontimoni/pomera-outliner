@@ -35,7 +35,7 @@ MAX_ENTRIES = 4096
 STATE_FILE = ".github-update.json"
 REQUIRED_FILES = {
     "launch.sh", "update.py", "update.sh", "requirements.txt",
-    "pomera/__init__.py", "pomera/__main__.py", "pomera/app.py",
+    "pomera/__init__.py", "pomera/__main__.py", "pomera/app.py", "pomera/startup.py",
     "pomera/model.py", "pomera/storage.py", "pomera/session.py",
     "pomera/vertical.py", "pomera/vertical_view.py",
     "pomera/wrapped_view.py", "pomera/ime_theme.py", "pomera/ime.py", "pomera/pointer.py",

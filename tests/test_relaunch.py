@@ -40,6 +40,9 @@ class RelaunchTests(unittest.TestCase):
         # the test runner or change the developer's working directory.
         self.execv = patch("pomera.relaunch.os.execv", side_effect=OSError("test execution blocked")).start()
         self.chdir = patch("pomera.relaunch.os.chdir").start()
+        self.cover = patch("pomera.relaunch.start_cover").start()
+        patch("pomera.relaunch.finish_cover").start()
+        patch("pomera.relaunch.set_cover_message").start()
         self.addCleanup(patch.stopall)
 
     def tearDown(self):

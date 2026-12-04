@@ -54,8 +54,11 @@ def run_application(args, app, app_directory):
         # All file locks and the shared update guard are released. Replace this
         # process (including its '-m pomera' argv) before invoking the updater.
         try:
-            os.execv(command[0], command)
+            from .startup import exec_with_cover
+            exec_with_cover(command)
         except OSError as error:
+            from .startup import finish_cover
+            finish_cover()
             QMessageBox.critical(None, "再起動できません", "保存した原稿を開き直します。\n\n" + str(error))
             args.file = None
             args.state_dir = Path(result["state_dir"])
@@ -63,27 +66,36 @@ def run_application(args, app, app_directory):
 
 
 def run_window(args, app):
-    from .app import MainWindow
-    from .session import WorkspaceSession
-
-    supplied_path = args.file.expanduser().resolve() if args.file else None
-    directory = (args.state_dir.expanduser().resolve() if args.state_dir else
-                 supplied_path.parent if supplied_path else Path(__file__).resolve().parent.parent / "data")
+    from .startup import StartupScreen, phase_message, set_cover_message, start_cover
+    screen = StartupScreen(args.fullscreen)
+    screen.present()
+    set_cover_message("起動中…")
+    workspace = window = None
     try:
+        from .app import MainWindow
+        from .session import WorkspaceSession
+        supplied_path = args.file.expanduser().resolve() if args.file else None
+        directory = (args.state_dir.expanduser().resolve() if args.state_dir else
+                     supplied_path.parent if supplied_path else Path(__file__).resolve().parent.parent / "data")
         workspace = WorkspaceSession.restore(directory, supplied_path)
-    except (OSError, ValueError) as error:
-        QMessageBox.critical(None, "保存先を開けません", str(error))
-        return 1
-    session = workspace.sessions[workspace.active_index]
-    outline = workspace.outlines[workspace.active_index]
-    window = MainWindow(outline, session.store, session=session, workspace=workspace)
-    window.showFullScreen() if args.fullscreen else window.show()
-    try:
+        session = workspace.sessions[workspace.active_index]
+        outline = workspace.outlines[workspace.active_index]
+        window = MainWindow(outline, session.store, session=session, workspace=workspace)
+        window.prepare_relaunch = lambda: start_cover(window.relaunch_request["fullscreen"],
+                                                     phase_message(window.relaunch_request))
+        screen.finish_when_ready(window)
+        window.showFullScreen() if args.fullscreen else window.show()
         result = app.exec_()
         return window.relaunch_request or result
+    except Exception as error:
+        screen.fail("アプリを起動できません", str(error))
+        return 1
     finally:
-        workspace.close()
-        window.deleteLater()
+        screen.dismiss()
+        if workspace is not None:
+            workspace.close()
+        if window is not None:
+            window.deleteLater()
         app.sendPostedEvents(None, QEvent.DeferredDelete)
 
 

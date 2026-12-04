@@ -116,6 +116,7 @@ class RestartEntryTests(unittest.TestCase):
         self.application.sendPostedEvents.side_effect = lambda *args: calls.append("deferred-delete")
         self.application.exec_.return_value = 0
         with patch("pomera.session.WorkspaceSession.restore", return_value=workspace), \
+                patch("pomera.startup.StartupScreen"), \
                 patch("pomera.app.MainWindow", return_value=window):
             result = entry.run_window(self.args, self.application)
         self.assertEqual(result, self.request)

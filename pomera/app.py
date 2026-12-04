@@ -533,6 +533,7 @@ class MainWindow(QMainWindow):
         self._active_index = self.workspace.active_index
         self._tab_states = []
         self.relaunch_request = None
+        self.prepare_relaunch = None
         self.settings = QSettings(str(self.session.directory / "pomera-settings.ini"), QSettings.IniFormat)
         self.theme = self.settings.value("appearance/theme", "dark")
         if self.theme not in THEMES:
@@ -805,6 +806,9 @@ class MainWindow(QMainWindow):
         linux_menu = QMenu("Linux", self)
         self.linux_terminal_action = linux_menu.addAction("端末を開く", self.open_linux_terminal)
         self.linux_desktop_action = linux_menu.addAction("デスクトップへ", self.open_linux_desktop)
+        linux_menu.addSeparator()
+        linux_menu.addAction("起動時の黒画面を設定", lambda: self.configure_quiet_boot("enable"))
+        linux_menu.addAction("起動時の黒画面を解除", lambda: self.configure_quiet_boot("disable"))
         linux = sys.platform.startswith("linux")
         for action in (self.linux_terminal_action, self.linux_desktop_action):
             action.setVisible(linux)
@@ -875,6 +879,15 @@ class MainWindow(QMainWindow):
         return not self.dirty or self.save(show_error=True)
 
     def open_linux_terminal(self):
+        return self._launch_linux_terminal([], str(self.workspace.directory))
+
+    def configure_quiet_boot(self, action):
+        directory = str(Path(__file__).resolve().parent.parent)
+        return self._launch_linux_terminal(
+            ["--disable-server", "--hold", "--execute", sys.executable, "-m", "pomera.quiet_boot", action,
+             "--state-dir", str(self.workspace.directory.resolve())], directory)
+
+    def _launch_linux_terminal(self, arguments, directory):
         if not self._prepare_linux_escape():
             return False
         terminal = shutil.which("xfce4-terminal")
@@ -882,7 +895,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "端末を開けません", "xfce4-terminal が見つかりません。")
             return False
         self.desktop_controller.release()
-        result = QProcess.startDetached(terminal, [], str(self.workspace.directory))
+        result = QProcess.startDetached(terminal, arguments, directory)
         started = result[0] if isinstance(result, tuple) else result
         if not started:
             self.desktop_controller.set_active(True)
@@ -902,7 +915,7 @@ class MainWindow(QMainWindow):
 
     def _check_relaunch_available(self, update):
         directory = Path(__file__).resolve().parent.parent
-        paths = [directory / "pomera/relaunch.py"]
+        paths = [directory / "pomera/relaunch.py", directory / "pomera/startup.py"]
         if update:
             paths.append(directory / "update.py")
         for path in paths:
@@ -1777,6 +1790,13 @@ class MainWindow(QMainWindow):
                     "原稿の再開情報を保存できません。\n\n" + str(error))
                 event.ignore()
                 return
+            if self.prepare_relaunch is not None:
+                try:
+                    self.prepare_relaunch()
+                except OSError as error:
+                    QMessageBox.critical(self, "再起動を開始できません", str(error))
+                    event.ignore()
+                    return
         self.sync_controller.close()
         self.sleep_controller.close()
         self.brightness_controller.close()

@@ -1,3 +1,3 @@
 """Pomera Outliner — an offline, keyboard-first outline editor."""
 
-__version__ = "0.7.25"
+__version__ = "0.7.26"

@@ -313,10 +313,12 @@ class CanvasView(QAbstractScrollArea):
 
     def apply_theme(self):
         colors = self.window.colors
-        self.editor.setStyleSheet(
+        stylesheet = (
             f"QPlainTextEdit {{ background: {colors['active']}; color: {colors['text']}; "
             f"border: 1px solid {colors['link']}; padding: 5px; "
             f"selection-background-color: {colors['selection']}; selection-color: {colors['selection_text']}; }}")
+        if self.editor.styleSheet() != stylesheet:
+            self.editor.setStyleSheet(stylesheet)
         self.viewport().update()
 
     def _changed(self):

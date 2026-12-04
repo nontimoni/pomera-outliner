@@ -12,6 +12,7 @@ class TabPeekController(QObject):
         self.shell = window.centralWidget()
         self.application = QApplication.instance()
         self.active = False
+        self._confirm_key = None
         self._closed = False
         self.strip.hide()
         self.application.installEventFilter(self)
@@ -30,6 +31,7 @@ class TabPeekController(QObject):
 
     def cancel(self):
         self.active = False
+        self._confirm_key = None
         self.strip.hide()
 
     def eventFilter(self, watched, event):
@@ -46,6 +48,14 @@ class TabPeekController(QObject):
         if (kind == QEvent.Show and isinstance(watched, QWidget) and watched.isWindow()
                 and watched is not self.window and watched.windowType() != Qt.ToolTip):
             self.cancel()
+        # Confirming a tab must not repeat Enter into the manuscript after the
+        # strip disappears. Resume normal Enter only after physical release.
+        if (kind in (QEvent.ShortcutOverride, QEvent.KeyPress, QEvent.KeyRelease)
+                and self._confirm_key == event.key()):
+            if kind == QEvent.KeyRelease and not event.isAutoRepeat():
+                self._confirm_key = None
+            event.accept()
+            return True
         if (not isinstance(watched, QWidget) or QWidget.window(watched) is not self.window
                 or not self.window.isVisible() or QApplication.activeModalWidget() is not None
                 or QApplication.activePopupWidget() is not None):
@@ -67,10 +77,14 @@ class TabPeekController(QObject):
                 self.cancel() if self.active else self.reveal()
             event.accept()
             return True
-        if self.active and event.key() in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Escape) and event.modifiers() == Qt.NoModifier:
+        confirm = event.key() in (Qt.Key_Return, Qt.Key_Enter)
+        plain = event.modifiers() == Qt.NoModifier or (confirm and event.modifiers() == Qt.KeypadModifier)
+        if self.active and event.key() in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Escape, Qt.Key_Return, Qt.Key_Enter) and plain:
             if kind == QEvent.KeyPress:
-                if event.key() == Qt.Key_Escape:
+                if event.key() in (Qt.Key_Escape, Qt.Key_Return, Qt.Key_Enter):
                     self.cancel()
+                    if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+                        self._confirm_key = event.key()
                 else:
                     step = -1 if event.key() == Qt.Key_Left else 1
                     index = max(0, min(self.window.tabs.count() - 1, self.window._active_index + step))

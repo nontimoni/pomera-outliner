@@ -218,6 +218,60 @@ class TabPeekTests(unittest.TestCase):
         QTest.keyClick(view, Qt.Key_F3)
         self.assert_hidden()
 
+    def test_enter_confirms_selected_tab_without_editing_text_or_note(self):
+        self.window.new_document()
+        second = self.window.outline.selected_id
+        self.window.outline.set_text(second, "選んだ原稿の本文")
+        self.window.outline.set_note(second, "選んだ原稿のノート")
+        self.window.view.rebuild(second)
+        self.window.save()
+        for mode in ("horizontal", "vertical"):
+            self.window.set_writing_mode(mode)
+            for field in ("text", "note"):
+                for key, modifiers in ((Qt.Key_Return, Qt.NoModifier), (Qt.Key_Enter, Qt.KeypadModifier)):
+                    with self.subTest(mode=mode, field=field, key=key):
+                        self.window.view.begin_edit(second, field, cursor=3)
+                        self.editor.setSelection(3, 2)
+                        self.window.tabs.setCurrentIndex(0)
+                        self.toggle()
+                        QTest.keyClick(self.editor, Qt.Key_Right)
+                        self.assertEqual(self.window._active_index, 1)
+                        before = self.snapshot()
+                        document = self.window.outline.to_dict()
+                        QTest.keyClick(self.editor, key, modifiers)
+                        self.assert_hidden()
+                        self.assertEqual(self.window._active_index, 1)
+                        self.assertEqual(self.snapshot(), before)
+                        self.assertEqual(self.window.outline.to_dict(), document)
+
+    def test_confirming_enter_repeat_is_consumed_until_release(self):
+        self.window.view.begin_edit(self.first, cursor=10)
+        before = self.window.outline.to_dict()
+        self.toggle()
+        QTest.keyPress(self.editor, Qt.Key_Return)
+        self.assert_hidden()
+        for kind in (QEvent.KeyRelease, QEvent.KeyPress, QEvent.KeyPress):
+            self.app.sendEvent(self.editor, QKeyEvent(kind, Qt.Key_Return, Qt.NoModifier, "", True))
+        self.assertEqual(self.window.outline.to_dict(), before)
+        QTest.keyRelease(self.editor, Qt.Key_Return)
+        QTest.keyClick(self.editor, Qt.Key_Return)
+        self.assertNotEqual(self.window.outline.to_dict(), before)
+
+    def test_enter_closes_tabs_without_starting_canvas_edit(self):
+        self.window.new_document(kind="thinkdraw")
+        view = self.window.view
+        node = self.window.outline.create_text("キャンバスの文字", 100, 90)
+        view.rebuild()
+        view._select_keyboard(node)
+        before = self.window.outline.to_dict()
+        for key in (Qt.Key_Return, Qt.Key_Enter):
+            QTest.keyClick(view, Qt.Key_F3)
+            QTest.keyClick(view, key)
+            self.assert_hidden()
+            self.assertEqual(self.window.outline.to_dict(), before)
+            self.assertEqual(view.selection, {node})
+            self.assertFalse(view.editor.isVisible())
+
     def test_auto_repeat_does_not_hide_or_reopen_cancelled_overlay(self):
         self.press()
         for kind in (QEvent.KeyRelease, QEvent.KeyPress):

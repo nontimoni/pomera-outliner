@@ -1079,8 +1079,14 @@ class MainWindow(QMainWindow):
                 or (event.key() == Qt.Key_F10 and event.modifiers() == Qt.ShiftModifier))
 
     def eventFilter(self, watched, event):
-        if watched is self and event.type() == QEvent.WindowDeactivate:
+        kind = event.type()
+        if watched is self and kind == QEvent.WindowDeactivate:
             self.menu_key.cancel()
+        # Most application events are paints/layout/style notifications. They
+        # cannot invoke a command menu and must not walk its widget tree.
+        if kind not in (QEvent.ShortcutOverride, QEvent.KeyPress, QEvent.KeyRelease,
+                        QEvent.InputMethod, QEvent.ContextMenu):
+            return super().eventFilter(watched, event)
         if (not self.isVisible() or not isinstance(watched, QWidget)
                 or getattr(self, "view", None) is None):
             return super().eventFilter(watched, event)
@@ -1090,7 +1096,6 @@ class MainWindow(QMainWindow):
             if event.type() in (QEvent.KeyPress, QEvent.KeyRelease):
                 self.menu_key.cancel()
             return super().eventFilter(watched, event)
-        kind = event.type()
         if kind == QEvent.InputMethod or self.view.composing:
             self.menu_key.cancel()
         elif kind in (QEvent.KeyPress, QEvent.KeyRelease) and self.menu_key.handle_key(event):
@@ -1320,8 +1325,9 @@ class MainWindow(QMainWindow):
             (QPalette.PlaceholderText, c["muted"]), (QPalette.Link, c["link"]),
         ):
             palette.setColor(role, QColor(color))
-        self.setPalette(palette)
-        self.setStyleSheet(f"""
+        if self.palette() != palette:
+            self.setPalette(palette)
+        stylesheet = f"""
             QMainWindow, QWidget#shell, QDialog, QDialog QWidget {{ background: {c['background']}; color: {c['text']}; }}
             QDialog QLineEdit, QDialog QPlainTextEdit, QDialog QTextEdit,
             QDialog QAbstractItemView, QDialog QComboBox, QDialog QSpinBox {{
@@ -1359,13 +1365,22 @@ class MainWindow(QMainWindow):
             QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
             QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
             QToolTip {{ background: {c['active']}; color: {c['text']}; border: 1px solid {c['border']}; }}
-        """)
+        """
+        # Reapplying an identical stylesheet repolishes every descendant,
+        # including hidden manuscript views. Switching tabs needs no such work.
+        if self.styleSheet() != stylesheet:
+            self.setStyleSheet(stylesheet)
         for editor in (() if self.is_canvas() else (self.view.title_edit, self.view.note_edit)):
             editor_palette = QPalette(palette)
             editor_palette.setColor(QPalette.Base, QColor(c["active"]))
-            editor.setPalette(editor_palette)
-            editor.setStyleSheet(f"background: {c['active']}; color: {c['text']}; border: none; selection-background-color: {c['selection']}; selection-color: {c['selection_text']};")
-        self.hint.setStyleSheet(f"font-size: 11px; color: {c['muted']};")
+            if editor.palette() != editor_palette:
+                editor.setPalette(editor_palette)
+            editor_style = f"background: {c['active']}; color: {c['text']}; border: none; selection-background-color: {c['selection']}; selection-color: {c['selection_text']};"
+            if editor.styleSheet() != editor_style:
+                editor.setStyleSheet(editor_style)
+        hint_style = f"font-size: 11px; color: {c['muted']};"
+        if self.hint.styleSheet() != hint_style:
+            self.hint.setStyleSheet(hint_style)
         self.theme_button.setText("背景：" + THEME_LABELS[self.theme])
         self.theme_button.setToolTip("青系・黒系・緑系の暗い背景から選びます")
         for key, action in self.theme_actions.items():
@@ -1861,7 +1876,7 @@ class MainWindow(QMainWindow):
                 "文字の編集中：\nEnter：次の文字　Tab：線でつながった文字\n"
                 "Shift+Enter：改行　Esc：配置操作に戻る\n\n"
                 "Ctrl / Command+Z：元に戻す　Ctrl / Command+0：全体表示\n"
-                "F3：原稿タブの表示／非表示　表示中は←→で切替（Escでも閉じる）\n"
+                "F3：原稿タブの表示／非表示　表示中は←→で切替、Enterで決定（Escでも閉じる）\n"
                 "F11：執筆だけの全画面／通常表示\n"
                 "メニューキー／Shift+F10：操作メニュー（矢印・Enter、Escで閉じる）\n"
                 "マウスでも操作できます。右ドラッグで移動、左ドラッグで接続。\n"
@@ -1887,4 +1902,4 @@ class MainWindow(QMainWindow):
                          "Tab単独：離したときに子項目へ\n"
                          "Shift+←→：文字選択（Shift+↑↓は画面送り）\n"
                          "Alt+←→：画面全体の左右移動\n\n")
-        QMessageBox.information(self, "キーボードで使う", vertical_keys + f"Enter：子項目を追加・カーソル以降を子へ移す\n文頭でEnterのあとBackspace：空の親へ本文を戻す\nTab / Shift+Tab：子にする / 一段上の階層へ戻す\n{root_move}：最上位の階層へ移す\n{move}+↑↓：子孫ごと上下へ移動\n{cmd}+↑↓：折りたたみ / 展開\n{zoom}+. / ,：ズーム / 親へ戻る\nShift+Enter：ノートを書く（Escで本文へ）\n{cmd}+Enter：完了の切り替え\n{cmd}+Shift+Backspace：枝を削除\n{cmd}+Z / Shift+Z：元に戻す / やり直す\n{cmd}+S：保存（Newは名前を指定、以後は上書き）\n{cmd}+Shift+S：名前をつけて保存 → 空の原稿\n{cmd}+Shift+W：文章の折り返しを切り替え\n{cmd}+O：原稿をタブで開く\n{cmd}+N：新しいタブ　{cmd}+W：タブを閉じる\nF3：原稿タブの表示／非表示　表示中は←→で切替（Escでも閉じる）\nCtrl+Tab / Ctrl+Shift+Tab：タブ切替　 F11：全画面\nメニューキー／Shift+F10：操作メニュー（矢印・Enter、Escで閉じる）\n\n丸い点：ズーム　三角：折りたたみ\n折り返しオン：横書きは右端、縦書きは下端で次の行・列へ。\n折り返しオフ：長い行はスクロールして読めます。\n\n日本語の変換中は、変換操作を優先します。")
+        QMessageBox.information(self, "キーボードで使う", vertical_keys + f"Enter：子項目を追加・カーソル以降を子へ移す\n文頭でEnterのあとBackspace：空の親へ本文を戻す\nTab / Shift+Tab：子にする / 一段上の階層へ戻す\n{root_move}：最上位の階層へ移す\n{move}+↑↓：子孫ごと上下へ移動\n{cmd}+↑↓：折りたたみ / 展開\n{zoom}+. / ,：ズーム / 親へ戻る\nShift+Enter：ノートを書く（Escで本文へ）\n{cmd}+Enter：完了の切り替え\n{cmd}+Shift+Backspace：枝を削除\n{cmd}+Z / Shift+Z：元に戻す / やり直す\n{cmd}+S：保存（Newは名前を指定、以後は上書き）\n{cmd}+Shift+S：名前をつけて保存 → 空の原稿\n{cmd}+Shift+W：文章の折り返しを切り替え\n{cmd}+O：原稿をタブで開く\n{cmd}+N：新しいタブ　{cmd}+W：タブを閉じる\nF3：原稿タブの表示／非表示　表示中は←→で切替、Enterで決定（Escでも閉じる）\nCtrl+Tab / Ctrl+Shift+Tab：タブ切替　 F11：全画面\nメニューキー／Shift+F10：操作メニュー（矢印・Enter、Escで閉じる）\n\n丸い点：ズーム　三角：折りたたみ\n折り返しオン：横書きは右端、縦書きは下端で次の行・列へ。\n折り返しオフ：長い行はスクロールして読めます。\n\n日本語の変換中は、変換操作を優先します。")

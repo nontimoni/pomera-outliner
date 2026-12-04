@@ -12,7 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from PyQt5.QtCore import Qt, QEvent, QProcess, QRect, QSettings, QTimer
-from PyQt5.QtGui import QColor, QContextMenuEvent, QFont, QFontMetrics, QPainter, QPolygon, QKeySequence, QPalette
+from PyQt5.QtGui import QColor, QContextMenuEvent, QFont, QFontMetrics, QKeyEvent, QPainter, QPolygon, QKeySequence, QPalette
 from PyQt5.QtCore import QPoint
 from PyQt5.QtWidgets import (
     QAbstractScrollArea, QAction, QActionGroup, QApplication, QHBoxLayout, QLabel, QLineEdit,
@@ -1052,7 +1052,11 @@ class MainWindow(QMainWindow):
         self.command_canvas.menuAction().setVisible(self.is_canvas())
         menu_top = self.tab_strip.geometry().bottom() + 1 if self.tab_strip.isVisible() else 8
         self.command_menu.popup(self.centralWidget().mapToGlobal(QPoint(8, menu_top)))
-        self.command_menu.setActiveAction(self.command_menu.actions()[0])
+        # setActiveAction(File) also opens its submenu in Qt. Select through
+        # keyboard navigation instead: the first real Down then reaches Edit,
+        # and Right/Enter explicitly opens the highlighted category.
+        self.command_menu.setActiveAction(None)
+        QApplication.sendEvent(self.command_menu, QKeyEvent(QEvent.KeyPress, Qt.Key_Down, Qt.NoModifier))
 
     def _restore_menu_focus(self):
         if (self.isVisible() and self.isActiveWindow()

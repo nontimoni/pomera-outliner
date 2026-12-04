@@ -147,6 +147,47 @@ class MenuKeyTests(unittest.TestCase):
         self.assertFalse(submenu.isVisible())
         self.assertIs(self.app.focusWidget(), editor)
 
+    def test_open_selects_file_without_opening_it_and_down_selects_edit(self):
+        editor = self.window.view.title_edit
+        for key, modifiers in ((Qt.Key_Menu, Qt.NoModifier), (Qt.Key_F10, Qt.ShiftModifier)):
+            with self.subTest(key=key):
+                menu = self.open_menu(editor, key, modifiers)
+                first = menu.actions()[0]
+                self.assertTrue(first.text().startswith("ファイル"))
+                self.assertIs(menu.activeAction(), first)
+                # Include Qt's delayed submenu popup, not just this event.
+                QTest.qWait(350)
+                self.assertFalse(first.menu().isVisible())
+                self.assertIs(self.app.activePopupWidget(), menu)
+                self.key(self.app.activePopupWidget(), Qt.Key_Down)
+                self.assertTrue(menu.activeAction().text().startswith("編集"))
+                self.assertIs(self.app.activePopupWidget(), menu)
+                self.key(menu, Qt.Key_Escape)
+                self.assertIs(self.app.focusWidget(), editor)
+
+    def test_category_enter_right_and_left_keep_keyboard_navigation_at_correct_level(self):
+        editor = self.window.view.title_edit
+        menu = self.open_menu(editor)
+        self.key(menu, Qt.Key_Down)
+        edit = menu.activeAction().menu()
+        self.key(menu, Qt.Key_Right)
+        self.assertTrue(edit.isVisible())
+        self.assertIs(self.app.activePopupWidget(), edit)
+        self.key(edit, Qt.Key_Left)
+        self.assertFalse(edit.isVisible())
+        self.assertIs(self.app.activePopupWidget(), menu)
+        self.assertIs(menu.activeAction().menu(), edit)
+        self.key(menu, Qt.Key_Down)
+        self.assertTrue(menu.activeAction().text().startswith("表示"))
+        view = menu.activeAction().menu()
+        self.key(menu, Qt.Key_Return)
+        self.assertTrue(view.isVisible())
+        self.key(view, Qt.Key_Escape)
+        self.assertTrue(menu.isVisible())
+        self.key(menu, Qt.Key_Escape)
+        self.assertFalse(menu.isVisible())
+        self.assertIs(self.app.focusWidget(), editor)
+
     def test_native_keyboard_context_event_does_not_open_a_second_popup(self):
         editor = self.window.view.title_edit
         editor.setFocus()

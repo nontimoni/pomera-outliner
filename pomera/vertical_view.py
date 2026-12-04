@@ -51,8 +51,11 @@ class VerticalOutlineView(OutlineView):
         self.title_layouts = {}
         self.note_layouts = {}
         self._row_bottoms = []
+        self._pan_bottoms = None
         self._in_layout = False
         self._stair_base_depth = 0
+        self._stair_anchor_id = None
+        self._stair_bases = {}
         self._stair_focus_id = None
         self._item_scroll = {}
         self._cursor_positions = {}
@@ -74,7 +77,7 @@ class VerticalOutlineView(OutlineView):
 
     def node_width(self, node_id, depth):
         node = self.outline.nodes[node_id]
-        height = self.wrap_height(depth)
+        height = self.wrap_height(depth, node_id)
         if node_id == self.edit_id:
             self.title_edit.wrap_height = height
             self.note_edit.wrap_height = height
@@ -97,20 +100,14 @@ class VerticalOutlineView(OutlineView):
             # widget/style. Use the same rendering key as VerticalEditor.
             if not editor.preedit and editor.text() == text and editor.font().toString() == font.toString():
                 return editor._layout()
-        return VerticalLayout(text, font, wrap_height=self.wrap_height(self.rows[self.row_lookup[node_id]][1]))
+        return VerticalLayout(text, font, wrap_height=self.wrap_height(self.rows[self.row_lookup[node_id]][1], node_id))
 
-    def display_depth(self, depth):
-        # An ancestor encountered after a deep anchor stays on the top step.
-        # The base is a snapshot from the last explicit page command. Tracking
-        # the anchor node's live depth would cancel a subsequent Tab indent.
-        return max(0, depth - self._stair_base_depth)
-
-    def frame_height(self, depth):
+    def frame_height(self, depth, node_id=None):
         return max(self.metrics.height() * 2 + 10,
-                   self.viewport().height() - 48 - self.display_depth(depth) * self.indent - 24)
+                   self.viewport().height() - 48 - self.display_depth(depth, node_id) * self.indent - 24)
 
-    def wrap_height(self, depth):
-        return self.frame_height(depth) if (self.outline.appearance or {}).get("wrap_lines", False) else None
+    def wrap_height(self, depth, node_id=None):
+        return self.frame_height(depth, node_id) if (self.outline.appearance or {}).get("wrap_lines", False) else None
 
     def item_scroll(self, node_id=None, field=None):
         return self._item_scroll.get((node_id or self.edit_id, field or self.edit_field), 0)
@@ -121,7 +118,7 @@ class VerticalOutlineView(OutlineView):
         layout = (self.title_layouts if field == "text" else self.note_layouts)[node_id]
         if node_id == self.edit_id and field == self.edit_field:
             layout = (self.title_edit if field == "text" else self.note_edit)._layout()
-        return max(0, layout.height - self.frame_height(depth))
+        return max(0, layout.height - self.frame_height(depth, node_id))
 
     def _clamp_item_scroll(self, node_id):
         for field in ("text", "note"):
@@ -149,12 +146,29 @@ class VerticalOutlineView(OutlineView):
         if has_note:
             height = max(height, note_height - self.item_scroll(node_id, "note"))
         # The larger clickable empty field is not manuscript content.
-        return width, 48 + self.display_depth(depth) * self.indent + height
+        return width, 48 + self.display_depth(depth, node_id) * self.indent + height
 
     def _refresh_item_scroll_extent(self, node_id):
         row = self.row_lookup[node_id]
         self._row_bottoms[row] = self.row_extent(node_id, self.rows[row][1])[1]
-        self.set_vertical_pan_range(max(self._row_bottoms, default=0) + 24)
+        self._pan_bottoms = None
+        self._update_vertical_pan_range()
+
+    def _update_vertical_pan_range(self):
+        # Earlier columns keep their original staircase, but once hidden to
+        # the right they must not add empty vertical scrolling to this page.
+        # Cache suffix maxima to avoid rescanning the document on page moves.
+        if self._pan_bottoms is None:
+            self._pan_bottoms = [0] * (len(self._row_bottoms) + 1)
+            for row in range(len(self._row_bottoms) - 1, -1, -1):
+                self._pan_bottoms[row] = max(self._row_bottoms[row], self._pan_bottoms[row + 1])
+        start = min(self.visible_row_indices().start, len(self._row_bottoms))
+        previous = self._in_layout
+        self._in_layout = True
+        try:
+            self.set_vertical_pan_range(self._pan_bottoms[start] + 24)
+        finally:
+            self._in_layout = previous
 
     def field_sizes(self, node_id):
         title = self.title_layouts[node_id]
@@ -168,7 +182,7 @@ class VerticalOutlineView(OutlineView):
         # The frame's top moves with the whole page, but its lower clipping
         # edge stays on screen so newly revealed continuation can be painted.
         # Keep wrap_height/frame_height independent of this pan: no reflow.
-        height = self.frame_height(self.rows[self.row_lookup[node_id]][1]) + self.verticalScrollBar().value()
+        height = self.frame_height(self.rows[self.row_lookup[node_id]][1], node_id) + self.verticalScrollBar().value()
         return title_width, height, note_width, height
 
     def recalculate_offsets(self):
@@ -183,11 +197,13 @@ class VerticalOutlineView(OutlineView):
 
     def _measure_offsets(self):
         # Pure layout work, with no intermediate editor geometry/IME updates.
+        self._ensure_stair_bases()
         self.title_layouts = {key: value for key, value in self.title_layouts.items() if key in self.row_lookup}
         self.note_layouts = {key: value for key, value in self.note_layouts.items() if key in self.row_lookup}
         self._item_scroll = {key: value for key, value in self._item_scroll.items() if key[0] in self.outline.nodes}
         self._cursor_positions = {key: value for key, value in self._cursor_positions.items() if key[0] in self.outline.nodes}
         self.widths, self._row_bottoms = [], []
+        self._pan_bottoms = None
         for node_id, depth in self.rows:
             self.node_width(node_id, depth)
             self._clamp_item_scroll(node_id)
@@ -208,7 +224,7 @@ class VerticalOutlineView(OutlineView):
                                                  last_start))
         self.verticalScrollBar().setPageStep(self.viewport().height())
         self.verticalScrollBar().setSingleStep(self.indent)
-        self.set_vertical_pan_range(max(self._row_bottoms, default=0) + 24)
+        self._update_vertical_pan_range()
 
     def update_scrollbars(self, damage=None):
         previous = self._in_layout
@@ -232,7 +248,7 @@ class VerticalOutlineView(OutlineView):
     def field_rects(self, row):
         node_id, depth = self.rows[row]
         right = self.viewport().width() - 24 - (self.offsets[row] - 16) + self.horizontalScrollBar().value()
-        top = 48 + self.display_depth(depth) * self.indent - self.verticalScrollBar().value()
+        top = 48 + self.display_depth(depth, node_id) * self.indent - self.verticalScrollBar().value()
         title_width, title_height, note_width, note_height = self.field_sizes(node_id)
         title = QRect(int(right - title_width), int(top), int(title_width), int(title_height))
         note = QRect(int(title.left() - 10 - note_width), int(top), int(note_width), int(note_height))
@@ -241,6 +257,9 @@ class VerticalOutlineView(OutlineView):
     def position_editor(self):
         if self.edit_id not in self.row_lookup or self.edit_id not in self.title_layouts:
             return
+        # Reanchor paths change the horizontal origin inside a layout batch;
+        # refresh here too, after that final origin has been chosen.
+        self._update_vertical_pan_range()
         title, note = self.field_rects(self.row_lookup[self.edit_id])
         with self.title_edit.input_update_batch(), self.note_edit.input_update_batch():
             self.title_edit.set_content_view(title, self.viewport().rect(), self.item_scroll(self.edit_id, "text"))
@@ -325,6 +344,7 @@ class VerticalOutlineView(OutlineView):
             delta = width - self.widths[row]
             self.widths[row] = width
             self._row_bottoms[row] = bottom
+            self._pan_bottoms = None
             if delta:
                 for index in range(row + 1, len(self.offsets)):
                     self.offsets[index] += delta
@@ -360,8 +380,10 @@ class VerticalOutlineView(OutlineView):
         if self._stair_focus_id != self.outline.focus_id:
             self._stair_focus_id = self.outline.focus_id
             self._stair_base_depth = 0
+            self._stair_anchor_id = None
         if reanchor:
             self._stair_base_depth = self.rows[self.row_lookup[node_id]][1]
+            self._stair_anchor_id = node_id
         self.edit_id, self.edit_field = node_id, field
         self.outline.selected_id = node_id
         self.composing = False
@@ -437,7 +459,7 @@ class VerticalOutlineView(OutlineView):
         elif caret.left() < 24:
             horizontal.setValue(horizontal.value() + 24 - caret.left())
         depth = self.rows[self.row_lookup[self.edit_id]][1]
-        needs_room = self.display_depth(depth) > self._visible_stair_depth()
+        needs_room = self.display_depth(depth, self.edit_id) > self._visible_stair_depth()
         if allow_rebase and (horizontal.value() != previous[0] or needs_room) and self._rebase_visible_staircase():
             self._scroll_to_caret(allow_rebase=False)
             return True
@@ -485,16 +507,21 @@ class VerticalOutlineView(OutlineView):
             minimum_base = self.rows[active_row][1] - self._visible_stair_depth()
             horizontal = self.horizontalScrollBar()
             within = horizontal.value() - (self.offsets[row] - 16)
-            if depth < minimum_base:
-                for candidate in range(row + 1, active_row + 1):
-                    if self.rows[candidate][1] >= minimum_base:
-                        row = candidate
-                        depth = self.rows[row][1]
-                        within = 0
-                        break
-            if depth == self._stair_base_depth and self.verticalScrollBar().value() == 0:
+            original_row = row
+            # A later shallow group resets the base, even when the current
+            # leader is deep. Advance past the last base that leaves too
+            # little height for the active item.
+            for candidate in range(row, active_row + 1):
+                if self.rows[candidate][1] < minimum_base:
+                    row = candidate + 1
+            if row != original_row:
+                within = 0
+            node_id, depth = self.rows[row]
+            if (node_id == self._stair_anchor_id and depth == self._stair_base_depth
+                    and self.verticalScrollBar().value() == 0):
                 return False
             self._stair_base_depth = depth
+            self._stair_anchor_id = node_id
             self._measure_offsets()
             self._update_scroll_ranges()
             horizontal.setValue(self.offsets[row] - 16 + min(within, self.widths[row] - ITEM_GAP))
@@ -572,6 +599,7 @@ class VerticalOutlineView(OutlineView):
             try:
                 with self.title_edit.input_update_batch(), self.note_edit.input_update_batch():
                     self._stair_base_depth = self.rows[anchor][1]
+                    self._stair_anchor_id = self.rows[anchor][0]
                     # Reflow at the new step height before choosing the final
                     # horizontal position; do not reload or move the caret.
                     self._measure_offsets()

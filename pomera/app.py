@@ -23,6 +23,7 @@ from .session import DocumentSession, WorkspaceSession, SaveAsTransitionError, d
 from .menu_key import BareMenuKey
 from .ime import ThemedLineEdit, ThemedPlainTextEdit
 from .battery import read_battery_status
+from .staircase import staircase_bases
 from .file_dialog import AppFileDialog as QFileDialog
 from . import __version__
 
@@ -140,6 +141,27 @@ class OutlineView(QAbstractScrollArea):
         self.widths = [self.node_width(node_id, depth) for node_id, depth in self.rows]
         self.recalculate_offsets()
         self.ensure_caret()
+
+    def _ensure_stair_bases(self):
+        anchor = self._stair_anchor_id
+        if anchor is not None and anchor not in self.row_lookup:
+            # Deleted or folded out of the visible outline: discard the old
+            # page origin rather than applying it to an unrelated branch.
+            self._stair_anchor_id = anchor = None
+            self._stair_base_depth = 0
+        key = (anchor, self._stair_base_depth)
+        if (getattr(self, "_stair_rows", None) is not self.rows
+                or getattr(self, "_stair_key", None) != key):
+            self._stair_bases = staircase_bases(self.rows, anchor, self._stair_base_depth)
+            self._stair_rows, self._stair_key = self.rows, key
+
+    def display_depth(self, depth, node_id=None):
+        if node_id is None:
+            return max(0, depth - self._stair_base_depth)
+        # rebuild measures rows before the subclass's layout pass; populate
+        # lazily and reuse the map for paint, hit testing and text layout.
+        self._ensure_stair_bases()
+        return max(0, depth - self._stair_bases.get(node_id, 0))
 
     def node_width(self, node_id, depth):
         node = self.outline.nodes[node_id]

@@ -11,7 +11,7 @@ from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication
 
 from pomera.app import MainWindow
-from pomera.model import Outline
+from pomera.model import Node, Outline
 from pomera.storage import AtomicStore
 
 
@@ -128,6 +128,55 @@ class VerticalGlobalScrollEdgeTests(unittest.TestCase):
         for _ in range(3):
             self.key(Qt.Key_Down, Qt.ControlModifier)
         self.assertEqual((bar.value(), bar.maximum()), (maximum, maximum))
+
+    def test_hidden_deep_ancestors_do_not_add_blank_global_scroll_after_reanchor(self):
+        for wrapped in (False, True):
+            with self.subTest(wrapped=wrapped):
+                self.outline.nodes = {}
+                self.outline.roots = ["depth-0"]
+                self.outline.focus_id = None
+                self.outline.selected_id = "depth-0"
+                for index in range(50):
+                    node_id = "depth-" + str(index)
+                    self.outline.nodes[node_id] = Node(
+                        node_id, "短文",
+                        parent="depth-" + str(index - 1) if index else None,
+                        children=["depth-" + str(index + 1)] if index < 49 else [])
+                self.view.rebuild("depth-0", cursor=0)
+                self.window.set_wrap_lines(wrapped)
+                self.view.begin_edit("depth-49", cursor=0, reanchor=True)
+                self.app.processEvents()
+                horizontal = self.view.horizontalScrollBar()
+                vertical = self.view.verticalScrollBar()
+                last_position = horizontal.value()
+                self.assertEqual(list(self.view.visible_row_indices()), [49])
+                self.assertEqual(self.view.field_rects(49)[0].top(), 48)
+                # The hidden original depths must not leave a scroll range
+                # that can move this one short, visible item into blank space.
+                self.assertEqual((vertical.value(), vertical.maximum()), (0, 0))
+                document = self.outline.to_dict()
+                for _ in range(3):
+                    self.key(Qt.Key_Down, Qt.ControlModifier)
+                self.assertEqual(vertical.value(), 0)
+                self.assertEqual(self.outline.to_dict(), document)
+
+                # Direct horizontal panning reveals the earlier deep rows
+                # without changing the page anchor or selecting another item.
+                horizontal.setValue(0)
+                self.app.processEvents()
+                self.assertEqual(self.view._stair_anchor_id, "depth-49")
+                self.assertGreater(vertical.maximum(), self.view.viewport().height())
+                vertical.setValue(vertical.maximum())
+                self.app.processEvents()
+                self.assertGreater(vertical.value(), 0)
+
+                # Returning to the last column must refresh and clamp the
+                # vertical range, including changes made inside layout batches.
+                horizontal.setValue(last_position)
+                self.app.processEvents()
+                self.assertEqual((vertical.value(), vertical.maximum()), (0, 0))
+                self.assertEqual(self.view.field_rects(49)[0].top(), 48)
+                self.assertEqual(self.outline.to_dict(), document)
 
 
 if __name__ == "__main__":

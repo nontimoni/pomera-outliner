@@ -8,6 +8,7 @@ from PyQt5.QtWidgets import QPlainTextEdit
 
 from .app import ITEM_GAP, OutlineView, python_position, utf16_position
 from .ime import ThemedPlainTextEdit
+from .staircase import staircase_bases
 from .vertical_view import OverflowIndicator
 
 
@@ -133,6 +134,8 @@ class WrappedOutlineView(OutlineView):
         self.documents = {}
         self._reflowing = False
         self._stair_base_depth = 0
+        self._stair_anchor_id = None
+        self._stair_bases = {}
         self._stair_focus_id = None
         self._cursor_positions = {}
         self._item_scroll = {}
@@ -140,6 +143,8 @@ class WrappedOutlineView(OutlineView):
         self._tab_held = self._tab_used = False
         self._overflow_indicators = []
         self._item_spacing = None
+        self._pan_widths_source = None
+        self._pan_widths_suffix = []
         super().__init__(window)
 
     def create_editors(self):
@@ -162,17 +167,14 @@ class WrappedOutlineView(OutlineView):
     def wrapped(self):
         return bool((self.outline.appearance or {}).get("wrap_lines", False))
 
-    def display_depth(self, depth):
-        return max(0, depth - self._stair_base_depth)
-
-    def field_width(self, depth):
-        return max(self.metrics.height() * 3, self.viewport().width() - 48 - self.display_depth(depth) * self.indent - 28)
+    def field_width(self, depth, node_id=None):
+        return max(self.metrics.height() * 3, self.viewport().width() - 48 - self.display_depth(depth, node_id) * self.indent - 28)
 
     def field_document(self, node_id, field):
         node = self.outline.nodes[node_id]
         depth = self.rows[self.row_lookup[node_id]][1]
         font = self.font_body if field == "text" else self.font_note
-        width = self.field_width(depth)
+        width = self.field_width(depth, node_id)
         key = (getattr(node, field), font.toString(), width, self.wrapped)
         cached = self.documents.get((node_id, field))
         if cached is None or cached[0] != key:
@@ -196,7 +198,7 @@ class WrappedOutlineView(OutlineView):
         return max(minimum, height)
 
     def node_width(self, node_id, depth):
-        return 48 + self.display_depth(depth) * self.indent + self.field_width(depth) + 4
+        return 48 + self.display_depth(depth, node_id) * self.indent + self.field_width(depth, node_id) + 4
 
     def node_height(self, node_id):
         has_note = self.outline.nodes[node_id].note or (node_id == self.edit_id and self.edit_field == "note")
@@ -211,12 +213,13 @@ class WrappedOutlineView(OutlineView):
         return max(height, self._item_spacing[1]) + ITEM_GAP
 
     def _measure_offsets(self):
+        self._ensure_stair_bases()
         self.widths = [self.node_width(node_id, depth) for node_id, depth in self.rows]
         self.documents = {key: value for key, value in self.documents.items() if key[0] in self.row_lookup}
         self._cursor_positions = {key: value for key, value in self._cursor_positions.items() if key[0] in self.outline.nodes}
         self._item_scroll = {key: value for key, value in self._item_scroll.items() if key[0] in self.outline.nodes}
         if self.edit_id in self.row_lookup:
-            width = self.field_width(self.rows[self.row_lookup[self.edit_id]][1])
+            width = self.field_width(self.rows[self.row_lookup[self.edit_id]][1], self.edit_id)
             self.title_edit.resize(width, self.title_edit.height())
             self.note_edit.resize(width, self.note_edit.height())
         self.offsets = [16]
@@ -240,8 +243,26 @@ class WrappedOutlineView(OutlineView):
                                                 self.offsets[-2] - 16 if self.rows else 0))
         self.horizontalScrollBar().setPageStep(self.viewport().width())
         self.horizontalScrollBar().setSingleStep(self.indent)
-        maximum = max(self.widths, default=0)
-        self.horizontalScrollBar().setRange(0, max(0, maximum + 24 - self.viewport().width()))
+        self._update_horizontal_pan_range()
+
+    def _update_horizontal_pan_range(self):
+        # Rows before the page keep their original indentation, but must not
+        # create blank sideways travel once they have left the screen. Cache
+        # suffix maxima when widths change so scrolling never rescans them.
+        if self._pan_widths_source is not self.widths:
+            self._pan_widths_source = self.widths
+            self._pan_widths_suffix = [0] * (len(self.widths) + 1)
+            for row in range(len(self.widths) - 1, -1, -1):
+                self._pan_widths_suffix[row] = max(self.widths[row], self._pan_widths_suffix[row + 1])
+        first = max(0, min(len(self.widths),
+                          bisect.bisect_right(self.offsets, self.verticalScrollBar().value() + 16) - 1))
+        maximum = self._pan_widths_suffix[first]
+        previous = self._reflowing
+        self._reflowing = True
+        try:
+            self.horizontalScrollBar().setRange(0, max(0, maximum + 24 - self.viewport().width()))
+        finally:
+            self._reflowing = previous
 
     def update_scrollbars(self, damage=None):
         previous = self._reflowing
@@ -270,12 +291,13 @@ class WrappedOutlineView(OutlineView):
     def position_editor(self):
         if self.edit_id not in self.row_lookup:
             return
+        self._update_horizontal_pan_range()
         row = self.row_lookup[self.edit_id]
         depth = self.rows[row][1]
-        x = 48 + self.display_depth(depth) * self.indent - self.horizontalScrollBar().value()
+        x = 48 + self.display_depth(depth, self.edit_id) * self.indent - self.horizontalScrollBar().value()
         y = self.offsets[row] - self.verticalScrollBar().value()
         height = self.field_height(self.edit_id, "text")
-        width = self.field_width(depth)
+        width = self.field_width(depth, self.edit_id)
         self.title_edit.setGeometry(x, y + 4, width, height - 4)
         self.note_edit.setGeometry(x, y + height + 4, width, self.field_height(self.edit_id, "note"))
         # The outer outline owns scrolling, including when the caret moves.
@@ -303,21 +325,28 @@ class WrappedOutlineView(OutlineView):
         # screen height across the reflow, including very long wrapped rows.
         depth = self.rows[self.row_lookup[self.edit_id]][1]
         leader = max(0, min(self.row_lookup[self.edit_id], bisect.bisect_right(self.offsets, bar.value() + 16) - 1))
-        base = self.rows[leader][1]
-        available = self.viewport().width() - 76 - self.display_depth(depth) * self.indent
-        if self.viewport().width() - 76 - max(0, depth - base) * self.indent < self.metrics.height() * 3:
-            # A large depth jump can exhaust the width even after rebasing
-            # at the visible leader. Bring the active item to the top then.
-            leader = self.row_lookup[self.edit_id]
-            base = depth
-        if base != self._stair_base_depth and (bar.value() != previous_scroll or available < self.metrics.height() * 3):
-            screen_y = editor.cursorRect().translated(editor.pos()).top()
-            self._stair_base_depth = base
-            self.recalculate_offsets()
-            delta = editor.cursorRect().translated(editor.pos()).top() - screen_y
-            bar.setValue(bar.value() + delta)
-            if leader == self.row_lookup[self.edit_id]:
-                bar.setValue(max(bar.value(), self.offsets[leader] - 16))
+        available = self.viewport().width() - 76 - self.display_depth(depth, self.edit_id) * self.indent
+        if bar.value() != previous_scroll or available < self.metrics.height() * 3:
+            anchor_id, base = self.rows[leader]
+            if (anchor_id, base) == (self._stair_anchor_id, self._stair_base_depth):
+                self._ensure_stair_bases()
+                proposed = self._stair_bases
+            else:
+                proposed = staircase_bases(self.rows, anchor_id, base)
+            next_depth = max(0, depth - proposed.get(self.edit_id, 0))
+            if self.viewport().width() - 76 - next_depth * self.indent < self.metrics.height() * 3:
+                # A later group keeps its own parent/child indentation. If it
+                # still leaves too little width, bring the active row to top.
+                leader = self.row_lookup[self.edit_id]
+                anchor_id, base = self.rows[leader]
+            if (anchor_id, base) != (self._stair_anchor_id, self._stair_base_depth):
+                screen_y = editor.cursorRect().translated(editor.pos()).top()
+                self._stair_anchor_id, self._stair_base_depth = anchor_id, base
+                self.recalculate_offsets()
+                delta = editor.cursorRect().translated(editor.pos()).top() - screen_y
+                bar.setValue(bar.value() + delta)
+                if leader == self.row_lookup[self.edit_id]:
+                    bar.setValue(max(bar.value(), self.offsets[leader] - 16))
         self.remember_scroll()
         self.update_overflow_indicators()
 
@@ -338,7 +367,7 @@ class WrappedOutlineView(OutlineView):
         if (node_id, field) == self._loaded_field:
             editor = self.title_edit if field == "text" else self.note_edit
             return editor.horizontalScrollBar().maximum()
-        width = self.field_width(self.rows[self.row_lookup[node_id]][1])
+        width = self.field_width(self.rows[self.row_lookup[node_id]][1], node_id)
         return max(0, math.ceil(self.field_document(node_id, field).idealWidth()) + 1 - width)
 
     def begin_edit(self, node_id, field="text", cursor=None, reanchor=False, page_offset=0, entry_direction=0):
@@ -347,7 +376,7 @@ class WrappedOutlineView(OutlineView):
         self.remember_scroll()
         old_offsets = self.offsets[:]
         old_page = (self.horizontalScrollBar().value(), self.verticalScrollBar().value(),
-                    self.viewport().size(), self._stair_base_depth)
+                    self.viewport().size(), self._stair_base_depth, self._stair_anchor_id)
         damage = QRegion()
         if self.edit_id in self.row_lookup:
             row = self.row_lookup[self.edit_id]
@@ -366,12 +395,15 @@ class WrappedOutlineView(OutlineView):
         if self._stair_focus_id != self.outline.focus_id:
             self._stair_focus_id = self.outline.focus_id
             self._stair_base_depth = 0
+            self._stair_anchor_id = None
+            self._stair_bases = {}
         self.edit_id, self.edit_field = node_id, field
         self.outline.selected_id = node_id
         self.composing = False
         depth = self.rows[self.row_lookup[node_id]][1]
-        if reanchor or self.viewport().width() - 76 - self.display_depth(depth) * self.indent < self.metrics.height() * 3:
+        if reanchor or self.viewport().width() - 76 - self.display_depth(depth, node_id) * self.indent < self.metrics.height() * 3:
             self._stair_base_depth = depth
+            self._stair_anchor_id = node_id
         node = self.outline.nodes[node_id]
         font = QFont(self.font_body)
         font.setStrikeOut(node.completed)
@@ -421,7 +453,7 @@ class WrappedOutlineView(OutlineView):
         self.loading = False
         self.ensure_caret()
         page = (self.horizontalScrollBar().value(), self.verticalScrollBar().value(),
-                self.viewport().size(), self._stair_base_depth)
+                self.viewport().size(), self._stair_base_depth, self._stair_anchor_id)
         if old_offsets != self.offsets or old_page != page:
             self.viewport().update()
         else:
@@ -466,7 +498,7 @@ class WrappedOutlineView(OutlineView):
         previous = self._reflowing
         self._reflowing = True
         try:
-            self._stair_base_depth = self.rows[leader + 1][1]
+            self._stair_anchor_id, self._stair_base_depth = self.rows[leader + 1]
             self._measure_offsets()
             self._update_scroll_ranges()
             bar.setValue(self.offsets[leader + 1] - 16)
@@ -490,12 +522,12 @@ class WrappedOutlineView(OutlineView):
             y = self.offsets[row] - sy + 4
             if y >= viewport.height():
                 break
-            x = 48 + self.display_depth(depth) * self.indent - self.horizontalScrollBar().value()
+            x = 48 + self.display_depth(depth, node_id) * self.indent - self.horizontalScrollBar().value()
             for field in ("text", "note"):
                 height = self.field_height(node_id, field)
                 if field == "note" and not (self.outline.nodes[node_id].note or (node_id, field) == self._loaded_field):
                     continue
-                rect = QRect(x, y, self.field_width(depth), height)
+                rect = QRect(x, y, self.field_width(depth, node_id), height)
                 visible = rect.intersected(viewport)
                 if visible.height() >= 10 and visible.width() >= 20:
                     scroll = min(self.item_scroll(node_id, field), self.item_scroll_maximum(node_id, field))
@@ -567,7 +599,7 @@ class WrappedOutlineView(OutlineView):
         for row in range(start, len(self.rows)):
             node_id, depth = self.rows[row]
             node = self.outline.nodes[node_id]
-            depth = self.display_depth(depth)
+            depth = self.display_depth(depth, node_id)
             y, x = self.offsets[row] - sy, 48 + depth * self.indent - sx
             if y > event.rect().bottom():
                 break
@@ -601,7 +633,7 @@ class WrappedOutlineView(OutlineView):
                 context.palette.setColor(context.palette.Text, QColor(colors["text" if field == "text" else "note"]))
                 painter.save()
                 dy = y + 4 + (self.field_height(node_id, "text") if field == "note" else 0)
-                width = self.field_width(self.rows[row][1])
+                width = self.field_width(self.rows[row][1], node_id)
                 clip = QRect(x, dy, width, self.field_height(node_id, field)).intersected(event.rect())
                 scroll = min(self.item_scroll(node_id, field), self.item_scroll_maximum(node_id, field))
                 painter.setClipRect(clip)
@@ -618,7 +650,7 @@ class WrappedOutlineView(OutlineView):
             return
         if event.button() == Qt.LeftButton and 0 <= row < len(self.rows):
             node_id, depth = self.rows[row]
-            x = 48 + self.display_depth(depth) * self.indent - self.horizontalScrollBar().value()
+            x = 48 + self.display_depth(depth, node_id) * self.indent - self.horizontalScrollBar().value()
             y = self.offsets[row] - self.verticalScrollBar().value()
             if x - 22 <= event.x() < x - 4:
                 if self.outline.nodes[node_id].children:

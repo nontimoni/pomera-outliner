@@ -756,7 +756,9 @@ class MainWindow(QMainWindow):
             theme_popup.addAction(action)
             self.theme_actions[key] = action
         self.theme_button.setMenu(theme_popup)
-        self.vertical_action = QAction("縦書き（右から左）", self)
+        # Display the key hint without registering a QAction shortcut, so an
+        # active input method can keep F4 before ordinary editor key handling.
+        self.vertical_action = QAction("縦書き（右から左）\tF4", self)
         self.vertical_action.setCheckable(True)
         self.vertical_action.triggered.connect(lambda checked: self.set_writing_mode("vertical" if checked else "horizontal"))
         view_menu.addAction(self.vertical_action)
@@ -1100,6 +1102,14 @@ class MainWindow(QMainWindow):
             self.menu_key.cancel()
         elif kind in (QEvent.KeyPress, QEvent.KeyRelease) and self.menu_key.handle_key(event):
             self.show_command_menu()
+            event.accept()
+            return True
+        if (kind in (QEvent.KeyPress, QEvent.KeyRelease) and event.key() == Qt.Key_F4
+                and event.modifiers() == Qt.NoModifier and window is self
+                and QApplication.activePopupWidget() is None
+                and not self.view.composing and not self.is_canvas()):
+            if kind == QEvent.KeyPress and not event.isAutoRepeat():
+                self.set_writing_mode("horizontal" if self.writing_mode == "vertical" else "vertical")
             event.accept()
             return True
         if kind in (QEvent.ShortcutOverride, QEvent.KeyPress, QEvent.KeyRelease) and self._command_menu_key(event):
@@ -1902,4 +1912,4 @@ class MainWindow(QMainWindow):
                          "Tab単独：離したときに子項目へ\n"
                          "Shift+←→：文字選択（Shift+↑↓は画面送り）\n"
                          "Alt+←→：画面全体の左右移動\n\n")
-        QMessageBox.information(self, "キーボードで使う", vertical_keys + f"Enter：子項目を追加・カーソル以降を子へ移す\n文頭でEnterのあとBackspace：空の親へ本文を戻す\nTab / Shift+Tab：子にする / 一段上の階層へ戻す\n{root_move}：最上位の階層へ移す\n{move}+↑↓：子孫ごと上下へ移動\n{cmd}+↑↓：折りたたみ / 展開\n{zoom}+. / ,：ズーム / 親へ戻る\nShift+Enter：ノートを書く（Escで本文へ）\n{cmd}+Enter：完了の切り替え\n{cmd}+Shift+Backspace：枝を削除\n{cmd}+Z / Shift+Z：元に戻す / やり直す\n{cmd}+S：保存（Newは名前を指定、以後は上書き）\n{cmd}+Shift+S：名前をつけて保存 → 空の原稿\n{cmd}+Shift+W：文章の折り返しを切り替え\n{cmd}+O：原稿をタブで開く\n{cmd}+N：新しいタブ　{cmd}+W：タブを閉じる\nF3：原稿タブの表示／非表示　表示中は←→で切替、Enterで決定（Escでも閉じる）\nCtrl+Tab / Ctrl+Shift+Tab：タブ切替　 F11：全画面\nメニューキー／Shift+F10：操作メニュー（矢印・Enter、Escで閉じる）\n\n丸い点：ズーム　三角：折りたたみ\n折り返しオン：横書きは右端、縦書きは下端で次の行・列へ。\n折り返しオフ：長い行はスクロールして読めます。\n\n日本語の変換中は、変換操作を優先します。")
+        QMessageBox.information(self, "キーボードで使う", vertical_keys + f"Enter：子項目を追加・カーソル以降を子へ移す\n文頭でEnterのあとBackspace：空の親へ本文を戻す\nTab / Shift+Tab：子にする / 一段上の階層へ戻す\n{root_move}：最上位の階層へ移す\n{move}+↑↓：子孫ごと上下へ移動\n{cmd}+↑↓：折りたたみ / 展開\n{zoom}+. / ,：ズーム / 親へ戻る\nShift+Enter：ノートを書く（Escで本文へ）\n{cmd}+Enter：完了の切り替え\n{cmd}+Shift+Backspace：枝を削除\n{cmd}+Z / Shift+Z：元に戻す / やり直す\n{cmd}+S：保存（Newは名前を指定、以後は上書き）\n{cmd}+Shift+S：名前をつけて保存 → 空の原稿\n{cmd}+Shift+W：文章の折り返しを切り替え\n{cmd}+O：原稿をタブで開く\n{cmd}+N：新しいタブ　{cmd}+W：タブを閉じる\nF3：原稿タブの表示／非表示　表示中は←→で切替、Enterで決定（Escでも閉じる）\nCtrl+Tab / Ctrl+Shift+Tab：タブ切替\nF4：縦書き／横書き切替　 F11：全画面\nメニューキー／Shift+F10：操作メニュー（矢印・Enter、Escで閉じる）\n\n丸い点：ズーム　三角：折りたたみ\n折り返しオン：横書きは右端、縦書きは下端で次の行・列へ。\n折り返しオフ：長い行はスクロールして読めます。\n\n日本語の変換中は、変換操作を優先します。")

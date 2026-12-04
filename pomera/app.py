@@ -483,8 +483,10 @@ class OutlineView(QAbstractScrollArea):
             self.window.changed()
         elif key in (Qt.Key_Up, Qt.Key_Down) and shift and ((sys.platform == "darwin" and primary) or (sys.platform != "darwin" and alt)):
             self.window.mutate(lambda: self.outline.move(node_id, -1 if key == Qt.Key_Up else 1), node_id)
-        elif key in (Qt.Key_Up, Qt.Key_Down) and primary and not shift:
-            self.window.mutate(lambda: self.outline.set_collapsed(node_id, key == Qt.Key_Up), node_id)
+        elif key in (Qt.Key_Up, Qt.Key_Down) and mods == Qt.ControlModifier:
+            # Match Ctrl alone: Ctrl+Alt adjusts brightness and Ctrl+Shift
+            # keeps its existing movement/selection meaning.
+            self.pan_vertical(-1 if key == Qt.Key_Up else 1)
         elif key in (Qt.Key_Period, Qt.Key_Comma) and ((sys.platform == "darwin" and primary) or (sys.platform != "darwin" and alt)):
             self.window.zoom(node_id if key == Qt.Key_Period else self.outline.nodes[self.outline.focus_id].parent if self.outline.focus_id else None)
         elif key in (Qt.Key_Left, Qt.Key_Right) and mods == Qt.NoModifier:
@@ -756,7 +758,7 @@ class MainWindow(QMainWindow):
             theme_popup.addAction(action)
             self.theme_actions[key] = action
         self.theme_button.setMenu(theme_popup)
-        # Display F4/F5 hints without registering those QAction shortcuts, so
+        # Display function-key hints without registering those QAction shortcuts, so
         # an active input method gets them before ordinary editor key handling.
         self.vertical_action = QAction("縦書き（右から左）\tF4", self)
         self.vertical_action.setCheckable(True)
@@ -768,6 +770,13 @@ class MainWindow(QMainWindow):
         self.wrap_action.setAutoRepeat(False)
         self.wrap_action.triggered.connect(self.set_wrap_lines)
         view_menu.addAction(self.wrap_action)
+        self.fold_action = view_menu.addAction("選択項目を折りたたむ／展開する\tF6", self.toggle_selected_fold)
+        self.viewport_pan_actions = []
+        pan_modifier = "Command" if sys.platform == "darwin" else "Ctrl"
+        for label, arrow, direction in (("上", "↑", -1), ("下", "↓", 1)):
+            action = view_menu.addAction(f"画面全体を{label}へ（{pan_modifier}+{arrow}）")
+            action.triggered.connect(lambda checked=False, direction=direction: self.pan_outline_vertical(direction))
+            self.viewport_pan_actions.append(action)
         self.vertical_navigation_menu = view_menu.addMenu("縦書きの移動")
         for label, method, direction in (
                 ("左へ1項目送る（Tab+←）", "step_items", 1),
@@ -1104,15 +1113,17 @@ class MainWindow(QMainWindow):
             self.show_command_menu()
             event.accept()
             return True
-        if (kind in (QEvent.KeyPress, QEvent.KeyRelease) and event.key() in (Qt.Key_F4, Qt.Key_F5)
+        if (kind in (QEvent.KeyPress, QEvent.KeyRelease) and event.key() in (Qt.Key_F4, Qt.Key_F5, Qt.Key_F6)
                 and event.modifiers() == Qt.NoModifier and window is self
                 and QApplication.activePopupWidget() is None
                 and not self.view.composing and not self.is_canvas()):
             if kind == QEvent.KeyPress and not event.isAutoRepeat():
                 if event.key() == Qt.Key_F4:
                     self.set_writing_mode("horizontal" if self.writing_mode == "vertical" else "vertical")
-                else:
+                elif event.key() == Qt.Key_F5:
                     self.set_wrap_lines(not self.wrap_lines)
+                else:
+                    self.toggle_selected_fold()
             event.accept()
             return True
         if kind in (QEvent.ShortcutOverride, QEvent.KeyPress, QEvent.KeyRelease) and self._command_menu_key(event):
@@ -1184,12 +1195,47 @@ class MainWindow(QMainWindow):
             getattr(self.view, method)(direction)
             self.view.focus_editor()
 
+    def pan_outline_vertical(self, direction):
+        if not self.is_canvas() and not self.view.composing:
+            self.view.pan_vertical(direction)
+
+    def can_toggle_fold(self):
+        if self.is_canvas():
+            return False
+        node_id = getattr(self.view, "edit_id", None)
+        node = self.outline.nodes.get(node_id)
+        # The zoom root always shows its children; do not change an invisible
+        # folded flag there or on a leaf with no children to hide.
+        return node is not None and bool(node.children) and node_id != self.outline.focus_id
+
+    def toggle_selected_fold(self):
+        if not self.can_toggle_fold() or self.view.composing:
+            return
+        node_id, field = self.view.edit_id, self.view.edit_field
+        editor = self.view.title_edit if field == "text" else self.view.note_edit
+        if getattr(editor, "preedit", ""):
+            return
+        cursor = editor.textCursor()
+        position, anchor = cursor.position(), cursor.anchor()
+        text = getattr(self.outline.nodes[node_id], field)
+        self.outline.toggle_collapse(node_id)
+        self.view.rebuild(node_id, cursor=python_position(text, position), field=field)
+        editor = self.view.title_edit if field == "text" else self.view.note_edit
+        cursor = editor.textCursor()
+        cursor.setPosition(anchor)
+        cursor.setPosition(position, cursor.KeepAnchor)
+        editor.setTextCursor(cursor)
+        self.view.ensure_caret()
+        self.changed()
+
     def update_writing_controls(self):
         canvas = self.is_canvas()
         self.writing_button.setEnabled(not canvas)
         self.writing_button.setVisible(not canvas)
         self.vertical_action.setEnabled(not canvas)
         self.wrap_action.setEnabled(not canvas)
+        for action in self.viewport_pan_actions:
+            action.setEnabled(not canvas)
         self.wrap_action.setChecked(not canvas and self.wrap_lines)
         vertical = not canvas and self.writing_mode == "vertical"
         self.writing_button.setChecked(vertical)
@@ -1484,6 +1530,8 @@ class MainWindow(QMainWindow):
         self.update_status()
 
     def update_status(self):
+        if hasattr(self, "fold_action"):
+            self.fold_action.setEnabled(self.can_toggle_fold())
         if not hasattr(self, "status"):
             return
         state = "保存できません — メモリ内に編集中の内容を保持" if self.last_error else "保存待ち…" if self.dirty else "保存済み"
@@ -1915,4 +1963,4 @@ class MainWindow(QMainWindow):
                          "Tab単独：離したときに子項目へ\n"
                          "Shift+←→：文字選択（Shift+↑↓は画面送り）\n"
                          "Alt+←→：画面全体の左右移動\n\n")
-        QMessageBox.information(self, "キーボードで使う", vertical_keys + f"Enter：子項目を追加・カーソル以降を子へ移す\n文頭でEnterのあとBackspace：空の親へ本文を戻す\nTab / Shift+Tab：子にする / 一段上の階層へ戻す\n{root_move}：最上位の階層へ移す\n{move}+↑↓：子孫ごと上下へ移動\n{cmd}+↑↓：折りたたみ / 展開\n{zoom}+. / ,：ズーム / 親へ戻る\nShift+Enter：ノートを書く（Escで本文へ）\n{cmd}+Enter：完了の切り替え\n{cmd}+Shift+Backspace：枝を削除\n{cmd}+Z / Shift+Z：元に戻す / やり直す\n{cmd}+S：保存（Newは名前を指定、以後は上書き）\n{cmd}+Shift+S：名前をつけて保存 → 空の原稿\nF5 / {cmd}+Shift+W：文章の折り返しを切り替え\n{cmd}+O：原稿をタブで開く\n{cmd}+N：新しいタブ　{cmd}+W：タブを閉じる\nF3：原稿タブの表示／非表示　表示中は←→で切替、Enterで決定（Escでも閉じる）\nCtrl+Tab / Ctrl+Shift+Tab：タブ切替\nF4：縦書き／横書き切替　 F11：全画面\nメニューキー／Shift+F10：操作メニュー（矢印・Enter、Escで閉じる）\n\n丸い点：ズーム　三角：折りたたみ\n折り返しオン：横書きは右端、縦書きは下端で次の行・列へ。\n折り返しオフ：長い行はスクロールして読めます。\n\n日本語の変換中は、変換操作を優先します。")
+        QMessageBox.information(self, "キーボードで使う", vertical_keys + f"Enter：子項目を追加・カーソル以降を子へ移す\n文頭でEnterのあとBackspace：空の親へ本文を戻す\nTab / Shift+Tab：子にする / 一段上の階層へ戻す\n{root_move}：最上位の階層へ移す\n{move}+↑↓：子孫ごと上下へ移動\n{cmd}+↑↓：編集対象を変えず画面全体を上下スクロール\nF6：選択項目の折りたたみ／展開\n{zoom}+. / ,：ズーム / 親へ戻る\nShift+Enter：ノートを書く（Escで本文へ）\n{cmd}+Enter：完了の切り替え\n{cmd}+Shift+Backspace：枝を削除\n{cmd}+Z / Shift+Z：元に戻す / やり直す\n{cmd}+S：保存（Newは名前を指定、以後は上書き）\n{cmd}+Shift+S：名前をつけて保存 → 空の原稿\nF5 / {cmd}+Shift+W：文章の折り返しを切り替え\n{cmd}+O：原稿をタブで開く\n{cmd}+N：新しいタブ　{cmd}+W：タブを閉じる\nF3：原稿タブの表示／非表示　表示中は←→で切替、Enterで決定（Escでも閉じる）\nCtrl+Tab / Ctrl+Shift+Tab：タブ切替\nF4：縦書き／横書き切替　 F11：全画面\nメニューキー／Shift+F10：操作メニュー（矢印・Enter、Escで閉じる）\n\n丸い点：ズーム　三角：折りたたみ\n折り返しオン：横書きは右端、縦書きは下端で次の行・列へ。\n折り返しオフ：長い行はスクロールして読めます。\n\n日本語の変換中は、変換操作を優先します。")

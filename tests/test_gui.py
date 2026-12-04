@@ -177,7 +177,7 @@ class GuiTests(unittest.TestCase):
         child = self.outline.add_after(self.first, "非表示になる子")
         self.outline.indent(child)
         self.view.rebuild(self.first)
-        self.key(Qt.Key_Up, Qt.ControlModifier)
+        self.key(Qt.Key_F6)
         self.assertNotIn(child, self.view.row_lookup)
         self.assertIn(child, self.outline.nodes)
         self.key(Qt.Key_Backspace, Qt.ControlModifier | Qt.ShiftModifier)
@@ -186,7 +186,7 @@ class GuiTests(unittest.TestCase):
         self.key(Qt.Key_Z, Qt.ControlModifier)
         self.assertIn(child, self.outline.nodes)
         self.assertNotIn(child, self.view.row_lookup)
-        self.key(Qt.Key_Down, Qt.ControlModifier)
+        self.key(Qt.Key_F6)
         self.assertIn(child, self.view.row_lookup)
 
     def test_save_failure_keeps_dirty_and_refuses_close(self):

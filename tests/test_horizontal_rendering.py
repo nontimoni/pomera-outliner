@@ -105,6 +105,75 @@ class HorizontalRenderingTests(unittest.TestCase):
         self.assertTrue(document.call_args_list)
         self.assertEqual({call.args[0] for call in document.call_args_list}, {self.second})
 
+    def test_arrow_item_movement_keeps_unrelated_row_and_page_stationary(self):
+        self.outline.set_note(self.first, "")
+        for wrapped in (False, True):
+            with self.subTest(wrapped=wrapped):
+                self.window.set_wrap_lines(wrapped)
+                self.view.rebuild(self.first, cursor=1)
+                self.view.verticalScrollBar().setValue(0)
+                self.app.processEvents()
+                self.assertEqual(self.view.node_height(self.first), self.view.node_height(self.second))
+                offsets = list(self.view.offsets)
+                scroll = (self.view.horizontalScrollBar().value(), self.view.verticalScrollBar().value())
+                unrelated = QRect(0, self.view.offsets[2] + 2,
+                                  self.view.viewport().width(), self.view.node_height(self.third) - 4)
+                self.assertTrue(self.view.viewport().rect().contains(unrelated))
+                probe = PaintProbe(self.view.viewport())
+                try:
+                    for key, selected in ((Qt.Key_Down, self.second), (Qt.Key_Up, self.first),
+                                          (Qt.Key_Down, self.second), (Qt.Key_Up, self.first)):
+                        probe.regions.clear()
+                        QTest.keyClick(self.view.title_edit, key)
+                        self.app.processEvents()
+                        self.assertEqual(self.view.edit_id, selected)
+                        self.assertEqual(self.view.offsets, offsets)
+                        self.assertEqual((self.view.horizontalScrollBar().value(),
+                                          self.view.verticalScrollBar().value()), scroll)
+                        self.assertFalse(any(region.intersects(unrelated) for region in probe.regions),
+                                         [region.boundingRect().getRect() for region in probe.regions])
+                finally:
+                    self.view.viewport().removeEventFilter(probe)
+
+    def test_item_movement_partial_pixels_match_full_repaint(self):
+        self.window.theme = "black"
+        self.window.apply_theme()
+        for wrapped in (False, True):
+            for field in ("text", "note"):
+                with self.subTest(wrapped=wrapped, field=field):
+                    self.window.set_wrap_lines(wrapped)
+                    self.outline.set_text(self.first, "最初の本文")
+                    self.outline.set_text(self.second, "次の本文")
+                    self.outline.set_note(self.first, "最初の補足")
+                    self.outline.set_note(self.second, "次の補足")
+                    if not wrapped:
+                        # Leaving a horizontally scrolled field must restore
+                        # its static text at the same saved scroll position.
+                        getattr(self.outline, "set_" + field)(self.first, "長い文章" * 100)
+                        getattr(self.outline, "set_" + field)(self.second, "別の長文" * 100)
+                    self.view.rebuild(self.first, field=field, cursor=0)
+                    self.app.processEvents()
+                    editor = self.view.title_edit if field == "text" else self.view.note_edit
+                    if not wrapped:
+                        editor.setCursorPosition(len(editor.text()))
+                        self.app.processEvents()
+                        self.assertGreater(editor.horizontalScrollBar().value(), 0)
+                    for selected, key in ((self.second, Qt.Key_Down), (self.first, Qt.Key_Up)):
+                        if field == "text":
+                            QTest.keyClick(self.view.title_edit, key)
+                        else:
+                            self.view.begin_edit(selected, field, cursor=len(getattr(self.outline.nodes[selected], field)))
+                        self.app.processEvents()
+                        self.assertEqual(self.view.edit_id, selected)
+                        partial = self.window.screen().grabWindow(self.window.winId()).toImage()
+                        self.assertFalse(partial.isNull())
+                        self.view.viewport().update()
+                        self.view.title_edit.viewport().update()
+                        self.view.note_edit.viewport().update()
+                        self.app.processEvents()
+                        full = self.window.screen().grabWindow(self.window.winId()).toImage()
+                        self.assertEqual(partial, full)
+
     def test_partial_paint_matches_full_after_preedit_growth_scroll_and_cancel(self):
         for wrapped in (False, True):
             self.window.set_wrap_lines(wrapped)

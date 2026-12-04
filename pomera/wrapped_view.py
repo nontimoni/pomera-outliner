@@ -3,7 +3,7 @@ import bisect
 import math
 
 from PyQt5.QtCore import QEvent, QPoint, QRect, QRectF, Qt, pyqtSignal
-from PyQt5.QtGui import QColor, QFont, QFontMetricsF, QKeyEvent, QPainter, QPolygon, QTextCursor, QTextDocument, QTextOption
+from PyQt5.QtGui import QColor, QFont, QFontMetricsF, QKeyEvent, QPainter, QPolygon, QRegion, QTextCursor, QTextDocument, QTextOption
 from PyQt5.QtWidgets import QPlainTextEdit
 
 from .app import ITEM_GAP, OutlineView, python_position, utf16_position
@@ -345,14 +345,24 @@ class WrappedOutlineView(OutlineView):
         if node_id not in self.row_lookup:
             return
         self.remember_scroll()
+        old_offsets = self.offsets[:]
+        old_page = (self.horizontalScrollBar().value(), self.verticalScrollBar().value(),
+                    self.viewport().size(), self._stair_base_depth)
+        damage = QRegion()
+        if self.edit_id in self.row_lookup:
+            row = self.row_lookup[self.edit_id]
+            damage += QRect(0, self.offsets[row] - old_page[1], self.viewport().width(),
+                            self.offsets[row + 1] - self.offsets[row])
         old_editor = self.title_edit if self.edit_field == "text" else self.note_edit
         old_x = old_editor.cursorRect().x()
         selection_changed = self.outline.selected_id != node_id
         if self._loaded_field != (node_id, field):
             self.outline.boundary()
         self.loading = True
-        self.title_edit.hide()
-        self.note_edit.hide()
+        # Reuse the visible editor when moving between items. Hiding it on
+        # every arrow key exposes the underlying row and forces another paint.
+        editor = self.title_edit if field == "text" else self.note_edit
+        (self.note_edit if field == "text" else self.title_edit).hide()
         if self._stair_focus_id != self.outline.focus_id:
             self._stair_focus_id = self.outline.focus_id
             self._stair_base_depth = 0
@@ -365,35 +375,60 @@ class WrappedOutlineView(OutlineView):
         node = self.outline.nodes[node_id]
         font = QFont(self.font_body)
         font.setStrikeOut(node.completed)
-        self.title_edit.setFont(font)
-        self.title_edit.setText(node.text)
-        self.note_edit.setText(node.note)
+        if self.title_edit.font() != font:
+            self.title_edit.setFont(font)
+        if self.title_edit.text() != node.text:
+            self.title_edit.setText(node.text)
+        if self.note_edit.text() != node.note:
+            self.note_edit.setText(node.note)
         self._loaded_field = (node_id, field)
-        self.recalculate_offsets()
-        editor = self.title_edit if field == "text" else self.note_edit
-        text = getattr(node, field)
-        position = self._cursor_positions.get((node_id, field), len(text)) if cursor is None else cursor
-        editor.setCursorPosition(utf16_position(text, position))
-        editor.horizontalScrollBar().setValue(self.item_scroll(node_id, field))
-        if entry_direction:
-            edge = editor.textCursor()
-            edge.movePosition(QTextCursor.Start if entry_direction > 0 else QTextCursor.End)
-            y = editor.cursorRect(edge).center().y()
-            editor.setTextCursor(editor.cursorForPosition(QPoint(old_x, y)))
-        if reanchor:
-            self.horizontalScrollBar().setValue(0)
-            page_offset = min(page_offset, max(0, self.node_height(node_id) - self.metrics.height() - 8))
-            self.verticalScrollBar().setValue(self.offsets[self.row_lookup[node_id]] - 16 + page_offset)
-            # Place the caret on this page, so ensuring it cannot rewind to
-            # a remembered position on an earlier page of a long item.
-            field_offset = self.field_height(node_id, "text") if field == "note" else 0
-            editor.setTextCursor(editor.cursorForPosition(QPoint(0, max(0, page_offset - field_offset))))
-        self.position_editor()
-        editor.show()
+        previous = self._reflowing
+        self._reflowing = True
+        try:
+            # Measure and clamp first; apply only the final editor geometry.
+            # A selection-only move does not invalidate every outline row.
+            self._measure_offsets()
+            self._update_scroll_ranges()
+            if reanchor:
+                self.horizontalScrollBar().setValue(0)
+                page_offset = min(page_offset, max(0, self.node_height(node_id) - self.metrics.height() - 8))
+                self.verticalScrollBar().setValue(self.offsets[self.row_lookup[node_id]] - 16 + page_offset)
+            self.position_editor()
+            # A previously hidden note does not settle its wrapped layout
+            # until shown. Settle it at the final size before hit-testing.
+            editor.show()
+            text = getattr(node, field)
+            position = self._cursor_positions.get((node_id, field), len(text)) if cursor is None else cursor
+            editor.setCursorPosition(utf16_position(text, position))
+            editor.horizontalScrollBar().setValue(self.item_scroll(node_id, field))
+            if entry_direction:
+                edge = editor.textCursor()
+                edge.movePosition(QTextCursor.Start if entry_direction > 0 else QTextCursor.End)
+                y = editor.cursorRect(edge).center().y()
+                editor.setTextCursor(editor.cursorForPosition(QPoint(old_x, y)))
+            if reanchor:
+                # Place the caret on this page, so ensuring it cannot rewind to
+                # a remembered position on an earlier page of a long item.
+                field_offset = self.field_height(node_id, "text") if field == "note" else 0
+                # Qt may scroll its internal viewport while restoring the
+                # remembered cursor. This page offset is document-relative.
+                editor.verticalScrollBar().setValue(0)
+                editor.setTextCursor(editor.cursorForPosition(QPoint(0, max(0, page_offset - field_offset))))
+            editor.verticalScrollBar().setValue(0)
+        finally:
+            self._reflowing = previous
         editor.setFocus(Qt.OtherFocusReason)
         self.loading = False
         self.ensure_caret()
-        self.viewport().update()
+        page = (self.horizontalScrollBar().value(), self.verticalScrollBar().value(),
+                self.viewport().size(), self._stair_base_depth)
+        if old_offsets != self.offsets or old_page != page:
+            self.viewport().update()
+        else:
+            row = self.row_lookup[node_id]
+            damage += QRect(0, self.offsets[row] - page[1], self.viewport().width(),
+                            self.offsets[row + 1] - self.offsets[row])
+            self.viewport().update(damage.intersected(QRegion(self.viewport().rect())))
         self.window.update_status()
         if selection_changed:
             self.window.changed()

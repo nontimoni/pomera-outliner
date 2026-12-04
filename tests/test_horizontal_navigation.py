@@ -270,6 +270,53 @@ class HorizontalNavigationTests(unittest.TestCase):
         self.key(Qt.Key_Up, Qt.ShiftModifier)
         self.assert_caret_visible()
 
+    def test_page_down_from_short_item_enters_next_page_of_long_field(self):
+        self.outline.set_text(self.first, "short")
+        long_text = "あいうえお" * 400
+        self.window.set_wrap_lines(True)
+        for field in ("text", "note"):
+            with self.subTest(field=field):
+                self.outline.set_text(self.second, long_text if field == "text" else "補足")
+                self.outline.set_note(self.second, long_text if field == "note" else "")
+                self.view.rebuild(self.first, cursor=3)
+                self.view.verticalScrollBar().setValue(0)
+                self.app.processEvents()
+                before = self.outline.to_dict()["nodes"]
+                page_height = self.view.viewport().height()
+
+                self.key(Qt.Key_PageDown)
+
+                self.assertEqual((self.view.edit_id, self.view.edit_field), (self.second, field))
+                # A single page key enters the next screen, not the distant
+                # end exposed by the editor's previous, one-line geometry.
+                self.assertGreater(self.view.verticalScrollBar().value(), page_height // 2)
+                self.assertLessEqual(self.view.verticalScrollBar().value(), page_height)
+                editor = self.view.title_edit if field == "text" else self.view.note_edit
+                self.assertGreater(editor.cursorPosition(), 0)
+                self.assertLess(editor.cursorPosition(), len(long_text) // 2)
+                self.assertEqual(editor.verticalScrollBar().value(), 0)
+                self.assert_caret_visible()
+                self.assertEqual(self.outline.to_dict()["nodes"], before)
+
+    def test_tab_down_from_short_item_starts_long_item_at_top(self):
+        self.outline.set_text(self.first, "short")
+        self.outline.set_text(self.second, "あいうえお" * 400)
+        self.window.set_wrap_lines(True)
+        self.view.begin_edit(self.second, cursor=1900)
+        self.view.begin_edit(self.first, cursor=3)
+        self.app.processEvents()
+        before = self.outline.to_dict()["nodes"]
+
+        self.chord(Qt.Key_Down)
+
+        self.assertEqual(self.view.edit_id, self.second)
+        self.assertEqual(self.view.title_edit.cursorPosition(), 0)
+        self.assertEqual(self.view.title_edit.verticalScrollBar().value(), 0)
+        self.assertEqual(self.view.offsets[self.view.row_lookup[self.second]]
+                         - self.view.verticalScrollBar().value(), 16)
+        self.assert_caret_visible()
+        self.assertEqual(self.outline.to_dict()["nodes"], before)
+
     def test_resize_theme_and_typing_keep_frame_stable_and_markers_outside_text(self):
         self.chord(Qt.Key_Right)
         editor = self.view.title_edit

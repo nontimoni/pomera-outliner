@@ -113,8 +113,9 @@ class GuiTests(unittest.TestCase):
 
     def test_horizontal_scroll_and_long_text(self):
         self.type_text("長い文章" * 1000)
-        self.assertGreater(self.view.horizontalScrollBar().maximum(), 1000)
-        self.assertGreater(self.view.horizontalScrollBar().value(), 0)
+        self.assertGreater(self.view.item_scroll_maximum(), 1000)
+        self.assertGreater(self.view.item_scroll(), 0)
+        self.assertEqual(self.view.horizontalScrollBar().maximum(), 0)
         self.assertEqual(len(self.outline.nodes[self.first].text), 4000)
         self.assertTrue(self.window.save())
         self.assertEqual(self.store.load().nodes[self.first].text, "長い文章" * 1000)
@@ -128,7 +129,9 @@ class GuiTests(unittest.TestCase):
             parent = node_id
         self.view.rebuild(parent)
         self.assertEqual(self.view.rows[-1], (parent, 1600))
-        self.assertGreater(self.view.horizontalScrollBar().maximum(), 40000)
+        self.assertEqual(self.view.horizontalScrollBar().maximum(), 0)
+        self.assertEqual(self.view.title_edit.x(), 48 + self.view.display_depth(1600) * self.view.indent)
+        self.assertGreater(self.view.title_edit.width(), 200)
         self.assertGreater(self.view.verticalScrollBar().maximum(), 40000)
         self.window.zoom(parent)
         self.assertEqual(self.view.rows, [(parent, 0)])

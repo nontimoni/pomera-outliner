@@ -291,14 +291,13 @@ class BoundaryScrollTests(unittest.TestCase):
                 self.view.title_edit.selectAll()
                 self.text("文章" * 200)
                 bar = self.view.verticalScrollBar() if mode == "vertical" else self.view.horizontalScrollBar()
-                self.assertGreater(self.view.item_scroll_maximum() if mode == "vertical" else bar.maximum(), 0)
+                self.assertGreater(self.view.item_scroll_maximum(), 0)
                 bar.setValue(bar.maximum())
                 self.view.title_edit.selectAll()
                 self.text("短文")
                 self.assertEqual((bar.minimum(), bar.maximum(), bar.value()), (0, 0, 0))
                 self.assertEqual(self.outline.nodes[self.first].text, "短文")
-                if mode == "vertical":
-                    self.assertEqual((self.view.item_scroll(), self.view.item_scroll_maximum()), (0, 0))
+                self.assertEqual((self.view.item_scroll(), self.view.item_scroll_maximum()), (0, 0))
 
     def test_large_font_empty_field_does_not_create_fake_vertical_overflow(self):
         self.window.set_font_size(72)

@@ -775,6 +775,19 @@ class MainWindow(QMainWindow):
             action = self.vertical_navigation_menu.addAction(label)
             action.triggered.connect(lambda checked=False, method=method, direction=direction:
                                      self.navigate_vertical(method, direction))
+        self.horizontal_navigation_menu = view_menu.addMenu("横書きの移動")
+        for label, method, direction in (
+                ("下へ1項目送る（Tab+↓）", "step_items", 1),
+                ("上へ1項目戻る（Tab+↑）", "step_items", -1),
+                ("下へ画面送り（Shift+↓）", "page_items", 1),
+                ("上へ画面送り（Shift+↑）", "page_items", -1),
+                ("項目の先頭へ（Tab+←）", "jump_item_edge", -1),
+                ("項目の末尾へ（Tab+→）", "jump_item_edge", 1),
+                ("画面全体を左へ（Alt+←）", "pan_horizontal", -1),
+                ("画面全体を右へ（Alt+→）", "pan_horizontal", 1)):
+            action = self.horizontal_navigation_menu.addAction(label)
+            action.triggered.connect(lambda checked=False, method=method, direction=direction:
+                                     self.navigate_horizontal(method, direction))
         if sys.platform.startswith("linux"):
             candidate_menu = view_menu.addMenu("変換候補の配色")
             candidate_menu.addAction("黒い候補ウィンドウにする（入力・アプリ再起動）", lambda: self.set_candidate_theme(True))
@@ -1102,10 +1115,8 @@ class MainWindow(QMainWindow):
         if self.writing_mode == "vertical":
             from .vertical_view import VerticalOutlineView
             return VerticalOutlineView(self)
-        if self.wrap_lines:
-            from .wrapped_view import WrappedOutlineView
-            return WrappedOutlineView(self)
-        return OutlineView(self)
+        from .wrapped_view import WrappedOutlineView
+        return WrappedOutlineView(self)
 
     def _canvas_hint(self, view, message):
         if getattr(self, "view", None) is view and hasattr(self, "hint"):
@@ -1138,6 +1149,11 @@ class MainWindow(QMainWindow):
             getattr(self.view, method)(direction)
             self.view.focus_editor()
 
+    def navigate_horizontal(self, method, direction):
+        if not self.is_canvas() and self.writing_mode == "horizontal" and not self.view.composing:
+            getattr(self.view, method)(direction)
+            self.view.focus_editor()
+
     def update_writing_controls(self):
         canvas = self.is_canvas()
         self.writing_button.setEnabled(not canvas)
@@ -1149,7 +1165,8 @@ class MainWindow(QMainWindow):
         self.writing_button.setChecked(vertical)
         self.vertical_action.setChecked(vertical)
         self.vertical_navigation_menu.setEnabled(vertical)
-        self.hint.setText(self.view.keyboard_status() if canvas else "Tab+←→ 1項目ずつ   ·   Tab+↑↓ 項目の先頭・末尾" if vertical else "Enter 子項目   ·   Tab 階層   ·   Shift+Enter ノート")
+        self.horizontal_navigation_menu.setEnabled(not canvas and not vertical)
+        self.hint.setText(self.view.keyboard_status() if canvas else "Tab+←→ 1項目ずつ   ·   Tab+↑↓ 項目の先頭・末尾" if vertical else "Tab+↑↓ 1項目ずつ   ·   Tab+←→ 項目の先頭・末尾")
         self.hint.setToolTip(self.hint.text() + "\nF1で操作一覧")
         self._update_fullscreen_ui()
 
@@ -1341,7 +1358,7 @@ class MainWindow(QMainWindow):
         self.update_status()
         if self.is_canvas():
             self.view.apply_theme()
-        elif self.writing_mode == "vertical":
+        else:
             self.view.update_overflow_indicators()
         controller = getattr(self, "sync_controller", None)
         if controller is not None and controller.dialog is not None:
@@ -1842,5 +1859,14 @@ class MainWindow(QMainWindow):
                          "Tabを押しながら↑↓：項目の先頭／末尾へ\n"
                          "Tab単独：離したときに子項目へ\n"
                          f"{cmd}+Shift+←→：列方向の文字選択\n"
-                         "Alt+↑↓：画面全体の上下移動\n\n") if self.writing_mode == "vertical" else ""
+                         "Alt+↑↓：画面全体の上下移動\n\n") if self.writing_mode == "vertical" else (
+                         "横書き：Tab+↑↓で1項目ずつ移動し、上端・左端で編集\n"
+                         "Shift+↑↓／PageUp・PageDown：画面単位で移動\n"
+                         "←→：文字移動、見切れた本文だけ項目内スクロール\n"
+                         "↑↓：折り返し行の移動、端から隣の項目へ\n"
+                         "最後の項目でさらに↓：上の項目を1つずつ隠す\n"
+                         "Tab+←→：項目の先頭／末尾へ\n"
+                         "Tab単独：離したときに子項目へ\n"
+                         "Shift+←→：文字選択（Shift+↑↓は画面送り）\n"
+                         "Alt+←→：画面全体の左右移動\n\n")
         QMessageBox.information(self, "キーボードで使う", vertical_keys + f"Enter：子項目を追加・カーソル以降を子へ移す\n文頭でEnterのあとBackspace：空の親へ本文を戻す\nTab / Shift+Tab：子にする / 一段上の階層へ戻す\n{root_move}：最上位の階層へ移す\n{move}+↑↓：子孫ごと上下へ移動\n{cmd}+↑↓：折りたたみ / 展開\n{zoom}+. / ,：ズーム / 親へ戻る\nShift+Enter：ノートを書く（Escで本文へ）\n{cmd}+Enter：完了の切り替え\n{cmd}+Shift+Backspace：枝を削除\n{cmd}+Z / Shift+Z：元に戻す / やり直す\n{cmd}+S：保存（Newは名前を指定、以後は上書き）\n{cmd}+Shift+S：名前をつけて保存 → 空の原稿\n{cmd}+Shift+W：文章の折り返しを切り替え\n{cmd}+O：原稿をタブで開く\n{cmd}+N：新しいタブ　{cmd}+W：タブを閉じる\nCtrl+Tab / Ctrl+Shift+Tab：タブ切替　 F11：全画面\nメニューキー／Shift+F10：操作メニュー（矢印・Enter、Escで閉じる）\n\n丸い点：ズーム　三角：折りたたみ\n折り返しオン：横書きは右端、縦書きは下端で次の行・列へ。\n折り返しオフ：長い行はスクロールして読めます。\n\n日本語の変換中は、変換操作を優先します。")

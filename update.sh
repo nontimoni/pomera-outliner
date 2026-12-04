@@ -1,4 +1,5 @@
 #!/bin/sh
+# If execute permission is missing, run: sh ./update.sh [arguments]
 # Git is not required. This script never installs system packages.
 set -eu
 pomera_update_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

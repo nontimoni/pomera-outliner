@@ -1,4 +1,5 @@
 #!/bin/sh
+# If execute permission is missing, this launcher can also be run with sh.
 pomera_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1
 "$pomera_dir/launch.sh" "$@"
 pomera_status=$?

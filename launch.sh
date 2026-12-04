@@ -1,4 +1,5 @@
 #!/bin/sh
+# If a ZIP extraction lost execute permission, run: sh ./launch.sh [arguments]
 # Use an existing interpreter; installation is an explicit setup step.
 set -eu
 pomera_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

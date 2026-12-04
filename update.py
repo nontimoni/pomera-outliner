@@ -44,6 +44,7 @@ REQUIRED_FILES = {
 }
 ROOT_FILES = {"launch.sh", "launch.command", "update.py", "update.sh",
               "requirements.txt", "README.md", "VALIDATION.md", "PERFORMANCE.md"}
+EXECUTABLE_FILES = {"launch.sh", "launch.command", "update.sh"}
 
 
 class UpdateError(Exception):
@@ -256,7 +257,8 @@ def apply_update(app_dir, files, commit):
                                      "version": version}, ensure_ascii=False, indent=2) + "\n").encode()
     targets = {name: _safe_target(app_dir, name) for name in payload}
     changed = {name: content for name, content in payload.items()
-               if not targets[name].exists() or targets[name].read_bytes() != content}
+               if not targets[name].exists() or targets[name].read_bytes() != content
+               or (name in EXECUTABLE_FILES and not targets[name].stat().st_mode & stat.S_IXUSR)}
     if not changed:
         return None
     backup_root = app_dir.parent / ("." + app_dir.name + "-updates")
@@ -273,7 +275,7 @@ def apply_update(app_dir, files, commit):
             staged = stage / name
             staged.parent.mkdir(parents=True, exist_ok=True)
             staged.write_bytes(content)
-            mode = 0o755 if name in {"launch.sh", "launch.command", "update.sh"} else 0o644
+            mode = 0o755 if name in EXECUTABLE_FILES else 0o644
             staged.chmod(mode)
             if targets[name].exists():
                 original = backup / name

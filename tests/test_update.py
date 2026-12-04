@@ -86,6 +86,52 @@ class GitHubUpdateTests(unittest.TestCase):
         self.assertIsNone(update.apply_update(self.app_dir, files, COMMIT))
         self.assertEqual(set(backup.parent.iterdir()), backups)
 
+    def test_unchanged_launch_scripts_regain_execute_permission(self):
+        files = application_files()
+        files["launch.command"] = b"#!/bin/sh\nexit 0\n"
+        first_backup = update.apply_update(self.app_dir, files, COMMIT)
+        scripts = ("launch.sh", "launch.command", "update.sh")
+        for name in scripts:
+            (self.app_dir / name).chmod(0o644)
+        before = snapshot(self.app_dir)
+        untouched = self.app_dir / "pomera/app.py"
+        untouched.chmod(0o600)
+        before_stat = untouched.stat()
+
+        backup = update.apply_update(self.app_dir, files, COMMIT)
+
+        self.assertIsNotNone(backup)
+        self.assertNotEqual(backup, first_backup)
+        self.assertEqual(snapshot(self.app_dir), before)
+        manifest = json.loads((backup / "update-manifest.json").read_text())
+        self.assertEqual(manifest["files"], sorted(scripts))
+        for name in scripts:
+            self.assertEqual(stat.S_IMODE((self.app_dir / name).stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE((backup / name).stat().st_mode), 0o644)
+        self.assertEqual(untouched.stat().st_mode, before_stat.st_mode)
+        self.assertEqual(untouched.stat().st_mtime_ns, before_stat.st_mtime_ns)
+        self.assertIsNone(update.apply_update(self.app_dir, files, COMMIT))
+
+    def test_permission_repair_failure_restores_original_modes_and_contents(self):
+        files = application_files()
+        update.apply_update(self.app_dir, files, COMMIT)
+        for name in ("launch.sh", "update.sh"):
+            (self.app_dir / name).chmod(0o644)
+        before = snapshot(self.app_dir)
+        replace = os.replace
+
+        def fail_update_script(source, destination):
+            if Path(destination) == self.app_dir / "update.sh":
+                raise OSError("simulated SD write failure")
+            return replace(source, destination)
+
+        with patch.object(update.os, "replace", side_effect=fail_update_script):
+            with self.assertRaisesRegex(update.UpdateError, "元のアプリへ戻しました"):
+                update.apply_update(self.app_dir, files, COMMIT)
+        self.assertEqual(snapshot(self.app_dir), before)
+        for name in ("launch.sh", "update.sh"):
+            self.assertEqual(stat.S_IMODE((self.app_dir / name).stat().st_mode), 0o644)
+
     def test_failed_replacement_restores_existing_and_removes_new_files(self):
         before = snapshot(self.app_dir)
         replace = os.replace

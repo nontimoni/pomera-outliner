@@ -202,6 +202,7 @@ class VerticalOutlineView(OutlineView):
         self.note_layouts = {key: value for key, value in self.note_layouts.items() if key in self.row_lookup}
         self._item_scroll = {key: value for key, value in self._item_scroll.items() if key[0] in self.outline.nodes}
         self._cursor_positions = {key: value for key, value in self._cursor_positions.items() if key[0] in self.outline.nodes}
+        self._restart_item_fields.intersection_update(self._cursor_positions)
         self.widths, self._row_bottoms = [], []
         self._pan_bottoms = None
         for node_id, depth in self.rows:
@@ -374,6 +375,9 @@ class VerticalOutlineView(OutlineView):
         if node_id not in self.row_lookup:
             return
         self.remember_cursor()
+        if self.reset_departed_item_scroll(node_id, field):
+            cursor = 0 if cursor is None else cursor
+            entry_direction = 0
         selection_changed = self.outline.selected_id != node_id
         if self.edit_id != node_id or self.edit_field != field:
             self.outline.boundary()

@@ -91,15 +91,17 @@ class HorizontalNavigationTests(unittest.TestCase):
         self.chord(Qt.Key_Left)
         self.assertEqual((editor.cursorPosition(), self.view.item_scroll()), (0, 0))
 
-    def test_revisit_and_note_keep_independent_cursor_and_scroll(self):
+    def test_long_item_revisit_resets_cursor_but_same_item_note_switch_keeps_it(self):
         editor = self.view.title_edit
         editor.setCursorPosition(180)
         self.app.processEvents()
-        before = self.view.item_scroll()
+        self.assertGreater(self.view.item_scroll(), 0)
         self.view.begin_edit(self.second)
         self.view.begin_edit(self.first)
-        self.assertEqual(editor.cursorPosition(), 180)
-        self.assertEqual(self.view.item_scroll(), before)
+        self.assertEqual(editor.cursorPosition(), 0)
+        self.assertEqual(self.view.item_scroll(), 0)
+        editor.setCursorPosition(180)
+        before = self.view.item_scroll()
         self.outline.set_note(self.first, "ノート" * 200)
         self.view.begin_edit(self.first, "note", cursor=250)
         note_scroll = self.view.item_scroll()

@@ -110,19 +110,20 @@ class ItemScrollTests(unittest.TestCase):
             self.assertEqual(self.view.verticalScrollBar().value(), 0)
         self.assertEqual(self.view.title_edit.cursorPosition(), 2)
 
-    def test_item_revisit_restores_caret_and_scroll_without_moving_other_frame(self):
+    def test_long_item_revisit_starts_at_top_without_moving_other_frame(self):
         editor = self.view.title_edit
         editor.setCursorPosition(150)
-        offset = self.view.item_scroll()
+        self.assertGreater(self.view.item_scroll(), 0)
         frame = self.view.field_rects(0)
         self.key(Qt.Key_Left)
         self.assertEqual(self.view.edit_id, self.second)
         self.assertEqual(self.view.item_scroll(), 0)
+        self.assertEqual(self.view.item_scroll(self.first, "text"), 0)
         self.assertEqual(self.view.field_rects(0), frame)
         self.key(Qt.Key_Right)
         self.assertEqual(self.view.edit_id, self.first)
-        self.assertEqual(self.view.title_edit.cursorPosition(), 150)
-        self.assertEqual(self.view.item_scroll(), offset)
+        self.assertEqual(self.view.title_edit.cursorPosition(), 0)
+        self.assertEqual(self.view.item_scroll(), 0)
         self.assert_caret_visible()
 
     def test_title_and_note_offsets_are_independent_and_survive_switch(self):

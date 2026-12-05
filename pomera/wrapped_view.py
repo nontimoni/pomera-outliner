@@ -217,6 +217,7 @@ class WrappedOutlineView(OutlineView):
         self.widths = [self.node_width(node_id, depth) for node_id, depth in self.rows]
         self.documents = {key: value for key, value in self.documents.items() if key[0] in self.row_lookup}
         self._cursor_positions = {key: value for key, value in self._cursor_positions.items() if key[0] in self.outline.nodes}
+        self._restart_item_fields.intersection_update(self._cursor_positions)
         self._item_scroll = {key: value for key, value in self._item_scroll.items() if key[0] in self.outline.nodes}
         if self.edit_id in self.row_lookup:
             width = self.field_width(self.rows[self.row_lookup[self.edit_id]][1], self.edit_id)
@@ -374,6 +375,9 @@ class WrappedOutlineView(OutlineView):
         if node_id not in self.row_lookup:
             return
         self.remember_scroll()
+        if self.reset_departed_item_scroll(node_id, field):
+            cursor = 0 if cursor is None else cursor
+            entry_direction = 0
         old_offsets = self.offsets[:]
         old_page = (self.horizontalScrollBar().value(), self.verticalScrollBar().value(),
                     self.viewport().size(), self._stair_base_depth, self._stair_anchor_id)

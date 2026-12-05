@@ -84,6 +84,7 @@ class OutlineView(QAbstractScrollArea):
         self.edit_field = "text"
         self.composing = False
         self.loading = False
+        self._restart_item_fields = set()
         self.font_body = QFont(QApplication.font())
         self.font_body.setPointSize(window.font_size)
         self.font_note = QFont(self.font_body)
@@ -431,6 +432,25 @@ class OutlineView(QAbstractScrollArea):
             self.rebuild(parent)
             self.window.changed()
         return True
+
+    def reset_departed_item_scroll(self, node_id, field):
+        """Reset overflowing fields on departure and report a fresh entry."""
+        loaded = self._loaded_field
+        if loaded is not None and loaded[0] != node_id:
+            previous = loaded[0]
+            for old_field in ("text", "note"):
+                key = (previous, old_field)
+                overflowing = self._item_scroll.get(key, 0) > 0
+                if previous in self.row_lookup and previous in self.outline.nodes:
+                    overflowing |= self.item_scroll_maximum(previous, old_field) > 0
+                if overflowing:
+                    self._cursor_positions[key] = 0
+                    self._restart_item_fields.add(key)
+                self._item_scroll[key] = 0
+        key = (node_id, field)
+        restart = key in self._restart_item_fields
+        self._restart_item_fields.discard(key)
+        return restart
 
     def mousePressEvent(self, event):
         if event.button() != Qt.LeftButton:
@@ -2119,7 +2139,8 @@ class MainWindow(QMainWindow):
         root_move = "Command+Option+←" if sys.platform == "darwin" else "Alt+Shift+←"
         vertical_keys = ("縦書き：Tab+←→で1項目ずつ移動し、右端・最上段で編集\n"
                          "最後の項目の左端で←：空の子項目を追加\n"
-                         "空の末端の子項目で→：削除して親へ戻る\n"
+                         "選択中の空の末端の子項目で→：削除して親へ戻る\n"
+                         "長文から別項目へ移動：表示・カーソルを先頭へ戻す\n"
                          "Shift+←→：画面単位で移動\n"
                          "↑↓：表示端で、見切れた本文だけ項目内スクロール\n"
                          "Tabを押しながら↑↓：項目の先頭／末尾へ\n"
@@ -2131,7 +2152,8 @@ class MainWindow(QMainWindow):
                          "←→：文字移動、見切れた本文だけ項目内スクロール\n"
                          "↑↓：折り返し行の移動、端から隣の項目へ\n"
                          "最後の項目の最下行で↓：空の子項目を追加\n"
-                         "空の末端の子項目で↑：削除して親へ戻る\n"
+                         "選択中の空の末端の子項目で↑：削除して親へ戻る\n"
+                         "長文から別項目へ移動：表示・カーソルを先頭へ戻す\n"
                          "Tab+←→：項目の先頭／末尾へ\n"
                          "Tab単独：原稿の最上位へ／元の階層へ戻す\n"
                          "Shift+←→：文字選択（Shift+↑↓は画面送り）\n"

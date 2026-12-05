@@ -139,12 +139,13 @@ class TailChildArrowTests(unittest.TestCase):
                 text = window.outline.nodes["24"].text
                 view.begin_edit("24", cursor=len(text))
                 position = view.title_edit.cursorPosition()
+                overflow = view.item_scroll_maximum() > 0
                 self.key(window)
                 self.assertEqual(window.outline.nodes[view.edit_id].parent, "24")
                 self.assert_caret_visible(window)
                 self.key(window, False)
                 self.assertEqual(view.edit_id, "24")
-                self.assertEqual(view.title_edit.cursorPosition(), position)
+                self.assertEqual(view.title_edit.cursorPosition(), 0 if overflow else position)
                 self.assertEqual(window.outline.nodes["24"].text, text)
                 self.assert_caret_visible(window)
 
@@ -182,6 +183,36 @@ class TailChildArrowTests(unittest.TestCase):
                 self.assertEqual(window.view.edit_id, "0")
                 self.assertEqual(outline.nodes["0"].children, [sibling])
                 self.assertEqual(outline.nodes[sibling].text, "兄弟の本文")
+
+    def test_back_arrow_arrives_at_empty_child_before_a_second_press_deletes_it(self):
+        for mode in ("vertical", "horizontal"):
+            with self.subTest(mode=mode), self.fixture(mode) as window:
+                outline = window.outline
+                leaf = outline.split_to_child("0", len(outline.nodes["0"].text))
+                sibling = outline.add_after(leaf, "次の項目")
+                window.view.rebuild(sibling, cursor=0)
+                before = copy.deepcopy(outline.to_dict()["nodes"])
+                history = len(outline._undo)
+                self.key(window, False)
+                self.assertEqual(window.view.edit_id, leaf)
+                self.assertEqual(outline.to_dict()["nodes"], before)
+                self.assertEqual(len(outline._undo), history)
+                self.key(window, False)
+                self.assertNotIn(leaf, outline.nodes)
+                self.assertEqual(window.view.edit_id, "0")
+                self.assertIn(sibling, outline.nodes)
+
+    def test_back_arrow_on_parent_keeps_its_unselected_empty_child(self):
+        for mode in ("vertical", "horizontal"):
+            with self.subTest(mode=mode), self.fixture(mode) as window:
+                outline = window.outline
+                self.key(window)
+                leaf = window.view.edit_id
+                window.view.begin_edit("0", cursor=0)
+                before = copy.deepcopy(outline.to_dict()["nodes"])
+                self.key(window, False)
+                self.assertIn(leaf, outline.nodes)
+                self.assertEqual(outline.to_dict()["nodes"], before)
 
     def test_text_note_children_completed_and_whitespace_prevent_deletion(self):
         for mode, content in itertools.product(("vertical", "horizontal"), ("text", "note", "children", "completed", "space")):

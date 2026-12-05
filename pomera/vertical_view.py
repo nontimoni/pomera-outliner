@@ -756,8 +756,6 @@ class VerticalOutlineView(OutlineView):
         self.ensure_caret()
 
     def eventFilter(self, editor, event):
-        if self.handle_shift_tap(editor, event):
-            return True
         # Tab is a physical key, not a Qt modifier. Defer its root-level toggle
         # until release so Tab+arrows never change hierarchy before navigation.
         if event.type() == QEvent.FocusOut:

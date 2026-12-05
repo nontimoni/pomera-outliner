@@ -1,4 +1,4 @@
-"""A standalone Shift advances one page leader and performs Enter's split."""
+"""Shift+Enter advances one page leader and performs Enter's split."""
 import bisect
 import copy
 from contextlib import contextmanager
@@ -62,9 +62,9 @@ class ShiftChildTests(unittest.TestCase):
         row = max(0, min(len(view.rows) - 1, bisect.bisect_right(view.offsets, self.bar(window).value() + 16) - 1))
         return view.rows[row][0]
 
-    def shift(self, window):
+    def shift_enter(self, window):
         editor = window.view.title_edit if window.view.edit_field == "text" else window.view.note_edit
-        QTest.keyClick(editor, Qt.Key_Shift)
+        QTest.keyClick(editor, Qt.Key_Return, Qt.ShiftModifier)
         self.app.processEvents()
 
     def assert_caret_visible(self, window):
@@ -72,9 +72,9 @@ class ShiftChildTests(unittest.TestCase):
         rect = editor.caret_rect() if window.writing_mode == "vertical" else editor.cursorRect()
         self.assertTrue(window.view.viewport().rect().contains(rect.translated(editor.pos())), rect)
 
-    def test_release_splits_text_and_hides_only_one_leading_item(self):
-        for mode, wrap, pos in itertools.product(("vertical", "horizontal"), (False, True), (0, 2, 6)):
-            with self.subTest(mode=mode, wrap=wrap, pos=pos), self.fixture(mode, wrap) as window:
+    def test_key_press_splits_text_and_hides_only_one_leading_item(self):
+        for mode, wrap, pos, key in itertools.product(("vertical", "horizontal"), (False, True), (0, 2, 6), (Qt.Key_Return, Qt.Key_Enter)):
+            with self.subTest(mode=mode, wrap=wrap, pos=pos, key=key), self.fixture(mode, wrap) as window:
                 view, outline = window.view, window.outline
                 view.begin_edit("3", cursor=pos)
                 text = outline.nodes["3"].text
@@ -82,6 +82,9 @@ class ShiftChildTests(unittest.TestCase):
                 self.assertEqual(self.leader(window), "0")
                 QTest.keyPress(view.title_edit, Qt.Key_Shift)
                 self.assertEqual(outline.to_dict()["nodes"], before)
+                QTest.keyPress(view.title_edit, key, Qt.ShiftModifier)
+                self.assertEqual(len(outline.nodes), len(before) + 1)
+                QTest.keyRelease(view.title_edit, key, Qt.ShiftModifier)
                 QTest.keyRelease(view.title_edit, Qt.Key_Shift)
                 self.app.processEvents()
                 child = view.edit_id
@@ -103,6 +106,48 @@ class ShiftChildTests(unittest.TestCase):
                 self.assertEqual(window.outline.nodes[window.view.edit_id].parent, "3")
                 self.assertEqual(self.leader(window), "0")
 
+    def test_standalone_shift_does_nothing_on_press_and_release(self):
+        for mode in ("vertical", "horizontal"):
+            with self.subTest(mode=mode), self.fixture(mode) as window:
+                view = window.view
+                before = copy.deepcopy(window.outline.to_dict())
+                cursor = view.title_edit.cursorPosition()
+                page = self.bar(window).value()
+                for _ in range(3):
+                    QTest.keyPress(view.title_edit, Qt.Key_Shift)
+                    self.assertEqual(window.outline.to_dict(), before)
+                    QTest.keyRelease(view.title_edit, Qt.Key_Shift)
+                self.assertEqual(window.outline.to_dict(), before)
+                self.assertEqual(view.title_edit.cursorPosition(), cursor)
+                self.assertEqual(self.bar(window).value(), page)
+
+    def test_note_action_is_in_command_menu_and_escape_returns_to_text(self):
+        for mode in ("vertical", "horizontal"):
+            with self.subTest(mode=mode), self.fixture(mode) as window:
+                menu = next(action.menu() for action in window.command_menu.actions()
+                            if action.text().startswith("編集"))
+                self.assertIn(window.note_action, menu.actions())
+                window.note_action.trigger()
+                self.assertEqual(window.view.edit_field, "note")
+                window.view.note_edit.insertPlainText("補足")
+                QTest.keyClick(window.view.note_edit, Qt.Key_Escape)
+                self.assertEqual(window.view.edit_field, "text")
+                self.assertEqual(window.outline.nodes["3"].note, "補足")
+
+    def test_note_action_respects_composition_and_canvas_mode(self):
+        with self.fixture("horizontal") as window:
+            self.app.sendEvent(window.view.title_edit, QInputMethodEvent("変換中", []))
+            window.note_action.trigger()
+            self.assertEqual(window.view.edit_field, "text")
+            self.assertTrue(window.view.composing)
+            self.app.sendEvent(window.view.title_edit, QInputMethodEvent())
+            window.new_document(kind="thinkdraw")
+            self.assertFalse(window.note_action.isEnabled())
+            window.edit_note()
+            self.assertTrue(window.is_canvas())
+            window.tabs.setCurrentIndex(0)
+            self.assertTrue(window.note_action.isEnabled())
+
     def test_starts_from_current_page_and_advances_once_per_separate_press(self):
         for mode in ("vertical", "horizontal"):
             with self.subTest(mode=mode), self.fixture(mode) as window:
@@ -110,7 +155,7 @@ class ShiftChildTests(unittest.TestCase):
                 window.view.begin_edit("3", cursor=6)
                 parent = "3"
                 for leader in ("2", "3"):
-                    self.shift(window)
+                    self.shift_enter(window)
                     child = window.view.edit_id
                     self.assertEqual(window.outline.nodes[child].parent, parent)
                     self.assertEqual(self.leader(window), leader)
@@ -120,7 +165,7 @@ class ShiftChildTests(unittest.TestCase):
     def test_single_item_advances_to_its_new_child(self):
         for mode in ("vertical", "horizontal"):
             with self.subTest(mode=mode), self.fixture(mode, count=1) as window:
-                self.shift(window)
+                self.shift_enter(window)
                 child = window.view.edit_id
                 self.assertEqual(self.leader(window), child)
                 self.assertEqual(window.outline.nodes[child].parent, "0")
@@ -133,7 +178,7 @@ class ShiftChildTests(unittest.TestCase):
                 view.rebuild("2", cursor=1)
                 before = copy.deepcopy(outline.to_dict()["nodes"])
                 history = len(outline._undo)
-                self.shift(window)
+                self.shift_enter(window)
                 child = view.edit_id
                 self.assertEqual(outline.nodes["2"].children, [child, "3"])
                 self.assertEqual(self.leader(window), "1")
@@ -144,30 +189,29 @@ class ShiftChildTests(unittest.TestCase):
                 window.mutate(outline.redo)
                 self.assertEqual(outline.to_dict()["nodes"], after)
 
-    def test_repeat_notifications_create_only_one_child_on_final_release(self):
+    def test_enter_autorepeat_does_not_create_extra_children(self):
         for mode in ("vertical", "horizontal"):
             with self.subTest(mode=mode), self.fixture(mode) as window:
                 editor = window.view.title_edit
                 QTest.keyPress(editor, Qt.Key_Shift)
+                QTest.keyPress(editor, Qt.Key_Return, Qt.ShiftModifier)
+                self.assertEqual(len(window.outline.nodes), 5)
                 for _ in range(4):
-                    for kind in (QEvent.KeyRelease, QEvent.KeyPress):
-                        self.app.sendEvent(editor, QKeyEvent(kind, Qt.Key_Shift, Qt.ShiftModifier, "", True))
-                self.assertEqual(len(window.outline.nodes), 4)
+                    self.app.sendEvent(editor, QKeyEvent(QEvent.KeyPress, Qt.Key_Return, Qt.ShiftModifier, "", True))
+                QTest.keyRelease(editor, Qt.Key_Return, Qt.ShiftModifier)
                 QTest.keyRelease(editor, Qt.Key_Shift)
                 self.assertEqual(len(window.outline.nodes), 5)
 
     def test_shift_combinations_never_add_an_extra_child(self):
         for mode, key in itertools.product(("vertical", "horizontal"),
                                           (Qt.Key_A, Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down,
-                                           Qt.Key_Return, Qt.Key_Tab, Qt.Key_Control)):
+                                           Qt.Key_Tab, Qt.Key_Control)):
             with self.subTest(mode=mode, key=key), self.fixture(mode) as window:
                 QTest.keyClick(window.view.title_edit, key, Qt.ShiftModifier)
                 self.app.processEvents()
                 self.assertEqual(len(window.outline.nodes), 4)
-                if key == Qt.Key_Return:
-                    self.assertEqual(window.view.edit_field, "note")
 
-    def test_key_held_before_shift_and_note_field_are_not_standalone_shift(self):
+    def test_held_key_and_note_field_do_not_create_children(self):
         for mode in ("vertical", "horizontal"):
             with self.subTest(mode=mode), self.fixture(mode) as window:
                 editor = window.view.title_edit
@@ -177,9 +221,9 @@ class ShiftChildTests(unittest.TestCase):
                 QTest.keyRelease(editor, Qt.Key_A)
                 self.assertEqual(len(window.outline.nodes), 4)
                 window.view.begin_edit("3", "note", cursor=0)
-                self.shift(window)
+                self.shift_enter(window)
                 self.assertEqual(len(window.outline.nodes), 4)
-                self.assertEqual(window.outline.nodes["3"].note, "")
+                self.assertEqual(window.outline.nodes["3"].note, "\n")
 
     def test_ime_before_or_during_shift_does_not_create_child(self):
         for mode, first in itertools.product(("vertical", "horizontal"), (True, False)):
@@ -191,6 +235,7 @@ class ShiftChildTests(unittest.TestCase):
                 QTest.keyPress(editor, Qt.Key_Shift)
                 if not first:
                     self.app.sendEvent(editor, QInputMethodEvent("変換中", []))
+                QTest.keyClick(editor, Qt.Key_Return, Qt.ShiftModifier)
                 QTest.keyRelease(editor, Qt.Key_Shift)
                 self.assertEqual(window.outline.to_dict()["nodes"], before)
 
@@ -205,7 +250,7 @@ class ShiftChildTests(unittest.TestCase):
                 QTest.keyRelease(view.title_edit, Qt.Key_Shift)
                 self.assertEqual(len(window.outline.nodes), 4)
 
-    def test_focus_loss_and_resume_cancel_pending_shift(self):
+    def test_bare_shift_after_focus_loss_or_resume_is_inert(self):
         for mode, action in itertools.product(("vertical", "horizontal"), ("focus", "resume")):
             with self.subTest(mode=mode, action=action), self.fixture(mode) as window:
                 view, editor = window.view, window.view.title_edit
@@ -217,7 +262,6 @@ class ShiftChildTests(unittest.TestCase):
                         window._resume_after_system_sleep()
                 QTest.keyRelease(editor, Qt.Key_Shift)
                 self.assertEqual(len(window.outline.nodes), 4)
-                self.assertFalse(view._shift_held)
 
 
 if __name__ == "__main__":

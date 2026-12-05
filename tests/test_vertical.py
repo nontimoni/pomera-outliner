@@ -259,7 +259,7 @@ class VerticalOutlineTests(unittest.TestCase):
         committed.setCommitString("変換")
         QApplication.sendEvent(editor, committed)
         self.assertEqual(self.outline.nodes[self.first].text, "変換")
-        self.key(Qt.Key_Return, Qt.ShiftModifier)
+        self.window.note_action.trigger()
         self.assertEqual(self.window.view.edit_field, "note")
         self.window.view.note_edit.insert("補足\n二列目")
         self.assertEqual(self.outline.nodes[self.first].note, "補足\n二列目")

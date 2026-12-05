@@ -101,7 +101,7 @@ class GuiTests(unittest.TestCase):
 
     def test_note_edit_escape_and_undo(self):
         self.type_text("本文")
-        self.key(Qt.Key_Return, Qt.ShiftModifier)
+        self.window.note_action.trigger()
         self.assertEqual(self.view.edit_field, "note")
         self.view.note_edit.insertPlainText("補足\n二行目")
         self.app.processEvents()

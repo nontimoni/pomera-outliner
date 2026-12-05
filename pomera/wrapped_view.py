@@ -494,6 +494,25 @@ class WrappedOutlineView(OutlineView):
         editor.ensureCursorVisible()
         self.ensure_caret()
 
+    def advance_tail_view(self):
+        """Hide one leader, keeping the selected empty trailing child."""
+        bar = self.verticalScrollBar()
+        leader = max(0, bisect.bisect_right(self.offsets, bar.value() + 16) - 1)
+        if leader >= self.row_lookup[self.edit_id]:
+            return
+        previous = self._reflowing
+        self._reflowing = True
+        try:
+            self._stair_anchor_id, self._stair_base_depth = self.rows[leader + 1]
+            self._measure_offsets()
+            self._update_scroll_ranges()
+            bar.setValue(self.offsets[leader + 1] - 16)
+            self.horizontalScrollBar().setValue(0)
+            self.position_editor()
+        finally:
+            self._reflowing = previous
+        self.viewport().update()
+
     def update_overflow_indicators(self, *_):
         if not self.rows or self.loading:
             return
@@ -661,6 +680,8 @@ class WrappedOutlineView(OutlineView):
             self.focus_editor()
 
     def eventFilter(self, editor, event):
+        if self.handle_shift_tap(editor, event):
+            return True
         if event.type() == QEvent.FocusOut and not self.loading:
             self._tab_held = self._tab_used = False
         elif event.type() == QEvent.KeyPress and not self.composing:

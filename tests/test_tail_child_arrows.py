@@ -1,5 +1,6 @@
 """Real arrow keys add a trailing child and back out of empty leaf children."""
 import copy
+import bisect
 from contextlib import contextmanager
 import itertools
 import os
@@ -159,7 +160,7 @@ class TailChildArrowTests(unittest.TestCase):
                 for _ in range(4):
                     self.key(window, repeat=True)
                 self.assertEqual(len(window.outline.nodes), 2)
-                self.key(window)
+                QTest.keyClick(window.view.title_edit, Qt.Key_Return)
                 second = window.view.edit_id
                 self.key(window, False)
                 for _ in range(4):
@@ -169,6 +170,25 @@ class TailChildArrowTests(unittest.TestCase):
                 self.assertIn(first, window.outline.nodes)
                 self.key(window, False)
                 self.assertEqual(window.view.edit_id, "0")
+
+    def test_empty_trailing_child_advances_one_leader_per_press_without_more_children(self):
+        for mode, wrap in itertools.product(("vertical", "horizontal"), (False, True)):
+            with self.subTest(mode=mode, wrap=wrap), self.fixture(mode, wrap, text="", depth=4) as window:
+                view, outline = window.view, window.outline
+                before = copy.deepcopy(outline.to_dict()["nodes"])
+                history = len(outline._undo)
+                bar = view.horizontalScrollBar() if mode == "vertical" else view.verticalScrollBar()
+                for leader in (1, 2, 3, 3, 3):
+                    self.key(window)
+                    self.assertEqual(view.edit_id, "3")
+                    self.assertEqual(bisect.bisect_right(view.offsets, bar.value() + 16) - 1, leader)
+                    self.assertEqual(view.title_edit.cursorPosition(), 0)
+                    self.assertEqual(outline.to_dict()["nodes"], before)
+                    self.assertEqual(len(outline._undo), history)
+                    self.assert_caret_visible(window)
+                self.key(window, False)
+                self.assertNotIn("3", outline.nodes)
+                self.assertEqual(view.edit_id, "2")
 
     def test_empty_leaf_returns_to_parent_even_with_siblings(self):
         for mode, position in itertools.product(("vertical", "horizontal"), (0, 1)):

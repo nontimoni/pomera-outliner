@@ -586,6 +586,35 @@ class VerticalOutlineView(OutlineView):
             self.begin_edit(node_id, cursor=self._cursor_positions.get((node_id, "text"), 0),
                             reanchor=True)
 
+    def advance_tail_view(self):
+        """Hide one leader, keeping the selected empty trailing child."""
+        active_row = self.row_lookup[self.edit_id]
+        for row in self.visible_row_indices():
+            node_id, _ = self.rows[row]
+            title, note = self.field_rects(row)
+            left = note.left() if self.outline.nodes[node_id].note else title.left()
+            if left >= self.viewport().width() or title.right() < 0:
+                continue
+            if row >= active_row:
+                return
+            anchor = row + 1
+            previous = self._in_layout
+            self._in_layout = True
+            try:
+                with self.title_edit.input_update_batch(), self.note_edit.input_update_batch():
+                    self._stair_base_depth = self.rows[anchor][1]
+                    self._stair_anchor_id = self.rows[anchor][0]
+                    self._measure_offsets()
+                    self._update_scroll_ranges()
+                    self.horizontalScrollBar().setValue(self.offsets[anchor] - 16)
+                    self.verticalScrollBar().setValue(0)
+                    self._scroll_to_caret(allow_rebase=False)
+                    self.position_editor()
+            finally:
+                self._in_layout = previous
+            self.viewport().update()
+            return
+
     def page_items(self, direction):
         if self.composing or not self.rows:
             return
@@ -727,6 +756,8 @@ class VerticalOutlineView(OutlineView):
         self.ensure_caret()
 
     def eventFilter(self, editor, event):
+        if self.handle_shift_tap(editor, event):
+            return True
         # Tab is a physical key, not a Qt modifier. Defer its root-level toggle
         # until release so Tab+arrows never change hierarchy before navigation.
         if event.type() == QEvent.FocusOut:

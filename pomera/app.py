@@ -85,6 +85,8 @@ class OutlineView(QAbstractScrollArea):
         self.composing = False
         self.loading = False
         self._restart_item_fields = set()
+        self._shift_held = self._shift_used = False
+        self._held_editor_keys = set()
         self.font_body = QFont(QApplication.font())
         self.font_body.setPointSize(window.font_size)
         self.font_note = QFont(self.font_body)
@@ -416,9 +418,77 @@ class OutlineView(QAbstractScrollArea):
         if event.isAutoRepeat():
             return
         node = self.outline.nodes[self.edit_id]
+        if (node.parent in self.row_lookup
+                and not (node.text or node.note or node.children or node.completed)):
+            self.advance_tail_view()
+            return
         child = self.outline.split_to_child(node.id, len(node.text))
         self.rebuild(child, cursor=0)
         self.window.changed()
+
+    def enter_child(self, *, advance_page=False):
+        leader = None
+        if advance_page and self.rows:
+            bar = self.horizontalScrollBar() if self.window.writing_mode == "vertical" else self.verticalScrollBar()
+            row = max(0, min(len(self.rows) - 1, bisect.bisect_right(self.offsets, bar.value() + 16) - 1))
+            leader = self.rows[row][0]
+        # Enter and a standalone Shift share the same text split.
+        if self.title_edit.hasSelectedText():
+            self.title_edit.insert("")
+            self.edited("text", self.title_edit.text())
+        pos = python_position(self.title_edit.text(), self.title_edit.cursorPosition())
+        child = self.outline.split_to_child(self.edit_id, pos)
+        self.rebuild(child, cursor=0)
+        if leader in self.row_lookup:
+            # Advance from the original page leader, not from the new child
+            # or a temporary page chosen while rebuilding the editor.
+            row = min(self.row_lookup[leader] + 1, self.row_lookup[child])
+            anchor, depth = self.rows[row]
+            self.window._restore_text_page_origin((anchor, anchor, depth))
+        self.window.changed()
+
+    def cancel_shift_tap(self):
+        self._shift_held = self._shift_used = False
+        self._held_editor_keys.clear()
+
+    def viewportEvent(self, event):
+        if (getattr(self, "_shift_held", False)
+                and event.type() in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick, QEvent.Wheel)):
+            self._shift_used = True
+        return super().viewportEvent(event)
+
+    def handle_shift_tap(self, editor, event):
+        """Only a Shift press/release with no other input advances the page."""
+        kind = event.type()
+        if kind == QEvent.FocusOut and not self.loading:
+            self.cancel_shift_tap()
+        elif kind in (QEvent.InputMethod, QEvent.MouseButtonPress, QEvent.MouseButtonDblClick, QEvent.Wheel):
+            if self._shift_held:
+                self._shift_used = True
+        elif kind == QEvent.KeyPress:
+            key = event.key()
+            if key == Qt.Key_Shift:
+                if not event.isAutoRepeat() and not self._shift_held:
+                    self._shift_held = True
+                    self._shift_used = (bool(self._held_editor_keys)
+                                        or bool(event.modifiers() & ~Qt.ShiftModifier)
+                                        or editor is not self.title_edit
+                                        or self.composing or bool(editor.preedit))
+            elif self._shift_held:
+                self._shift_used = True
+            self._held_editor_keys.add(key)
+        elif kind == QEvent.KeyRelease and not event.isAutoRepeat():
+            self._held_editor_keys.discard(event.key())
+            if event.key() == Qt.Key_Shift and self._shift_held:
+                advance = (not self._shift_used and not self.composing and not editor.preedit
+                           and editor is self.title_edit
+                           and not (event.modifiers() & ~Qt.ShiftModifier))
+                self._shift_held = self._shift_used = False
+                if advance:
+                    self.enter_child(advance_page=True)
+                    event.accept()
+                    return True
+        return False
 
     def remove_empty_child(self, event):
         """Back out of an empty leaf, retaining roots and the zoom boundary."""
@@ -570,14 +640,7 @@ class OutlineView(QAbstractScrollArea):
         elif key in (Qt.Key_Return, Qt.Key_Enter) and shift and editor is self.title_edit:
             self.begin_edit(node_id, "note")
         elif key in (Qt.Key_Return, Qt.Key_Enter) and editor is self.title_edit:
-            # Replace selected text before splitting; both remain undoable.
-            if self.title_edit.hasSelectedText():
-                self.title_edit.insert("")
-                self.edited("text", self.title_edit.text())
-            pos = python_position(self.title_edit.text(), self.title_edit.cursorPosition())
-            new_id = self.outline.split_to_child(node_id, pos)
-            self.rebuild(new_id, cursor=0)
-            self.window.changed()
+            self.enter_child()
         elif key in (Qt.Key_Up, Qt.Key_Down) and shift and ((sys.platform == "darwin" and primary) or (sys.platform != "darwin" and alt)):
             self.window.mutate(lambda: self.outline.move(node_id, -1 if key == Qt.Key_Up else 1), node_id)
         elif key in (Qt.Key_Up, Qt.Key_Down) and mods == Qt.ControlModifier:
@@ -988,6 +1051,7 @@ class MainWindow(QMainWindow):
             view = state.view
             if view is not None and hasattr(view, "_tab_held"):
                 view._tab_held = view._tab_used = False
+                view.cancel_shift_tap()
         self._resume_focus_pending = True
         # Restore the editor only if this is still the active application.
         # Do not activate/raise a window over a lock screen or another app.
@@ -2138,7 +2202,9 @@ class MainWindow(QMainWindow):
         zoom = "Command" if sys.platform == "darwin" else "Alt"
         root_move = "Command+Option+←" if sys.platform == "darwin" else "Alt+Shift+←"
         vertical_keys = ("縦書き：Tab+←→で1項目ずつ移動し、右端・最上段で編集\n"
+                         "Shift単独：右端の項目を1つ隠し、子項目を作る\n"
                          "最後の項目の左端で←：空の子項目を追加\n"
+                         "末尾の空の子でさらに←：右端の項目を1つ隠す\n"
                          "選択中の空の末端の子項目で→：削除して親へ戻る\n"
                          "長文から別項目へ移動：表示・カーソルを先頭へ戻す\n"
                          "Shift+←→：画面単位で移動\n"
@@ -2148,10 +2214,12 @@ class MainWindow(QMainWindow):
                          f"{cmd}+Shift+←→：列方向の文字選択\n"
                          "Alt+↑↓：画面全体の上下移動\n\n") if self.writing_mode == "vertical" else (
                          "横書き：Tab+↑↓で1項目ずつ移動し、上端・左端で編集\n"
+                         "Shift単独：最上段の項目を1つ隠し、子項目を作る\n"
                          "Shift+↑↓／PageUp・PageDown：画面単位で移動\n"
                          "←→：文字移動、見切れた本文だけ項目内スクロール\n"
                          "↑↓：折り返し行の移動、端から隣の項目へ\n"
                          "最後の項目の最下行で↓：空の子項目を追加\n"
+                         "末尾の空の子でさらに↓：最上段の項目を1つ隠す\n"
                          "選択中の空の末端の子項目で↑：削除して親へ戻る\n"
                          "長文から別項目へ移動：表示・カーソルを先頭へ戻す\n"
                          "Tab+←→：項目の先頭／末尾へ\n"

@@ -1,18 +1,21 @@
 """Exercise brightness against temporary files/processes, never the host LCD."""
 import fcntl
+import json
 import os
 from pathlib import Path
 import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5.QtCore import QProcess
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication
 
-from pomera.brightness import BrightnessController, adjust_direct, parse_status, stepped_value
+from pomera.brightness import (BrightnessController, adjust_direct, parse_status,
+                               parse_worker_status, stepped_value)
 
 
 class BrightnessTests(unittest.TestCase):
@@ -26,7 +29,7 @@ class BrightnessTests(unittest.TestCase):
         self.sysfs = self.root / "backlights"
         self.sysfs.mkdir()
         self.controller = None
-        self.changes, self.errors = [], []
+        self.changes, self.errors, self.restore_errors = [], [], []
 
     def tearDown(self):
         if self.controller is not None:
@@ -46,6 +49,7 @@ class BrightnessTests(unittest.TestCase):
                                                sysfs_root=self.sysfs)
         self.controller.changed.connect(self.changes.append)
         self.controller.failed.connect(self.errors.append)
+        self.controller.restoreFailed.connect(self.restore_errors.append)
         return self.controller
 
     def command(self, current=128, maximum=255, fail=False):
@@ -99,6 +103,7 @@ class BrightnessTests(unittest.TestCase):
         controller = self.make_controller()
         self.assertTrue(controller.supported)
         self.assertTrue(controller.change(-10))
+        self.wait_idle()
         self.assertEqual((path / "brightness").read_text(), "102\n")
         self.assertEqual(self.changes, [40])
         self.assertEqual((led / "brightness").read_text(), "1")
@@ -113,12 +118,16 @@ class BrightnessTests(unittest.TestCase):
         script, state, log = self.command()
         controller = self.make_controller(script)
         controller.change(-10)
+        self.wait_idle()
         self.assertEqual((path / "brightness").read_text(), "41\n")
         controller.change(-10)
+        self.wait_idle()
         self.assertEqual((path / "brightness").read_text(), "0\n")
         controller.change(-10)
+        self.wait_idle()
         self.assertEqual((path / "brightness").read_text(), "0\n")
         controller.change(10)
+        self.wait_idle()
         self.assertEqual((path / "brightness").read_text(), "41\n")
         self.assertFalse(log.exists())
         self.assertFalse(self.errors)
@@ -127,16 +136,22 @@ class BrightnessTests(unittest.TestCase):
         path = self.device(current=41)
         controller = self.make_controller()
         controller.change(-10)
+        self.wait_idle()
         # A driver may choose its own level before the wake notification.
         (path / "brightness").write_text("255")
         with (path / "brightness").open("r") as other:
             fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.assertFalse(controller.restore_after_wake())
+            self.assertTrue(controller.restore_after_wake())
+            self.wait_idle()
+        self.assertEqual(len(self.restore_errors), 1)
+        self.assertFalse(self.errors)
         self.assertTrue(controller.restore_after_wake())
+        self.wait_idle()
         self.assertEqual((path / "brightness").read_text(), "128\n")
         self.assertEqual(self.changes[-1], 50)
         controller.change(10)
         self.assertTrue(controller.restore_after_wake())
+        self.wait_idle()
         self.assertEqual((path / "brightness").read_text(), "154\n")
         controller.close()
         self.assertFalse(controller.restore_after_wake())
@@ -145,9 +160,11 @@ class BrightnessTests(unittest.TestCase):
         path = self.device(current=180)
         controller = self.make_controller()
         controller.restore_after_wake()
+        self.wait_idle()
         self.assertEqual((path / "brightness").read_text(), "180")
         (path / "brightness").write_text("0")
         controller.restore_after_wake()
+        self.wait_idle()
         self.assertEqual((path / "brightness").read_text(), "128\n")
 
     def test_command_only_restore_is_conditional_and_serialized(self):
@@ -178,9 +195,69 @@ class BrightnessTests(unittest.TestCase):
         controller = self.make_controller()
         with (path / "brightness").open("r") as other:
             fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.assertFalse(controller.change(10))
+            self.assertTrue(controller.change(10))
+            self.wait_idle()
         self.assertEqual((path / "brightness").read_text(), "128")
         self.assertTrue(self.errors)
+
+    def test_direct_queue_preserves_off_restore_and_intervening_key_order(self):
+        path = self.device(current=41)
+        controller = self.make_controller()
+        controller.change(-10)
+        controller.restore_after_wake()
+        controller.change(-100)
+        controller.change(-10)
+        controller.restore_after_wake()
+        self.wait_idle()
+        self.assertEqual(self.changes, [0, 50, 16, 0, 50])
+        self.assertEqual((path / "brightness").read_text(), "128\n")
+        self.assertFalse(self.errors)
+        self.assertFalse(self.restore_errors)
+
+    def test_direct_worker_runs_from_unrelated_working_directory(self):
+        path = self.device(current=0)
+        controller = self.make_controller()
+        previous = Path.cwd()
+        try:
+            os.chdir(self.root)
+            # Any numeric sysfs read in the GUI process would fail here. The
+            # standalone child must do that work and import without this cwd.
+            with patch.object(Path, "read_text", side_effect=AssertionError("GUI sysfs read")):
+                self.assertTrue(controller.restore_after_wake())
+                self.wait_idle()
+        finally:
+            os.chdir(previous)
+        self.assertEqual((path / "brightness").read_text(), "128\n")
+        self.assertEqual(self.changes, [50])
+
+    def test_worker_response_rejects_non_numeric_or_out_of_range_values(self):
+        self.assertEqual(parse_worker_status('{"value": 0, "maximum": 255}\n'), (0, 255))
+        for value in (None, [], {}, {"value": True, "maximum": 255},
+                      {"value": 1.5, "maximum": 255}, {"value": -1, "maximum": 255},
+                      {"value": 256, "maximum": 255}, {"value": 0, "maximum": 0},
+                      {"value": 0, "maximum": 2147483648},
+                      {"value": 1, "maximum": 255, "extra": 1}):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                parse_worker_status(json.dumps(value))
+        with self.assertRaises(ValueError):
+            parse_worker_status("not json")
+
+    def test_bad_direct_response_fails_without_publishing_or_running_queued_step(self):
+        self.device()
+        script = self.root / "bad worker.py"
+        log = self.root / "worker calls"
+        script.write_text(
+            "from pathlib import Path\n"
+            f"with Path({str(log)!r}).open('a') as stream: stream.write('called\\n')\n"
+            "print('{\"value\": true, \"maximum\": 255}')\n")
+        controller = self.make_controller()
+        controller.worker_path = script
+        controller.change(10)
+        controller.change(10)
+        self.wait_idle()
+        self.assertEqual(log.read_text().splitlines(), ["called"])
+        self.assertEqual(self.changes, [])
+        self.assertEqual(len(self.errors), 1)
 
     def test_command_serializes_repeated_keys_and_direction_changes(self):
         script, state, log = self.command()

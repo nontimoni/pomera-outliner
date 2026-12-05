@@ -10,7 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
     import yaml
-    from PyQt5.QtCore import QSettings, Qt
+    from PyQt5.QtCore import QEvent, QSettings, Qt
     from PyQt5.QtGui import QInputMethodEvent
     from PyQt5.QtTest import QTest
     from PyQt5.QtWidgets import QApplication, QDialog
@@ -90,6 +90,137 @@ class PowerGuiTests(unittest.TestCase):
         self.app.processEvents()
         self.assertTrue(self.window.view.composing)
         self.assertEqual(self.window.outline.to_dict(), before)
+
+    def test_inactive_resume_restores_selection_on_later_activation_only_once(self):
+        window = self.window
+        editor = window.view.title_edit
+        editor.insert("復帰😀後の原稿")
+        cursor = editor.textCursor()
+        cursor.setPosition(6)
+        cursor.setPosition(2, cursor.KeepAnchor)
+        editor.setTextCursor(cursor)
+        selection = (cursor.anchor(), cursor.position(), cursor.selectedText())
+        before = window.outline.to_dict()
+        editor.clearFocus()
+        with patch.object(window, "isActiveWindow", return_value=False), \
+                patch.object(window.view, "focus_editor") as focus, \
+                patch.object(window, "activateWindow") as activate, \
+                patch.object(window, "raise_") as raise_window:
+            window.desktop_controller.resumed.emit()
+            self.app.processEvents()
+            focus.assert_not_called()
+            activate.assert_not_called()
+            raise_window.assert_not_called()
+            self.assertTrue(window._resume_focus_pending)
+
+        self.app.sendEvent(window, QEvent(QEvent.WindowActivate))
+        self.app.processEvents()
+        self.assertTrue(editor.hasFocus())
+        self.assertFalse(window._resume_focus_pending)
+        cursor = editor.textCursor()
+        self.assertEqual((cursor.anchor(), cursor.position(), cursor.selectedText()), selection)
+        self.assertEqual(window.outline.to_dict(), before)
+        with patch.object(window.view, "focus_editor") as focus:
+            self.app.sendEvent(window, QEvent(QEvent.WindowActivate))
+            self.app.processEvents()
+            focus.assert_not_called()
+
+    def test_resume_focus_waits_for_application_and_dialog_without_resetting_ime(self):
+        window = self.window
+        editor = window.view.title_edit
+        self.app.sendEvent(editor, QInputMethodEvent("へんかん", []))
+        before = window.outline.to_dict()
+        dialog = QDialog(window)
+        with patch.object(QApplication, "applicationState", return_value=Qt.ApplicationInactive), \
+                patch.object(window.view, "focus_editor") as focus:
+            window.desktop_controller.resumed.emit()
+            self.app.processEvents()
+            focus.assert_not_called()
+            self.assertTrue(window._resume_focus_pending)
+        with patch.object(QApplication, "activeModalWidget", return_value=dialog), \
+                patch.object(window.view, "focus_editor") as focus:
+            self.app.sendEvent(window, QEvent(QEvent.WindowActivate))
+            self.app.processEvents()
+            focus.assert_not_called()
+            self.assertTrue(window._resume_focus_pending)
+        self.app.sendEvent(window, QEvent(QEvent.WindowActivate))
+        self.app.processEvents()
+        self.assertTrue(editor.hasFocus())
+        self.assertFalse(window._resume_focus_pending)
+        self.assertTrue(window.view.composing)
+        self.assertEqual(editor.preedit, "へんかん")
+        self.assertEqual(window.outline.to_dict(), before)
+        dialog.deleteLater()
+
+    def test_inactive_resume_retries_application_activation_without_window_event(self):
+        window = self.window
+        before = window.outline.to_dict()
+        for kind in (QEvent.ApplicationActivate, QEvent.ApplicationStateChange):
+            with self.subTest(kind=kind), \
+                    patch.object(QApplication, "applicationState", return_value=Qt.ApplicationInactive) as state, \
+                    patch.object(window, "isActiveWindow", return_value=True) as active, \
+                    patch.object(window.view, "focus_editor") as focus, \
+                    patch.object(window, "activateWindow") as activate, \
+                    patch.object(window, "raise_") as raise_window:
+                window.desktop_controller.resumed.emit()
+                self.app.processEvents()
+                self.assertTrue(window._resume_focus_pending)
+                focus.assert_not_called()
+                state.return_value = Qt.ApplicationActive
+                active.return_value = False
+                self.app.sendEvent(self.app, QEvent(kind))
+                self.app.processEvents()
+                focus.assert_not_called()
+                self.assertTrue(window._resume_focus_pending)
+                active.return_value = True
+                self.app.sendEvent(self.app, QEvent(kind))
+                self.app.processEvents()
+                focus.assert_called_once()
+                self.assertFalse(window._resume_focus_pending)
+                self.app.sendEvent(self.app, QEvent(kind))
+                self.app.processEvents()
+                focus.assert_called_once()
+                activate.assert_not_called()
+                raise_window.assert_not_called()
+                self.assertEqual(window.outline.to_dict(), before)
+
+    def test_resume_discards_tab_hold_without_changing_hierarchy_on_next_key(self):
+        window = self.window
+        outline = window.outline
+        root = outline.roots[0]
+        outline.set_text(root, "本文")
+        child = outline.split_to_child(root, 0)
+        window.view.rebuild(child, cursor=0)
+        for mode in ("horizontal", "vertical"):
+            with self.subTest(mode=mode):
+                window.set_writing_mode(mode)
+                view = window.view
+                view.begin_edit(child, cursor=0)
+                editor = view.title_edit
+                QTest.keyPress(editor, Qt.Key_Tab)
+                self.assertTrue(view._tab_held)
+                before = editor.text()
+                parents = {node_id: node.parent for node_id, node in outline.nodes.items()}
+                window.desktop_controller.resumed.emit()
+                self.app.processEvents()
+                self.assertFalse(view._tab_held)
+                self.assertFalse(view._tab_used)
+                QTest.keyClick(editor, Qt.Key_A)
+                self.app.processEvents()
+                self.assertEqual(editor.text(), "a" + before)
+                self.assertEqual({node_id: node.parent for node_id, node in outline.nodes.items()}, parents)
+                self.assertEqual(outline.nodes[child].parent, root)
+
+    def test_automatic_brightness_failure_never_opens_modal_but_manual_error_does(self):
+        message = "バックライトを復帰できません。"
+        with self.assertLogs("pomera.app", level="WARNING") as log:
+            self.window.brightness_controller.restoreFailed.emit(message)
+        self.assertIn(message, log.output[0])
+        self.assertEqual(self.window._last_brightness_error, message)
+        self.warnings.assert_not_called()
+        self.assertIsNone(QApplication.activeModalWidget())
+        self.window.brightness_controller.failed.emit(message)
+        self.warnings.assert_called_once_with(self.window, "画面の明るさを変更できません", message)
 
     def tearDown(self):
         self.window.sync_controller._pending_reloads.clear()

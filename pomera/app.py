@@ -6,6 +6,7 @@ Qt provides text selection, clipboard integration and platform input methods.
 import bisect
 import html
 import json
+import logging
 import shutil
 import sys
 from pathlib import Path
@@ -589,6 +590,7 @@ class MainWindow(QMainWindow):
         self.workspace = workspace or WorkspaceSession.from_current(outline, self.session)
         self._active_index = self.workspace.active_index
         self._tab_states = []
+        self._resume_focus_pending = False
         self.relaunch_request = None
         self.prepare_relaunch = None
         self.settings = QSettings(str(self.session.directory / "pomera-settings.ini"), QSettings.IniFormat)
@@ -922,7 +924,9 @@ class MainWindow(QMainWindow):
         from .brightness import BrightnessController
         self.brightness_controller = BrightnessController(self)
         self._last_brightness_error = None
+        self._last_brightness_error_is_automatic = False
         self.brightness_controller.failed.connect(self._brightness_failed)
+        self.brightness_controller.restoreFailed.connect(self._brightness_restore_failed)
         self.brightness_controller.changed.connect(self._brightness_changed)
         from .linux_desktop import LinuxDesktopController
         self.desktop_controller = LinuxDesktopController(self)
@@ -934,12 +938,23 @@ class MainWindow(QMainWindow):
 
     def _resume_after_system_sleep(self):
         self.sleep_controller.record_activity()
-        self.brightness_controller.restore_after_wake()
         self.menu_key.cancel()
         self.tab_peek.cancel()
+        # Key releases can be lost while suspended. Do not interpret the next
+        # typed character or arrow as the end of an old physical Tab chord.
+        for state in self._tab_states:
+            view = state.view
+            if view is not None and hasattr(view, "_tab_held"):
+                view._tab_held = view._tab_used = False
+        self._resume_focus_pending = True
         # Restore the editor only if this is still the active application.
         # Do not activate/raise a window over a lock screen or another app.
-        QTimer.singleShot(0, self._restore_menu_focus)
+        QTimer.singleShot(0, self._restore_resume_focus)
+        self.brightness_controller.restore_after_wake()
+
+    def _restore_resume_focus(self):
+        if self._resume_focus_pending and QApplication.applicationState() == Qt.ApplicationActive:
+            self._restore_menu_focus()
 
     def change_brightness(self, delta):
         if not self.view.composing:
@@ -947,10 +962,19 @@ class MainWindow(QMainWindow):
 
     def _brightness_changed(self, percent):
         self._last_brightness_error = None
+        self._last_brightness_error_is_automatic = False
+
+    def _brightness_restore_failed(self, message):
+        # A wake notification can arrive behind the lock screen. Do not leave
+        # an unexpected modal window between the user and the restored editor.
+        self._last_brightness_error = message
+        self._last_brightness_error_is_automatic = True
+        logging.getLogger(__name__).warning("Display brightness restore failed: %s", message)
 
     def _brightness_failed(self, message):
-        if message != self._last_brightness_error:
+        if message != self._last_brightness_error or self._last_brightness_error_is_automatic:
             self._last_brightness_error = message
+            self._last_brightness_error_is_automatic = False
             QMessageBox.warning(self, "画面の明るさを変更できません", message)
 
     def _desktop_failed(self, message):
@@ -1162,6 +1186,7 @@ class MainWindow(QMainWindow):
                 and QApplication.activePopupWidget() is None):
             # Menu actions may have switched tabs or replaced the editor.
             self.view.focus_editor()
+            self._resume_focus_pending = False
 
     @staticmethod
     def _command_menu_key(event):
@@ -1170,6 +1195,13 @@ class MainWindow(QMainWindow):
 
     def eventFilter(self, watched, event):
         kind = event.type()
+        if (self._resume_focus_pending
+                and ((watched is self and kind == QEvent.WindowActivate)
+                     or kind in (QEvent.ApplicationActivate, QEvent.ApplicationStateChange))):
+            # The resume signal can arrive while the lock screen still owns
+            # focus. Some platforms reactivate the application without another
+            # WindowActivate; the restore guards still require our active window.
+            QTimer.singleShot(0, self._restore_resume_focus)
         if watched is self and kind == QEvent.WindowDeactivate:
             self.menu_key.cancel()
         # Most application events are paints/layout/style notifications. They
@@ -1410,6 +1442,13 @@ class MainWindow(QMainWindow):
                 self.update_writing_controls()
                 return
         old = self.view
+        page_origin = None
+        if mode is not None and old.rows:
+            # The page leader is independent of the selected item. Pixel
+            # offsets cannot be reused after rotating/reflowing the text.
+            bar = old.horizontalScrollBar() if self.writing_mode == "vertical" else old.verticalScrollBar()
+            row = max(0, min(len(old.rows) - 1, bisect.bisect_right(old.offsets, bar.value() + 16) - 1))
+            page_origin = (old.rows[row][0], old._stair_anchor_id, old._stair_base_depth)
         node_id, field = old.edit_id, old.edit_field
         editor = old.title_edit if field == "text" else old.note_edit
         if field == "text":
@@ -1447,7 +1486,36 @@ class MainWindow(QMainWindow):
         old.deleteLater()
         self.update_writing_controls()
         self.apply_theme()
+        if page_origin is not None:
+            self._restore_text_page_origin(page_origin)
         self.save_display_setting("writing_mode", self.writing_mode)
+
+    def _restore_text_page_origin(self, origin):
+        view = self.view
+        node_id, stair_anchor, stair_depth = origin
+        if node_id not in view.row_lookup:
+            return
+        # Restore after the new view has its final size, field and selection.
+        # Suppress caret following while measuring the preserved staircase;
+        # otherwise the temporary page chosen during construction wins again.
+        previous = view.loading
+        view.loading = True
+        try:
+            view._stair_anchor_id = stair_anchor
+            view._stair_base_depth = stair_depth
+            view._stair_focus_id = self.outline.focus_id
+            view.recalculate_offsets()
+            view.horizontalScrollBar().setValue(0)
+            view.verticalScrollBar().setValue(0)
+            bar = view.horizontalScrollBar() if self.writing_mode == "vertical" else view.verticalScrollBar()
+            bar.setValue(view.offsets[view.row_lookup[node_id]] - 16)
+            view.position_editor()
+        finally:
+            view.loading = previous
+        # Keep that leader whenever the caret fits. A long wrapped item or
+        # reduced writing area may still require the normal minimal scroll.
+        view.ensure_caret()
+        view.viewport().update()
 
     def apply_theme(self):
         """Recolor widgets in place without rebuilding text or moving the caret."""

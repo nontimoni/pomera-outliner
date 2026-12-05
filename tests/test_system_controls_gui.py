@@ -19,6 +19,7 @@ from pomera.storage import AtomicStore
 
 class FakeControl(QObject):
     failed = pyqtSignal(str)
+    restoreFailed = pyqtSignal(str)
     resumed = pyqtSignal()
     lidOpened = pyqtSignal()
     changed = pyqtSignal(int)

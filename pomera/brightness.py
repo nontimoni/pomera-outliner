@@ -6,7 +6,7 @@ https://github.com/ichinomoto/dm200_tools/blob/v2/rootfs_script/files/usr/local/
 Only /sys/class/backlight is considered by the fallback; LEDs are never used.
 """
 from collections import deque
-import fcntl
+import json
 import os
 from pathlib import Path
 import re
@@ -14,9 +14,18 @@ import sys
 
 from PyQt5.QtCore import QObject, QProcess, QTimer, pyqtSignal
 
+from .backlight_worker import (POMERA_MINIMUM, adjust_direct, find_backlight,
+                               restore_direct, stepped_value)
 
-POMERA_MINIMUM = 41
 MAX_PENDING = 100
+_closing_processes = set()
+
+
+def _release_closing_process(process):
+    """Keep a killed helper alive until the OS confirms it has exited."""
+    if process in _closing_processes:
+        _closing_processes.remove(process)
+        process.deleteLater()
 
 
 def parse_status(text):
@@ -29,79 +38,38 @@ def parse_status(text):
     return current, maximum
 
 
-def stepped_value(current, maximum, delta_percent, minimum):
-    if type(delta_percent) is not int or not -100 <= delta_percent <= 100:
-        raise ValueError("明るさの増減は-100〜100の整数で指定してください。")
-    if not (1 <= minimum <= maximum and 0 <= current <= maximum):
-        raise ValueError("明るさの範囲が不正です。")
-    if delta_percent == 0:
-        return current
-    step = max(1, (maximum * abs(delta_percent) + 50) // 100)
-    return max(minimum, min(maximum, current + (step if delta_percent > 0 else -step)))
-
-
-def find_backlight(root):
-    """Reject ambiguous devices instead of touching an arbitrary display."""
-    candidates = [path for path in Path(root).glob("*")
-                  if (path / "brightness").is_file() and (path / "max_brightness").is_file()]
-    if len(candidates) != 1:
-        raise OSError("LCDの明るさ調整先を一つに特定できません。")
-    return candidates[0]
-
-
-def _update_direct(root, target_value):
-    device = find_backlight(root)
-    maximum = int((device / "max_brightness").read_text(encoding="ascii").strip())
-    if not 1 <= maximum <= 2147483647:
-        raise ValueError("明るさの上限が不正です。")
-    # Keep the existing minimum lit level; off is a separate Pomera step.
-    minimum = (min(POMERA_MINIMUM, maximum) if device.name == "backlight"
-               else max(1, (maximum + 9) // 10))
-    path = device / "brightness"
-    with path.open("r", encoding="ascii") as locked:
-        # Share the image's inode lock, but never block the GUI on another tool.
-        fcntl.flock(locked, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        current = int(locked.read().strip())
-        if not 0 <= current <= maximum:
-            raise ValueError("明るさの現在値が不正です。")
-        target = target_value(current, maximum, minimum, device.name == "backlight")
-        if target != current:
-            with path.open("w", encoding="ascii") as destination:
-                destination.write(str(target) + "\n")
-    return target, maximum
-
-
-def adjust_direct(root, delta_percent):
-    def target(current, maximum, minimum, pomera):
-        # One more Down at the lowest lit level turns the LCD backlight off.
-        # Up from zero returns to the lowest visible level, never a dim 1..40.
-        if pomera and delta_percent < 0 and current <= minimum:
-            return 0
-        return stepped_value(current, maximum, delta_percent, minimum)
-    return _update_direct(root, target)
-
-
-def restore_direct(root, *, was_blank=False):
-    def target(current, maximum, minimum, pomera):
-        return max(minimum, (maximum + 1) // 2) if was_blank or current == 0 else current
-    return _update_direct(root, target)
+def parse_worker_status(text):
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError, RecursionError) as error:
+        raise ValueError("明るさ調整の応答が不正です。") from error
+    if (not isinstance(data, dict) or set(data) != {"value", "maximum"}
+            or type(data["value"]) is not int or type(data["maximum"]) is not int
+            or not 1 <= data["maximum"] <= 2147483647
+            or not 0 <= data["value"] <= data["maximum"]):
+        raise ValueError("明るさ調整の応答が不正です。")
+    return data["value"], data["maximum"]
 
 
 class BrightnessController(QObject):
     """Serialize key presses so each step reads the previous step's result."""
     failed = pyqtSignal(str)
+    restoreFailed = pyqtSignal(str)
     changed = pyqtSignal(int)
 
     def __init__(self, parent=None, *, platform=None, executable=None,
-                 sysfs_root=Path("/sys/class/backlight"), process_factory=QProcess):
+                 sysfs_root=Path("/sys/class/backlight"), process_factory=QProcess,
+                 worker_path=None):
         super().__init__(parent)
         self.platform = sys.platform if platform is None else platform
         default = Path("/usr/local/bin/backlight")
         self.executable = (str(executable) if executable is not None else
                            str(default) if default.is_file() and os.access(default, os.X_OK) else None)
-        self.sysfs_root = Path(sysfs_root)
+        self.sysfs_root = Path(sysfs_root).resolve()
         self.process_factory = process_factory
+        self.worker_path = Path(worker_path or Path(__file__).with_name("backlight_worker.py")).resolve()
         self.process = None
+        self._terminating = False
         self.pending = deque()
         self._closed = False
         self._blanked = False
@@ -109,6 +77,7 @@ class BrightnessController(QObject):
         self._delta = 0
         self._target = self._maximum = 0
         self._output = self._error = ""
+        self._output_overflow = False
         self.timeout = QTimer(self)
         self.timeout.setSingleShot(True)
         self.timeout.setInterval(5000)
@@ -131,7 +100,7 @@ class BrightnessController(QObject):
         return self.supported
 
     def change(self, delta_percent):
-        if self._closed:
+        if self._closed or self._terminating:
             return False
         if type(delta_percent) is not int or not -100 <= delta_percent <= 100:
             raise ValueError("明るさの増減は-100〜100の整数で指定してください。")
@@ -140,14 +109,6 @@ class BrightnessController(QObject):
         if not self.supported:
             self.failed.emit("画面の明るさ調整は、LCDバックライトを利用できるLinuxで使えます。")
             return False
-        if self._uses_direct():
-            try:
-                value, maximum = adjust_direct(self.sysfs_root, delta_percent)
-            except (OSError, ValueError) as error:
-                self.failed.emit("画面の明るさを変更できません。\n" + str(error))
-                return False
-            self._publish_value(value, maximum)
-            return True
         # A bounded queue preserves direction changes and endpoint clamping.
         if len(self.pending) >= MAX_PENDING:
             return False
@@ -169,18 +130,12 @@ class BrightnessController(QObject):
 
     def restore_after_wake(self):
         """Restore a blanked display to half brightness; leave a lit one alone."""
-        if self._closed or not self.supported:
+        if self._closed or self._terminating or not self.supported:
             return False
-        if self._uses_direct():
-            try:
-                value, maximum = restore_direct(self.sysfs_root, was_blank=self._blanked)
-            except (OSError, ValueError) as error:
-                self.failed.emit("画面の明るさを復帰できません。\n" + str(error))
-                return False
-            self._publish_value(value, maximum)
-            return True
         # None denotes a conditional restore, serialized with brightness keys.
-        if None not in self.pending:
+        if not self.pending or self.pending[-1] is not None:
+            if len(self.pending) >= MAX_PENDING:
+                return False
             self.pending.append(None)
         self._next()
         return True
@@ -189,11 +144,22 @@ class BrightnessController(QObject):
         if self._closed or self.process is not None or not self.pending:
             return
         self._delta = self.pending.popleft()
-        self._launch("status", ["status"])
+        if self._uses_direct():
+            arguments = [str(self.worker_path), "--root", str(self.sysfs_root)]
+            if self._delta is None:
+                arguments.append("--restore")
+                if self._blanked:
+                    arguments.append("--was-blank")
+            else:
+                arguments.extend(["--change", str(self._delta)])
+            self._launch("direct", arguments)
+        else:
+            self._launch("status", ["status"])
 
     def _launch(self, phase, arguments):
         self._phase = phase
         self._output = self._error = ""
+        self._output_overflow = False
         process = self.process_factory(self)
         self.process = process
         process.readyReadStandardOutput.connect(lambda: self._read(process))
@@ -201,24 +167,40 @@ class BrightnessController(QObject):
         process.finished.connect(lambda code, status: self._finished(process, code, status))
         process.errorOccurred.connect(lambda error: self._process_error(process, error))
         self.timeout.start()
-        # Installed image command only, without a shell or privilege prompt.
-        process.start(self.executable, arguments)
+        # The packaged worker or existing image command, without a shell or
+        # privilege prompt. Neither changes the caller's permissions.
+        process.start(sys.executable if phase == "direct" else self.executable, arguments)
 
     def _read(self, process):
         if process is not self.process:
             return
-        self._output = (self._output + bytes(process.readAllStandardOutput()).decode("utf-8", "replace"))[-4096:]
+        output = self._output + bytes(process.readAllStandardOutput()).decode("utf-8", "replace")
+        self._output_overflow = self._output_overflow or len(output) > 4096
+        self._output = output[-4096:]
         self._error = (self._error + bytes(process.readAllStandardError()).decode("utf-8", "replace"))[-2048:]
 
     def _finished(self, process, code, status):
         if process is not self.process:
             return
+        if self._terminating:
+            self._release()
+            return
         self._read(process)
         phase, output, detail = self._phase, self._output, self._error
+        overflow = self._output_overflow
         self._release()
         if code != 0 or status != QProcess.NormalExit:
             self._fail("明るさの調整に失敗しました。\n" + (detail or output))
             return
+        if overflow:
+            self._fail("明るさ調整の応答が大きすぎます。")
+            return
+        if phase == "direct":
+            try:
+                self._target, self._maximum = parse_worker_status(output)
+            except ValueError as error:
+                self._fail(str(error))
+                return
         if phase == "status":
             try:
                 current, self._maximum = parse_status(output)
@@ -239,26 +221,33 @@ class BrightnessController(QObject):
     def _release(self):
         self.timeout.stop()
         process, self.process = self.process, None
+        self._terminating = False
         if process is not None:
             process.deleteLater()
 
     def _fail(self, message):
         self.pending.clear()
-        self.failed.emit(message.strip())
+        if not self._closed:
+            signal = self.restoreFailed if self._delta is None else self.failed
+            signal.emit(message.strip())
 
     def _process_error(self, process, error):
         if process is self.process and error == QProcess.FailedToStart:
             detail = process.errorString()
+            terminating = self._terminating
             self._release()
-            self._fail("明るさの調整コマンドを起動できません。\n" + detail)
+            if not terminating:
+                self._fail("明るさの調整コマンドを起動できません。\n" + detail)
 
     def _timed_out(self):
         if self.process is None:
             return
         process = self.process
-        self.process = None
+        self.timeout.stop()
+        self._terminating = True
+        # A driver-blocked process may not exit immediately after SIGKILL.
+        # Keep its slot until finished, so a retry can never overlap it.
         process.kill()
-        process.deleteLater()
         self._fail("明るさの調整が時間内に完了しませんでした。")
 
     def close(self):
@@ -267,6 +256,11 @@ class BrightnessController(QObject):
         self.timeout.stop()
         if self.process is not None:
             process, self.process = self.process, None
+            process.setParent(None)
+            _closing_processes.add(process)
+            process.finished.connect(lambda *_: _release_closing_process(process))
+            process.errorOccurred.connect(lambda error: _release_closing_process(process)
+                                         if error == QProcess.FailedToStart else None)
             process.kill()
-            process.waitForFinished(100)
-            process.deleteLater()
+            if process.state() == QProcess.NotRunning:
+                _release_closing_process(process)

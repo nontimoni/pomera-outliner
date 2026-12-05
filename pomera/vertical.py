@@ -43,7 +43,10 @@ def graphemes(text):
 
 _VERTICAL_FORMS = str.maketrans({
     "、": "︑", "。": "︒", "，": "︐", "：": "︓", "；": "︔",
-    "！": "︕", "？": "︖", "〔": "︹", "〕": "︺", "【": "︻", "】": "︼",
+    # U+FE15 / U+FE16 put their ink toward the right of the horizontal
+    # advance box in CJK fonts. Our painter already arranges vertical cells,
+    # so keep fullwidth ! and ? upright in their ordinary centered forms.
+    "〔": "︹", "〕": "︺", "【": "︻", "】": "︼",
     "《": "︽", "》": "︾", "〈": "︿", "〉": "﹀", "「": "﹁", "」": "﹂",
     "『": "﹃", "』": "﹄", "（": "︵", "）": "︶", "［": "﹇", "］": "﹈",
     "｛": "︷", "｝": "︸", "…": "︙", "‥": "︰",

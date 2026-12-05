@@ -26,6 +26,73 @@ class BatteryTests(unittest.TestCase):
     def read(self):
         return read_battery_status(self.root, platform="linux")
 
+    def attach_driver(self, device, name="rk818-charger"):
+        driver = self.root / "drivers" / name
+        driver.mkdir(parents=True, exist_ok=True)
+        (device / "device").mkdir()
+        (device / "device" / "driver").symlink_to(driver, target_is_directory=True)
+
+    def test_rk818_stale_full_percentage_uses_live_charge_and_reads_fresh(self):
+        device = self.device("BATTERY", capacity=100, charge_now=3150000,
+                             charge_full=4200000, status="Discharging")
+        self.attach_driver(device)
+        self.assertEqual(self.read().menu_text, "バッテリー残量：75%（バッテリー使用中）")
+        (device / "charge_now").write_text("2100000", encoding="ascii")
+        self.assertEqual(self.read().menu_text, "バッテリー残量：50%（バッテリー使用中）")
+        self.assertEqual((device / "capacity").read_text(), "100\n")
+
+    def test_rk818_counter_overflow_is_unknown_instead_of_full(self):
+        device = self.device(capacity=100, charge_now=1797050000,
+                             charge_full=4200000, status="Discharging")
+        self.attach_driver(device)
+        self.assertEqual(self.read().menu_text, "バッテリー残量：取得できません（バッテリー使用中）")
+        for now, full in ((1, 0), (-1, 4), (5, 4), ("bad", 4), (1, "bad")):
+            with self.subTest(now=now, full=full):
+                (device / "charge_now").write_text(str(now), encoding="ascii")
+                (device / "charge_full").write_text(str(full), encoding="ascii")
+                self.assertIsNone(self.read().batteries[0].percentage)
+
+    def test_rk818_full_empty_and_rounded_counters_keep_reported_status(self):
+        device = self.device(capacity=100, charge_now=3, charge_full=3, status="Charging")
+        self.attach_driver(device)
+        for now, percent in ((3, 100), (2, 67), (0, 0)):
+            (device / "charge_now").write_text(str(now), encoding="ascii")
+            reading = self.read().batteries[0]
+            self.assertEqual(reading.percentage, percent)
+            self.assertEqual(reading.status, "Charging")
+
+    def test_rk818_nonfull_capacity_including_shutdown_zero_is_not_overridden(self):
+        device = self.device(capacity=0, charge_now=2, charge_full=4)
+        self.attach_driver(device)
+        for percent in (0, 70, 99):
+            (device / "capacity").write_text(str(percent), encoding="ascii")
+            self.assertEqual(self.read().batteries[0].percentage, percent)
+
+    def test_rk818_unavailable_counter_keeps_standard_capacity(self):
+        device = self.device(capacity=100, charge_full=4200000, charge_full_design=4200000)
+        self.attach_driver(device)
+        self.assertEqual(self.read().batteries[0].percentage, 100)
+        (device / "charge_full").unlink()
+        (device / "charge_now").write_text("2100000", encoding="ascii")
+        self.assertEqual(self.read().batteries[0].percentage, 100)
+
+    def test_full_percentage_quirk_requires_the_actual_rk818_driver(self):
+        device = self.device("BATTERY", capacity=100, charge_now=2, charge_full=4)
+        self.assertEqual(self.read().batteries[0].percentage, 100)
+        self.attach_driver(device, "another-charger")
+        self.assertEqual(self.read().batteries[0].percentage, 100)
+        (device / "device" / "driver").unlink()
+        (device / "device" / "driver").symlink_to(self.root / "missing-rk818-charger")
+        self.assertEqual(self.read().batteries[0].percentage, 100)
+
+    def test_rk818_quirk_also_works_through_sysfs_class_symlink(self):
+        device = self.device("actual", capacity=100, charge_now=2, charge_full=4)
+        self.attach_driver(device)
+        root = self.root / "class"
+        root.mkdir()
+        (root / "BATTERY").symlink_to(device, target_is_directory=True)
+        self.assertEqual(read_battery_status(root, platform="linux").batteries[0].percentage, 50)
+
     def test_capacity_and_reported_status_are_read_fresh_without_writes(self):
         device = self.device(capacity=76, status="Charging", scope="System", present=1)
         snapshot = {path.name: path.read_bytes() for path in device.iterdir()}

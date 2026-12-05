@@ -62,22 +62,50 @@ def _read_text(path):
         return None
 
 
-def _read_number(path):
-    value = _read_text(path)
+def _parse_number(value):
     if value is None or not value.isdigit() or len(value) > 20:
         return None
     return int(value)
 
 
+def _read_number(path):
+    return _parse_number(_read_text(path))
+
+
+def _ratio_percentage(now, full):
+    if now is not None and full is not None and full > 0 and 0 <= now <= full:
+        return (100 * now + full // 2) // full
+    return None
+
+
+def _uses_rk818_charger(device):
+    # Match the bound driver, not the generic supply name "BATTERY".
+    try:
+        return (device / "device" / "driver").resolve(strict=True).name == "rk818-charger"
+    except (OSError, RuntimeError):
+        return False
+
+
 def _percentage(device):
     capacity = _read_number(device / "capacity")
+    if capacity == 100 and _uses_rk818_charger(device):
+        # Older Pomera RK818 kernels expose a saved SOC as capacity; other
+        # versions can clamp an overflowing charge counter to 100. Validate
+        # this particular full reading against the live counter when both
+        # attributes exist. Never turn a contradictory counter into 100%.
+        # Do not override lower capacities: zero can be a shutdown warning.
+        now = _read_text(device / "charge_now")
+        full = _read_text(device / "charge_full")
+        if now is not None and full is not None:
+            return _ratio_percentage(_parse_number(now), _parse_number(full))
     if capacity is not None and 0 <= capacity <= 100:
         return capacity
     for unit in ("energy", "charge"):
         now = _read_number(device / (unit + "_now"))
         full = _read_number(device / (unit + "_full"))
-        if now is not None and full is not None and full > 0 and 0 <= now <= full:
-            return (100 * now + full // 2) // full
+        percentage = _ratio_percentage(now, full)
+        if percentage is not None:
+            return percentage
     return None
 
 

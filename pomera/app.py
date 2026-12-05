@@ -430,7 +430,7 @@ class OutlineView(QAbstractScrollArea):
             bar = self.horizontalScrollBar() if self.window.writing_mode == "vertical" else self.verticalScrollBar()
             row = max(0, min(len(self.rows) - 1, bisect.bisect_right(self.offsets, bar.value() + 16) - 1))
             leader = self.rows[row][0]
-        # Enter and Shift+Enter share the same text split.
+        # Enter and Tab+Enter share the same text split.
         if self.title_edit.hasSelectedText():
             self.title_edit.insert("")
             self.edited("text", self.title_edit.text())
@@ -444,6 +444,21 @@ class OutlineView(QAbstractScrollArea):
             anchor, depth = self.rows[row]
             self.window._restore_text_page_origin((anchor, anchor, depth))
         self.window.changed()
+
+    def handle_tab_enter(self, editor, event):
+        if (event.type() != QEvent.KeyPress or not self._tab_held
+                or event.key() not in (Qt.Key_Return, Qt.Key_Enter)):
+            return False
+        # Enter consumes the held Tab even during IME conversion or in a
+        # note, so releasing Tab cannot promote the item afterward.
+        self._tab_used = True
+        if (self.composing or editor.preedit or event.modifiers() != Qt.NoModifier
+                or editor is not self.title_edit):
+            return False
+        if not event.isAutoRepeat():
+            self.enter_child(advance_page=True)
+        event.accept()
+        return True
 
     def remove_empty_child(self, event):
         """Back out of an empty leaf, retaining roots and the zoom boundary."""
@@ -593,8 +608,7 @@ class OutlineView(QAbstractScrollArea):
         elif key in (Qt.Key_Return, Qt.Key_Enter) and primary:
             self.window.mutate(lambda: self.outline.toggle_completed(node_id), node_id)
         elif key in (Qt.Key_Return, Qt.Key_Enter) and mods == Qt.ShiftModifier and editor is self.title_edit:
-            if not event.isAutoRepeat():
-                self.enter_child(advance_page=True)
+            self.begin_edit(node_id, "note")
         elif key in (Qt.Key_Return, Qt.Key_Enter) and editor is self.title_edit:
             self.enter_child()
         elif key in (Qt.Key_Up, Qt.Key_Down) and shift and ((sys.platform == "darwin" and primary) or (sys.platform != "darwin" and alt)):
@@ -806,7 +820,7 @@ class MainWindow(QMainWindow):
         self.status.setStyleSheet("font-size: 11px;")
         self.status.setTextFormat(Qt.PlainText)
         bottom.addWidget(self.status, 1)
-        self.hint = QLabel("Enter 子項目   ·   Tab 階層   ·   Shift+Enter 項目送り＋子項目")
+        self.hint = QLabel("Enter 子項目   ·   Tab 階層   ·   Tab+Enter 項目送り＋子項目")
         self.hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.hint.setMinimumWidth(180)
         bottom.addWidget(self.hint, 2)
@@ -2166,7 +2180,7 @@ class MainWindow(QMainWindow):
         zoom = "Command" if sys.platform == "darwin" else "Alt"
         root_move = "Command+Option+←" if sys.platform == "darwin" else "Alt+Shift+←"
         vertical_keys = ("縦書き：Tab+←→で1項目ずつ移動し、右端・最上段で編集\n"
-                         "Shift+Enter：右端の項目を1つ隠し、子項目を作る\n"
+                         "Tab+Enter：右端の項目を1つ隠し、子項目を作る\n"
                          "最後の項目の左端で←：空の子項目を追加\n"
                          "末尾の空の子でさらに←：右端の項目を1つ隠す\n"
                          "選択中の空の末端の子項目で→：削除して親へ戻る\n"
@@ -2178,7 +2192,7 @@ class MainWindow(QMainWindow):
                          f"{cmd}+Shift+←→：列方向の文字選択\n"
                          "Alt+↑↓：画面全体の上下移動\n\n") if self.writing_mode == "vertical" else (
                          "横書き：Tab+↑↓で1項目ずつ移動し、上端・左端で編集\n"
-                         "Shift+Enter：最上段の項目を1つ隠し、子項目を作る\n"
+                         "Tab+Enter：最上段の項目を1つ隠し、子項目を作る\n"
                          "Shift+↑↓／PageUp・PageDown：画面単位で移動\n"
                          "←→：文字移動、見切れた本文だけ項目内スクロール\n"
                          "↑↓：折り返し行の移動、端から隣の項目へ\n"
@@ -2190,4 +2204,4 @@ class MainWindow(QMainWindow):
                          "Tab単独：原稿の最上位へ／元の階層へ戻す\n"
                          "Shift+←→：文字選択（Shift+↑↓は画面送り）\n"
                          "Alt+←→：画面全体の左右移動\n\n")
-        QMessageBox.information(self, "キーボードで使う", vertical_keys + f"Enter：子項目を追加・カーソル以降を子へ移す\n文頭でEnterのあとBackspace：空の親へ本文を戻す\nTab：原稿の最上位へ／元の親・位置へ戻す\n最初から最上位の項目：直前の表示項目の子にする\nShift+Tab：一段上の階層へ戻す\n{root_move}：最上位の階層へ移す\n{move}+↑↓：子孫ごと上下へ移動\n{cmd}+↑↓：編集対象を変えず画面全体を上下スクロール\nF6：選択項目の折りたたみ／展開\n{zoom}+. / ,：ズーム / 親へ戻る\n編集 → ノートを編集（Escで本文へ）\n{cmd}+Enter：完了の切り替え\n{cmd}+Shift+Backspace：枝を削除\n{cmd}+Z / Shift+Z：元に戻す / やり直す\n{cmd}+S：保存（Newは名前を指定、以後は上書き）\n{cmd}+Shift+S：名前をつけて保存 → 空の原稿\nF5 / {cmd}+Shift+W：文章の折り返しを切り替え\n{cmd}+O：原稿をタブで開く\n{cmd}+N：新しいタブ　{cmd}+W：タブを閉じる\nF3：原稿タブの表示／非表示　表示中は←→で切替、Enterで決定（Escでも閉じる）\nCtrl+Tab / Ctrl+Shift+Tab：タブ切替\nF4：縦書き／横書き切替　 F11：全画面\nメニューキー／Shift+F10：操作メニュー（矢印・Enter、Escで閉じる）\n\n丸い点：ズーム　三角：折りたたみ\n折り返しオン：横書きは右端、縦書きは下端で次の行・列へ。\n折り返しオフ：長い行はスクロールして読めます。\n\n日本語の変換中は、変換操作を優先します。")
+        QMessageBox.information(self, "キーボードで使う", vertical_keys + f"Enter：子項目を追加・カーソル以降を子へ移す\n文頭でEnterのあとBackspace：空の親へ本文を戻す\nTab：原稿の最上位へ／元の親・位置へ戻す\n最初から最上位の項目：直前の表示項目の子にする\nShift+Tab：一段上の階層へ戻す\n{root_move}：最上位の階層へ移す\n{move}+↑↓：子孫ごと上下へ移動\n{cmd}+↑↓：編集対象を変えず画面全体を上下スクロール\nF6：選択項目の折りたたみ／展開\n{zoom}+. / ,：ズーム / 親へ戻る\nShift+Enter／編集 → ノートを編集（Escで本文へ）\n{cmd}+Enter：完了の切り替え\n{cmd}+Shift+Backspace：枝を削除\n{cmd}+Z / Shift+Z：元に戻す / やり直す\n{cmd}+S：保存（Newは名前を指定、以後は上書き）\n{cmd}+Shift+S：名前をつけて保存 → 空の原稿\nF5 / {cmd}+Shift+W：文章の折り返しを切り替え\n{cmd}+O：原稿をタブで開く\n{cmd}+N：新しいタブ　{cmd}+W：タブを閉じる\nF3：原稿タブの表示／非表示　表示中は←→で切替、Enterで決定（Escでも閉じる）\nCtrl+Tab / Ctrl+Shift+Tab：タブ切替\nF4：縦書き／横書き切替　 F11：全画面\nメニューキー／Shift+F10：操作メニュー（矢印・Enter、Escで閉じる）\n\n丸い点：ズーム　三角：折りたたみ\n折り返しオン：横書きは右端、縦書きは下端で次の行・列へ。\n折り返しオフ：長い行はスクロールして読めます。\n\n日本語の変換中は、変換操作を優先します。")

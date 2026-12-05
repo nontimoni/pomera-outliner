@@ -680,6 +680,8 @@ class WrappedOutlineView(OutlineView):
             self.focus_editor()
 
     def eventFilter(self, editor, event):
+        if self.handle_tab_enter(editor, event):
+            return True
         if event.type() == QEvent.FocusOut and not self.loading:
             self._tab_held = self._tab_used = False
         elif event.type() == QEvent.KeyPress and not self.composing:

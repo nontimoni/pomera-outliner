@@ -26,11 +26,18 @@ class BatteryReading:
     name: str
     percentage: Optional[int]
     status: str = "Unknown"
+    voltage_uv: Optional[int] = None
 
     @property
     def text(self):
         remaining = f"{self.percentage}%" if self.percentage is not None else "取得できません"
         state = _STATUS_LABELS.get(self.status, _STATUS_LABELS["Unknown"])
+        if self.percentage is None and self.voltage_uv is not None:
+            # Expose the reported voltage, not a guessed state of charge.
+            details = f"電圧{self.voltage_uv / 1000000:.3f}V"
+            if state != _STATUS_LABELS["Unknown"]:
+                details += "・" + state
+            return f"不明（{details}）"
         if self.percentage is None and state == _STATUS_LABELS["Unknown"]:
             return remaining
         return f"{remaining}（{state}）"
@@ -86,9 +93,17 @@ def _uses_rk818_charger(device):
         return False
 
 
-def _percentage(device):
+def _percentage(device, status=None):
     capacity = _read_number(device / "capacity")
     if capacity == 100 and _uses_rk818_charger(device):
+        # RK818 reports positive current for charging, but Discharging when
+        # external power is absent. A positive gauge offset can continually
+        # refill the counter; the kernel then clamps it back to full. Do not
+        # let that exact-full value bypass the over-capacity check below.
+        # Recheck status to avoid flagging an observed plug-in transition.
+        if status == "Discharging" and (_read_number(device / "current_now") or 0) > 0:
+            if _read_text(device / "status") == "Discharging":
+                return None
         # Older Pomera RK818 kernels expose a saved SOC as capacity; other
         # versions can clamp an overflowing charge counter to 100. Validate
         # this particular full reading against the live counter when both
@@ -131,6 +146,8 @@ def read_battery_status(root=Path("/sys/class/power_supply"), platform=None):
         if _read_text(device / "scope") == "Device" or _read_text(device / "present") == "0":
             continue
         status = _read_text(device / "status")
-        readings.append(BatteryReading(device.name, _percentage(device),
-                                       status if status in _STATUS_LABELS else "Unknown"))
+        percentage = _percentage(device, status)
+        voltage = _read_number(device / "voltage_now") if percentage is None else None
+        readings.append(BatteryReading(device.name, percentage,
+                                       status if status in _STATUS_LABELS else "Unknown", voltage))
     return BatteryStatus(tuple(readings))

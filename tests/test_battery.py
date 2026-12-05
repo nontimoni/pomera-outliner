@@ -41,6 +41,77 @@ class BatteryTests(unittest.TestCase):
         self.assertEqual(self.read().menu_text, "バッテリー残量：50%（バッテリー使用中）")
         self.assertEqual((device / "capacity").read_text(), "100\n")
 
+    def test_inconsistent_rk818_snapshot_shows_unknown_with_voltage_not_false_full(self):
+        # Synthetic fixture: counter above full while current contradicts status.
+        device = self.device("BATTERY", capacity=100, status="Discharging",
+                             health="Good", present=1, technology="Li-ion",
+                             voltage_now=3750000, current_now=1000000,
+                             charge_now=1010000, charge_full=1000000,
+                             charge_full_design=1000000)
+        self.attach_driver(device)
+        before = {p.name: p.read_bytes() for p in device.iterdir() if p.is_file()}
+        reading = self.read()
+        self.assertIsNone(reading.batteries[0].percentage)
+        self.assertEqual(reading.menu_text, "バッテリー残量：不明（電圧3.750V・バッテリー使用中）")
+        self.assertEqual(before, {p.name: p.read_bytes() for p in device.iterdir() if p.is_file()})
+        # The driver periodically clamps an overflowing counter back to full.
+        # A contradictory positive current still must not become 100% then.
+        (device / "charge_now").write_text("1000000", encoding="ascii")
+        self.assertIsNone(self.read().batteries[0].percentage)
+        (device / "voltage_now").write_text("3741000", encoding="ascii")
+        self.assertIn("電圧3.741V", self.read().menu_text)
+        # Recovery to a valid counter restores the regular percent display.
+        (device / "charge_now").write_text("500000", encoding="ascii")
+        (device / "current_now").write_text("-200000", encoding="ascii")
+        self.assertEqual(self.read().menu_text, "バッテリー残量：50%（バッテリー使用中）")
+
+    def test_positive_current_check_is_limited_to_rk818_full_discharging(self):
+        device = self.device(capacity=100, status="Discharging", current_now=1000000,
+                             charge_now=1000000, charge_full=1000000)
+        self.assertEqual(self.read().batteries[0].percentage, 100)
+        self.attach_driver(device)
+        for state in ("Charging", "Full", "Not charging", "Unknown"):
+            (device / "status").write_text(state, encoding="ascii")
+            self.assertEqual(self.read().batteries[0].percentage, 100)
+        (device / "status").write_text("Discharging", encoding="ascii")
+        for current in ("-200000", "0", "bad"):
+            (device / "current_now").write_text(current, encoding="ascii")
+            self.assertEqual(self.read().batteries[0].percentage, 100)
+        (device / "current_now").write_text("1000000", encoding="ascii")
+        for capacity in (0, 50, 99):
+            (device / "capacity").write_text(str(capacity), encoding="ascii")
+            self.assertEqual(self.read().batteries[0].percentage, capacity)
+
+    def test_observed_plug_in_transition_does_not_flag_positive_current(self):
+        device = self.device(capacity=100, status="Discharging", current_now=1000000,
+                             charge_now=1000000, charge_full=1000000)
+        self.attach_driver(device)
+        original = Path.read_text
+        status_reads = iter(("Discharging", "Charging"))
+
+        def read_text(path, *args, **kwargs):
+            if path == device / "status":
+                return next(status_reads)
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, "read_text", read_text):
+            self.assertEqual(self.read().batteries[0].percentage, 100)
+
+    def test_unknown_percentage_voltage_is_not_converted_to_a_percentage(self):
+        device = self.device(voltage_now=4100000)
+        self.assertEqual(self.read().menu_text, "バッテリー残量：不明（電圧4.100V）")
+        (device / "voltage_now").write_text("3000000", encoding="ascii")
+        self.assertEqual(self.read().menu_text, "バッテリー残量：不明（電圧3.000V）")
+
+    def test_invalid_or_missing_voltage_leaves_existing_unknown_label(self):
+        device = self.device(status="Discharging")
+        for value in ("-1", "3.750", "bad", "", "9" * 21):
+            with self.subTest(value=value):
+                (device / "voltage_now").write_text(value, encoding="ascii")
+                self.assertEqual(self.read().menu_text, "バッテリー残量：取得できません（バッテリー使用中）")
+        (device / "voltage_now").unlink()
+        self.assertEqual(self.read().menu_text, "バッテリー残量：取得できません（バッテリー使用中）")
+
     def test_rk818_counter_overflow_is_unknown_instead_of_full(self):
         device = self.device(capacity=100, charge_now=1797050000,
                              charge_full=4200000, status="Discharging")

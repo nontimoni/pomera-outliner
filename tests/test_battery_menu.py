@@ -94,6 +94,19 @@ class BatteryMenuTests(unittest.TestCase):
         self.assertEqual(self.reader.call_count, count + 1)
         self.assertEqual(action.text(), "バッテリー残量：77%（バッテリー使用中）")
 
+    def test_unknown_battery_voltage_label_fits_dm200_menu(self):
+        from pomera.battery import BatteryReading, BatteryStatus
+        self.window.showNormal()
+        self.window.resize(1024, 600)
+        self.reader.return_value = BatteryStatus((BatteryReading(
+            "BATTERY", None, "Discharging", 3750000),))
+        menu = self.open_menu()
+        label = self.window.battery_action
+        self.assertEqual(label.text(), "バッテリー残量：不明（電圧3.750V・バッテリー使用中）")
+        self.assertTrue(menu.rect().contains(menu.actionGeometry(label)))
+        self.assertLessEqual(menu.width(), 1024)
+        self.assertFalse(label.isEnabled())
+
     def test_open_menu_updates_charging_without_reopening_or_losing_selection(self):
         self.reader.return_value = SimpleNamespace(menu_text="バッテリー残量：77%（バッテリー使用中）")
         self.window.battery_refresh_timer.setInterval(30)

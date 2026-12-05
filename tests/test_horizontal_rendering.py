@@ -213,22 +213,21 @@ class HorizontalRenderingTests(unittest.TestCase):
         self.assertEqual(position.call_count, 1)
         self.assertLessEqual(self.view.verticalScrollBar().value(), self.view.verticalScrollBar().maximum())
 
-    def test_tail_step_does_not_paint_or_hit_the_hidden_previous_item(self):
+    def test_item_step_does_not_paint_or_hit_the_hidden_previous_item(self):
         for wrapped in (False, True):
             for font_size in (14, 24, 36):
                 with self.subTest(wrapped=wrapped, font_size=font_size):
                     self.window.set_wrap_lines(wrapped)
                     self.window.set_font_size(font_size)
-                    self.view.begin_edit(self.third, cursor=1)
-                    # Start with the last item visible without pinning it.
+                    self.view.begin_edit(self.first, cursor=1)
+                    # Tab+Down pins the next item and hides the first one.
                     self.view.verticalScrollBar().setValue(0)
                     self.app.processEvents()
-                    before = self.view.title_edit.cursorPosition()
-                    with patch.object(self.view, "position_editor", wraps=self.view.position_editor) as position:
-                        QTest.keyClick(self.view.title_edit, Qt.Key_Down)
-                    self.assertEqual(position.call_count, 1)
+                    QTest.keyPress(self.view.title_edit, Qt.Key_Tab)
+                    QTest.keyClick(self.view.title_edit, Qt.Key_Down)
+                    QTest.keyRelease(self.view.title_edit, Qt.Key_Tab)
                     self.assertEqual(self.view.verticalScrollBar().value(), self.view.offsets[1] - 16)
-                    self.assertEqual(self.view.title_edit.cursorPosition(), before)
+                    self.assertEqual(self.view.edit_id, self.second)
                     with patch.object(self.view, "field_document", wraps=self.view.field_document) as document:
                         self.view.viewport().repaint()
                     self.assertNotIn(self.first, {call.args[0] for call in document.call_args_list})

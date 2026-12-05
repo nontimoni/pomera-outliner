@@ -147,22 +147,22 @@ class StairGroupTests(unittest.TestCase):
                 self.assert_group(window, mode)
                 self.assertEqual(self.hierarchy_snapshot(window.outline), before)
 
-    def test_tail_arrow_hides_one_leader_without_flattening_other_group(self):
+    def test_tail_child_arrows_preserve_other_group_and_parent_cursor(self):
         for mode, wrapped, same_root in itertools.product(("vertical", "horizontal"), (False, True), (False, True)):
             with self.subTest(mode=mode, wrapped=wrapped, same_root=same_root), self.fixture(mode, wrapped, same_root) as window:
                 view = window.view
                 view.begin_edit("A3", cursor=2)
-                before = window.outline.to_dict()
+                before = window.outline.to_dict()["nodes"]
                 caret = view.title_edit.cursorPosition()
-                key = Qt.Key_Left if mode == "vertical" else Qt.Key_Down
-                for leader in range(1, view.row_lookup["P3"] + 1):
-                    self.key(window, key)
-                    bar = view.horizontalScrollBar() if mode == "vertical" else view.verticalScrollBar()
-                    self.assertEqual(bar.value(), view.offsets[leader] - 16)
-                    self.assertEqual(view.edit_id, "A3")
-                    self.assertEqual(view.title_edit.cursorPosition(), caret)
-                    self.assert_group(window, mode)
-                    self.assertEqual(window.outline.to_dict(), before)
+                self.key(window, Qt.Key_Left if mode == "vertical" else Qt.Key_Down)
+                child = view.edit_id
+                self.assertEqual(window.outline.nodes[child].parent, "A3")
+                self.assert_group(window, mode)
+                self.key(window, Qt.Key_Right if mode == "vertical" else Qt.Key_Up)
+                self.assertEqual(view.edit_id, "A3")
+                self.assertEqual(view.title_edit.cursorPosition(), caret)
+                self.assert_group(window, mode)
+                self.assertEqual(window.outline.to_dict()["nodes"], before)
 
     def test_page_and_ordinary_following_keep_unrelated_subtree_steps(self):
         for mode, movement in itertools.product(("vertical", "horizontal"), ("page", "ordinary")):

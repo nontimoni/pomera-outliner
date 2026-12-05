@@ -128,20 +128,19 @@ class HorizontalNavigationTests(unittest.TestCase):
         self.key(Qt.Key_Backtab, Qt.ShiftModifier)
         self.assertIsNone(self.outline.nodes[self.second].parent)
 
-    def test_last_item_hides_one_leading_item_per_down(self):
+    def test_last_item_adds_child_and_up_returns_to_parent(self):
         self.outline.set_text(self.first, "一")
         third = self.outline.add_after(self.second, "三")
         self.view.rebuild(third, cursor=1)
         before = self.outline.to_dict()["nodes"]
-        bar = self.view.verticalScrollBar()
-        for row in (1, 2, 2, 2):
-            self.key(Qt.Key_Down)
-            self.assertEqual(bar.value(), self.view.offsets[row] - 16)
-            self.assertEqual(self.view.edit_id, third)
-            self.assertEqual(self.view.title_edit.cursorPosition(), 1)
-        self.assertEqual(self.outline.to_dict()["nodes"], before)
+        self.key(Qt.Key_Down)
+        child = self.view.edit_id
+        self.assertEqual(self.outline.nodes[child].parent, third)
+        self.assert_caret_visible()
         self.key(Qt.Key_Up)
-        self.assertEqual(self.view.edit_id, self.second)
+        self.assertEqual(self.view.edit_id, third)
+        self.assertEqual(self.view.title_edit.cursorPosition(), 1)
+        self.assertEqual(self.outline.to_dict()["nodes"], before)
         self.assert_caret_visible()
 
     def test_wrapped_visual_lines_precede_item_navigation_and_selection_is_native(self):

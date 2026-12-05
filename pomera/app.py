@@ -410,6 +410,28 @@ class OutlineView(QAbstractScrollArea):
         self.rebuild(neighbor if neighbor is not None else selected)
         self.window.changed()
 
+    def add_tail_child(self, event):
+        """Continue past the last item without splitting its text at the caret."""
+        if event.isAutoRepeat():
+            return
+        node = self.outline.nodes[self.edit_id]
+        child = self.outline.split_to_child(node.id, len(node.text))
+        self.rebuild(child, cursor=0)
+        self.window.changed()
+
+    def remove_empty_child(self, event):
+        """Back out of an empty leaf, retaining roots and the zoom boundary."""
+        node = self.outline.nodes[self.edit_id]
+        if (node.text or node.note or node.children or node.completed
+                or node.parent not in self.row_lookup):
+            return False
+        if not event.isAutoRepeat():
+            parent = node.parent
+            self.outline.delete(node.id)
+            self.rebuild(parent)
+            self.window.changed()
+        return True
+
     def mousePressEvent(self, event):
         if event.button() != Qt.LeftButton:
             super().mousePressEvent(event)
@@ -2096,6 +2118,8 @@ class MainWindow(QMainWindow):
         zoom = "Command" if sys.platform == "darwin" else "Alt"
         root_move = "Command+Option+←" if sys.platform == "darwin" else "Alt+Shift+←"
         vertical_keys = ("縦書き：Tab+←→で1項目ずつ移動し、右端・最上段で編集\n"
+                         "最後の項目の左端で←：空の子項目を追加\n"
+                         "空の末端の子項目で→：削除して親へ戻る\n"
                          "Shift+←→：画面単位で移動\n"
                          "↑↓：表示端で、見切れた本文だけ項目内スクロール\n"
                          "Tabを押しながら↑↓：項目の先頭／末尾へ\n"
@@ -2106,7 +2130,8 @@ class MainWindow(QMainWindow):
                          "Shift+↑↓／PageUp・PageDown：画面単位で移動\n"
                          "←→：文字移動、見切れた本文だけ項目内スクロール\n"
                          "↑↓：折り返し行の移動、端から隣の項目へ\n"
-                         "最後の項目でさらに↓：上の項目を1つずつ隠す\n"
+                         "最後の項目の最下行で↓：空の子項目を追加\n"
+                         "空の末端の子項目で↑：削除して親へ戻る\n"
                          "Tab+←→：項目の先頭／末尾へ\n"
                          "Tab単独：原稿の最上位へ／元の階層へ戻す\n"
                          "Shift+←→：文字選択（Shift+↑↓は画面送り）\n"

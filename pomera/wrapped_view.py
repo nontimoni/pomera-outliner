@@ -490,24 +490,6 @@ class WrappedOutlineView(OutlineView):
         editor.ensureCursorVisible()
         self.ensure_caret()
 
-    def advance_tail_view(self):
-        bar = self.verticalScrollBar()
-        leader = max(0, bisect.bisect_right(self.offsets, bar.value() + 16) - 1)
-        if leader >= self.row_lookup[self.edit_id]:
-            return
-        previous = self._reflowing
-        self._reflowing = True
-        try:
-            self._stair_anchor_id, self._stair_base_depth = self.rows[leader + 1]
-            self._measure_offsets()
-            self._update_scroll_ranges()
-            bar.setValue(self.offsets[leader + 1] - 16)
-            self.horizontalScrollBar().setValue(0)
-            self.position_editor()
-        finally:
-            self._reflowing = previous
-        self.viewport().update()
-
     def update_overflow_indicators(self, *_):
         if not self.rows or self.loading:
             return
@@ -709,7 +691,7 @@ class WrappedOutlineView(OutlineView):
 
     def handle_key(self, event, editor):
         key, mods = event.key(), event.modifiers()
-        if self.composing:
+        if self.composing or editor.preedit:
             return False
         if (key in (Qt.Key_Up, Qt.Key_Down) and mods == Qt.ShiftModifier
                 or key in (Qt.Key_PageUp, Qt.Key_PageDown) and mods == Qt.NoModifier):
@@ -733,10 +715,12 @@ class WrappedOutlineView(OutlineView):
             if probe.movePosition(operation):
                 return False
             direction = -1 if key == Qt.Key_Up else 1
+            if direction < 0 and self.remove_empty_child(event):
+                return True
             row = self.row_lookup[self.edit_id] + direction
             if 0 <= row < len(self.rows):
                 self.begin_edit(self.rows[row][0], entry_direction=direction)
             elif direction > 0:
-                self.advance_tail_view()
+                self.add_tail_child(event)
             return True
         return super().handle_key(event, editor)

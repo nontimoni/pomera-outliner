@@ -1,0 +1,165 @@
+diff --git a/drivers/power/supply/rk818_charger.c b/drivers/power/supply/rk818_charger.c
+index 0671b19742224217e1f842ca924e88f18dad6369..300da2cc5fde1f0c0ce80a9df9c9b2bbebc1d457 100644
+--- a/drivers/power/supply/rk818_charger.c
++++ b/drivers/power/supply/rk818_charger.c
+@@ -39,6 +39,11 @@
+ #define RK818_LOW_VOLTAGE_MARGIN_UV	50000
+ #define RK818_POWEROFF_TIMEOUT_MS		10000
+ #define RK818_VBUS_TEST_MAX_SECONDS	30
++#define RK818_CURRENT_CAL_INTERVAL_MS	(8 * 60 * 1000)
++#define RK818_DEFAULT_POFFSET		42
++#define RK818_DEFAULT_COFFSET		0x832
++#define RK818_MIN_COFFSET			0x780
++#define RK818_MAX_COFFSET			0x980
+ 
+ static const int rk818_input_currents[] = {
+ 	450000, 800000, 850000, 1000000, 1250000, 1500000,
+@@ -84,6 +89,7 @@ struct rk818_charger {
+ 	int saved_soc;
+ 	unsigned long negative_since;
+ 	unsigned long low_voltage_since;
++	unsigned long current_calibration_due;
+ 	bool negative_pending;
+ 	bool low_voltage_pending;
+ 	bool shutdown_pending;
+@@ -159,6 +165,59 @@ static int rk818_calibrate_voltage(struct rk818_charger *charger)
+ 	return 0;
+ }
+ 
++/* Caller holds gauge_lock, or has not registered the power supplies yet. */
++static int rk818_calibrate_current(struct rk818_charger *charger, bool initial)
++{
++	unsigned int poffset;
++	int ioffset, old_offset, offset, actual;
++	u8 data[2];
++	int ret, restore_ret;
++
++	ret = rk818_read_be16(charger, RK818_IOFFSET_REGH, &ioffset);
++	if (ret)
++		return ret;
++	ret = regmap_read(charger->rk808->regmap, RK818_POFFSET_REG, &poffset);
++	if (ret)
++		return ret;
++	if (!poffset)
++		poffset = RK818_DEFAULT_POFFSET;
++
++	/* Match the BSP's boot fallback and periodic range validation. */
++	offset = ioffset + poffset;
++	if (offset < RK818_MIN_COFFSET || offset > RK818_MAX_COFFSET) {
++		if (!initial)
++			return -ERANGE;
++		dev_warn(charger->dev, "invalid current offset %d, using BSP default\n",
++			 offset);
++		offset = RK818_DEFAULT_COFFSET;
++	}
++
++	ret = rk818_read_be16(charger, RK818_CAL_OFFSET_REGH, &old_offset);
++	if (ret)
++		return ret;
++	if (old_offset == offset)
++		return 0;
++
++	put_unaligned_be16(offset, data);
++	ret = regmap_bulk_write(charger->rk808->regmap, RK818_CAL_OFFSET_REGH,
++				data, sizeof(data));
++	if (!ret) {
++		ret = rk818_read_be16(charger, RK818_CAL_OFFSET_REGH, &actual);
++		if (!ret && actual != offset)
++			ret = -EIO;
++	}
++	if (!ret)
++		return 0;
++
++	/* A failed/short transfer must not silently leave a half-written offset. */
++	put_unaligned_be16(old_offset, data);
++	restore_ret = regmap_bulk_write(charger->rk808->regmap,
++					RK818_CAL_OFFSET_REGH, data, sizeof(data));
++	if (restore_ret)
++		dev_err(charger->dev, "current offset rollback failed: %d\n", restore_ret);
++	return ret;
++}
++
+ static int rk818_charge_current_sel(int current_ua)
+ {
+ 	switch (current_ua) {
+@@ -614,7 +673,8 @@ static int rk818_gauge_init(struct rk818_charger *charger)
+ static bool rk818_check_low_voltage(struct rk818_charger *charger,
+ 				    int voltage_uv, int current_ua, bool plugged)
+ {
+-	bool discharging = current_ua < 0 || (!plugged && !current_ua);
++	/* An invalid positive gauge offset cannot supply power when unplugged. */
++	bool discharging = !plugged || current_ua < 0;
+ 
+ 	if (!discharging || voltage_uv >= charger->voltage_min_design_uv) {
+ 		charger->low_voltage_pending = false;
+@@ -675,6 +735,18 @@ static int rk818_gauge_update(struct rk818_charger *charger)
+ 		goto out;
+ 	}
+ 
++	/* Keep the unplugged low-voltage check above active if calibration fails. */
++	if (time_after_eq(jiffies, charger->current_calibration_due)) {
++		ret = rk818_calibrate_current(charger, false);
++		if (ret)
++			goto gauge_error;
++		charger->current_calibration_due = jiffies +
++			msecs_to_jiffies(RK818_CURRENT_CAL_INTERVAL_MS);
++		ret = rk818_read_current(charger, &current_ua);
++		if (ret)
++			goto gauge_error;
++	}
++
+ 	ret = rk818_read_charge_full(charger, &full_uah);
+ 	if (ret)
+ 		goto gauge_error;
+@@ -1372,6 +1444,13 @@ static int rk818_charger_probe(struct platform_device *pdev)
+ 		return dev_err_probe(&pdev->dev, ret,
+ 				     "invalid voltage calibration data\n");
+ 
++	ret = rk818_calibrate_current(charger, true);
++	if (ret)
++		return dev_err_probe(&pdev->dev, ret,
++				     "failed to initialize current calibration\n");
++	charger->current_calibration_due = jiffies +
++		msecs_to_jiffies(RK818_CURRENT_CAL_INTERVAL_MS);
++
+ 	config.drv_data = charger;
+ 	config.fwnode = &node->fwnode;
+ 
+@@ -1550,6 +1629,9 @@ static int rk818_charger_resume(struct device *dev)
+ 	mutex_unlock(&charger->vbus_lock);
+ 	if (ret)
+ 		return ret;
++	mutex_lock(&charger->gauge_lock);
++	charger->current_calibration_due = jiffies;
++	mutex_unlock(&charger->gauge_lock);
+ 	mod_delayed_work(system_freezable_wq, &charger->work, 0);
+ 	return 0;
+ }
+diff --git a/include/linux/mfd/rk808.h b/include/linux/mfd/rk808.h
+index 0ac02599c5dd0c2c9dc49fb22d82ffc09be63932..c1467dc0d5b1616c05a19e8de699217c7bb21874 100644
+--- a/include/linux/mfd/rk808.h
++++ b/include/linux/mfd/rk808.h
+@@ -350,11 +350,15 @@ enum rk818_reg {
+ #define RK818_BAT_OCV_REGH		0xc2
+ #define RK818_BAT_VOL_REGH		0xc4
+ #define RK818_BAT_VOL_REGL		0xc5
++#define RK818_CAL_OFFSET_REGH		0xd2
++#define RK818_CAL_OFFSET_REGL		0xd3
+ #define RK818_NON_ACT_TIMER_CNT_REG	0xd4
+ #define RK818_VCALIB0_REGH		0xd5
+ #define RK818_VCALIB0_REGL		0xd6
+ #define RK818_VCALIB1_REGH		0xd7
+ #define RK818_VCALIB1_REGL		0xd8
++#define RK818_IOFFSET_REGH		0xdd
++#define RK818_IOFFSET_REGL		0xde
+ #define RK818_SOC_REG			0xe0
+ #define RK818_REMAIN_CAP_REG3		0xe1
+ #define RK818_NEW_FCC_REG3		0xe6
+@@ -362,6 +366,7 @@ enum rk818_reg {
+ #define RK818_NEW_FCC_REG1		0xe8
+ #define RK818_NEW_FCC_REG0		0xe9
+ #define RK818_NON_ACT_TIMER_CNT_SAVE_REG	0xea
++#define RK818_POFFSET_REG		0xed
+ #define RK818_MISC_MARK_REG		0xee
+ #define RK818_SAVE_DATA19		0xf2
+ 

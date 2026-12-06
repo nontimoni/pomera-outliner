@@ -24,6 +24,7 @@ from .session import DocumentSession, WorkspaceSession, SaveAsTransitionError, d
 from .menu_key import BareMenuKey
 from .ime import ThemedLineEdit, ThemedPlainTextEdit
 from .battery import read_battery_status
+from .palettes import THEME_LABELS, THEMES
 from .staircase import staircase_bases
 from .file_dialog import AppFileDialog as QFileDialog
 from . import __version__
@@ -33,34 +34,6 @@ INDENT = 28
 TITLE_HEIGHT = 38
 NOTE_LINE = 24
 ITEM_GAP = 14
-THEME_LABELS = {"dark": "青系", "black": "黒系", "green": "緑系"}
-
-THEMES = {
-    "dark": {
-        "background": "#131b29", "active": "#1c2b40", "text": "#ffffff",
-        "muted": "#b1c2d9", "note": "#ffffff", "completed": "#ffffff",
-        "guide": "#2c425e", "triangle": "#8eb9e8", "branch": "#a6cefa",
-        "bullet": "#8ab7e8", "link": "#b1d5ff", "hover": "#263d59",
-        "selection": "#245c91", "selection_text": "#ffffff",
-        "border": "#344b68", "error": "#ffacae", "accent": "#4daafc",
-    },
-    "black": {
-        "background": "#000000", "active": "#000000", "text": "#ffffff",
-        "muted": "#bebebe", "note": "#ffffff", "completed": "#ffffff",
-        "guide": "#393939", "triangle": "#b8b8b8", "branch": "#d0d0d0",
-        "bullet": "#adadad", "link": "#dedede", "hover": "#303030",
-        "selection": "#484848", "selection_text": "#ffffff",
-        "border": "#414141", "error": "#ffacae", "accent": "#d0d0d0",
-    },
-    "green": {
-        "background": "#141d19", "active": "#213029", "text": "#ffffff",
-        "muted": "#b4c7bc", "note": "#ffffff", "completed": "#ffffff",
-        "guide": "#34473d", "triangle": "#93b8a3", "branch": "#b4d2bf",
-        "bullet": "#94b4a1", "link": "#c0ddca", "hover": "#2b4035",
-        "selection": "#345f49", "selection_text": "#ffffff",
-        "border": "#3d5447", "error": "#ffacae", "accent": "#70bc94",
-    },
-}
 
 
 def utf16_position(text, position):
@@ -976,8 +949,11 @@ class MainWindow(QMainWindow):
                                      self.navigate_horizontal(method, direction))
         if sys.platform.startswith("linux"):
             candidate_menu = view_menu.addMenu("変換候補の配色")
-            candidate_menu.addAction("黒い候補ウィンドウにする（入力・アプリ再起動）", lambda: self.set_candidate_theme(True))
+            candidate_menu.addAction("背景色に合わせる（初回は入力・アプリ再起動）", lambda: self.set_candidate_theme(True))
             candidate_menu.addAction("元の配色に戻す（入力・アプリ再起動）", lambda: self.set_candidate_theme(False))
+            candidate_menu.addSeparator()
+            candidate_menu.addAction("入力システムの状態を確認", lambda: self.open_candidate_helper(False))
+            candidate_menu.addAction("候補表示の修復版を準備", lambda: self.open_candidate_helper(True))
         for label, shortcut, delta in (("文字を大きく", "Ctrl++", 2), ("文字を小さく", "Ctrl+-", -2)):
             action = QAction(label, self)
             action.setShortcut(QKeySequence(shortcut))
@@ -1005,7 +981,11 @@ class MainWindow(QMainWindow):
         linux_menu = QMenu("Linux", self)
         self.linux_terminal_action = linux_menu.addAction("端末を開く", self.open_linux_terminal)
         self.linux_desktop_action = linux_menu.addAction("デスクトップへ", self.open_linux_desktop)
+        self.wifi_controller = None
         if sys.platform.startswith('linux'):
+            from .wifi_ui import WifiController
+            self.wifi_controller = WifiController(self)
+            self.wifi_controller.attach(linux_menu.addMenu('Wi-Fi'))
             from .wake_service import enabled, supported
             self.wake_recording_action = linux_menu.addAction('復帰の自動記録')
             self.wake_recording_action.setCheckable(True)
@@ -1044,6 +1024,9 @@ class MainWindow(QMainWindow):
         self.tab_peek = TabPeekController(self, Qt.Key_F3)
         from .recent_tabs import RecentTabController
         self.recent_tab_controller = RecentTabController(self)
+        from .ime_theme_ui import CandidateThemeController
+        self.candidate_theme_controller = CandidateThemeController(self)
+        self.candidate_theme_controller.request(self.theme)
         # Qt calls application filters in reverse installation order: observe
         # activity before our menu handler consumes the physical Menu key.
         from .power import IdleSleepController
@@ -1168,7 +1151,7 @@ class MainWindow(QMainWindow):
         return not self.dirty or self.save(show_error=True)
 
     def open_linux_terminal(self):
-        return self._launch_linux_terminal([], str(self.workspace.directory))
+        return self._launch_linux_terminal(["--disable-server", "--window"], str(self.workspace.directory))
 
     def configure_quiet_boot(self, action):
         directory = str(Path(__file__).resolve().parent.parent)
@@ -1191,7 +1174,9 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "端末を開けません", "Linuxの端末を起動できませんでした。")
             return False
         self.command_menu.close()
-        self.showMinimized()
+        # Keep the manuscripts and their window open underneath the terminal.
+        # The released X11 grab/above flag lets the terminal receive input.
+        self.lower()
         return True
 
     def open_linux_desktop(self):
@@ -1291,6 +1276,9 @@ class MainWindow(QMainWindow):
         self.command_menu.setObjectName("commandMenu")
 
         def copy_menu(source, destination):
+            if source.property('pomeraWifiMenu') and self.wifi_controller is not None:
+                self.wifi_controller.attach(destination)
+                return
             # Share actions and checked/enabled state, but not QMenus: macOS
             # may have adopted the original menus into its native menu bar.
             for action in source.actions():
@@ -1595,12 +1583,18 @@ class MainWindow(QMainWindow):
         self._replace_text_view(wrap=bool(enabled))
 
     def set_candidate_theme(self, enabled):
-        if not self._finish_input_for_file_action():
+        controller = self.candidate_theme_controller
+        controller.timer.stop()
+        controller.pending = None
+        if controller.process.state() != QProcess.NotRunning:
+            QTimer.singleShot(100, lambda: self.set_candidate_theme(enabled))
+            return
+        if not self._save_open_tabs():
             return
         from .ime_theme import CandidateTheme, ThemeError
         try:
             theme = CandidateTheme()
-            theme.apply() if enabled else theme.restore()
+            theme.apply(self.theme) if enabled else theme.restore()
         except (ThemeError, OSError, ValueError) as error:
             QMessageBox.warning(self, "変換候補の配色を変更できません", str(error))
             return
@@ -1610,6 +1604,14 @@ class MainWindow(QMainWindow):
         # closeEvent saves every tab and refuses if input/saving is unfinished.
         # Only the detached helper replaces IBus, after this Qt client exits.
         self.restart_application(refresh_ime=True)
+
+    def open_candidate_helper(self, repair):
+        directory = str(Path(__file__).resolve().parent.parent)
+        module = "pomera.ime_repair" if repair else "pomera.ime_theme"
+        args = ["--disable-server", "--hold", "--execute", sys.executable, "-m", module]
+        if not repair:
+            args.append("--diagnose")
+        return self._launch_linux_terminal(args, directory)
 
     def show_version(self):
         directory = Path(__file__).resolve().parent.parent
@@ -1790,6 +1792,10 @@ class MainWindow(QMainWindow):
         if controller is not None and controller.dialog is not None:
             controller.dialog.refresh()
         self.view.viewport().update()
+
+        candidates = getattr(self, "candidate_theme_controller", None)
+        if candidates is not None:
+            candidates.request(self.theme)
 
     def set_theme(self, theme):
         if theme not in THEME_LABELS:
@@ -2258,13 +2264,11 @@ class MainWindow(QMainWindow):
         self.update_status()
         return True
 
-    def closeEvent(self, event):
+    def _save_open_tabs(self):
         if not self._finish_input_for_file_action():
-            event.ignore()
-            return
+            return False
         if self.dirty and not self.save(show_error=True):
-            event.ignore()
-            return
+            return False
         self._capture_tab()
         for index, state in enumerate(self._tab_states):
             if state.dirty:
@@ -2275,8 +2279,13 @@ class MainWindow(QMainWindow):
                     state.last_error = error
                     self._show_tab(index)
                     QMessageBox.critical(self, "保存できません", "編集中のタブを保持しています。\n\n" + str(error))
-                    event.ignore()
-                    return
+                    return False
+        return True
+
+    def closeEvent(self, event):
+        if not self._save_open_tabs():
+            event.ignore()
+            return
         self.recent_tab_controller.finish()
         self._remember_recent_tab(self._tab_states[self._active_index])
         if self.relaunch_request is not None:
@@ -2299,6 +2308,9 @@ class MainWindow(QMainWindow):
                     event.ignore()
                     return
         self.sync_controller.close()
+        self.candidate_theme_controller.close()
+        if self.wifi_controller is not None:
+            self.wifi_controller.close()
         self.sleep_controller.close()
         self.brightness_controller.close()
         self.desktop_controller.close()

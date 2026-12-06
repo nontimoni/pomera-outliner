@@ -171,7 +171,7 @@ class RestartGuiTests(unittest.TestCase):
         states = self.dirty_two_tabs()
         with patch("pomera.ime_theme.CandidateTheme") as backend:
             self.window.set_candidate_theme(True)
-        backend.return_value.apply.assert_called_once_with()
+        backend.return_value.apply.assert_called_once_with(self.window.theme)
         self.assertEqual(self.window.relaunch_request["refresh_ime"], True)
         self.assertFalse(self.window.relaunch_request["update"])
         self.assertFalse(self.window.isVisible())
@@ -180,9 +180,10 @@ class RestartGuiTests(unittest.TestCase):
 
     def test_candidate_theme_save_failure_keeps_editor_and_never_restarts_ibus(self):
         self.window.view.title_edit.insert("保存できない文章")
-        with patch("pomera.ime_theme.CandidateTheme"), \
+        with patch("pomera.ime_theme.CandidateTheme") as backend, \
                 patch.object(self.window.store, "save", side_effect=OSError("read-only")):
             self.window.set_candidate_theme(True)
+        backend.return_value.apply.assert_not_called()
         self.assertIsNone(self.window.relaunch_request)
         self.assertTrue(self.window.isVisible())
         self.assertEqual(self.window.view.title_edit.text(), "保存できない文章")

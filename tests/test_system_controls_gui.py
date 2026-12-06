@@ -121,14 +121,15 @@ class SystemControlsGuiTests(unittest.TestCase):
         self.assertEqual(self.window.outline.to_dict(), before)
         self.assertTrue(self.window.view.composing)
 
-    def test_terminal_menu_saves_then_releases_guard_and_minimizes(self):
+    def test_terminal_menu_saves_and_keeps_editor_visible_under_terminal(self):
         self.window.view.title_edit.insert("追記")
         self.window.timer.stop()
         self.assertTrue(self.window.open_linux_terminal())
         self.assertIn("追記", self.store.load().nodes[self.window.outline.selected_id].text)
         self.assertIn(("release",), self.desktop.calls)
-        self.assertTrue(self.window.isMinimized())
-        self.launch.assert_called_once_with("/usr/bin/xfce4-terminal", [], str(self.window.workspace.directory))
+        self.assertFalse(self.window.isMinimized())
+        self.assertTrue(self.window.isVisible())
+        self.launch.assert_called_once_with("/usr/bin/xfce4-terminal", ["--disable-server", "--window"], str(self.window.workspace.directory))
 
     def test_terminal_failure_stays_in_editor_and_reacquires_guard(self):
         self.launch.return_value = (False, 0)
@@ -136,6 +137,19 @@ class SystemControlsGuiTests(unittest.TestCase):
         self.assertFalse(self.window.isMinimized())
         self.assertEqual(self.desktop.calls, [("release",), ("set_active", True)])
         self.warning.assert_called_once()
+
+    def test_wifi_status_updates_both_menu_copies_without_touching_manuscript(self):
+        controller = self.window.wifi_controller
+        self.assertEqual(len(controller.menus), 2)
+        before = self.window.outline.to_dict()
+        controller.backend.finished.emit('status', True, 'wlan0:wifi:connected:Home')
+        for item in controller.menus:
+            self.assertTrue(item['menu'].property('pomeraWifiMenu'))
+            self.assertEqual(item['status'].text(), '接続中：Home')
+            self.assertTrue(item['disconnect'].isEnabled())
+        self.assertEqual(self.window.outline.to_dict(), before)
+        self.assertFalse(self.window.footer.isVisible())
+        self.warning.assert_not_called()
 
     def test_quiet_boot_menu_uses_current_workspace_without_closing_editor(self):
         workspace = self.window.workspace

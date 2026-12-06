@@ -3,9 +3,12 @@ from pathlib import Path
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
-from pomera.ime_theme import CandidateTheme, SETTINGS, THEME, ThemeError, dark_component, restart_input_method
+from pomera.ime_theme import (CandidateTheme, SETTINGS, THEME, ThemeError, dark_component,
+                              restart_input_method, theme_css, theme_settings)
+from pomera.palettes import THEMES
 
 
 MOZC = '''<component><name>com.google.IBus.Mozc</name>
@@ -28,6 +31,7 @@ class CandidateThemeTests(unittest.TestCase):
         self.calls = []
         self.fail_next_set = False
         self.ibus_version = "IBus 1.5.33"
+        self.package_version = "1.5.32-2"
         self.theme = CandidateTheme(home=self.home, config_home=self.home / ".config",
                                     data_home=self.home / ".local/share", components=self.components, run=self.run_command)
 
@@ -38,6 +42,8 @@ class CandidateThemeTests(unittest.TestCase):
         self.calls.append(args)
         if args == ("ibus", "version"):
             return self.ibus_version
+        if args == ("dpkg-query", "-W", "-f=${source:Version}", "ibus"):
+            return self.package_version
         self.assertEqual(args[0], "gsettings")
         action = args[1]
         if action == "list-keys":
@@ -165,7 +171,7 @@ class CandidateThemeTests(unittest.TestCase):
         daemon = next((args, kwargs) for args, kwargs in calls if args[0] == "ibus-daemon")
         self.assertIn("--replace", daemon[0])
         self.assertIn("--cache=refresh", daemon[0])
-        self.assertEqual(daemon[1]["env"]["GTK_THEME"], THEME)
+        self.assertNotIn("GTK_THEME", daemon[1]["env"])
         self.assertEqual(daemon[1]["env"]["IBUS_COMPONENT_PATH"], str(self.theme.private_components))
         self.assertEqual(original_environment, {"DISPLAY": ":0", "GTK_THEME": "Adwaita"})
         self.assertIn(["ibus", "engine", "mozc-jp"], [args for args, _ in calls])
@@ -196,6 +202,113 @@ class CandidateThemeTests(unittest.TestCase):
             return SimpleNamespace(returncode=1 if args[0] == "ibus-daemon" else 0, stdout="mozc-jp\n")
         with self.assertRaises(ThemeError):
             restart_input_method(self.theme, run=run, environ={})
+
+    def test_all_writing_palettes_are_installed_and_follow_without_restart(self):
+        self.theme.apply("dark")
+        before = self.theme.xinitrc.read_bytes()
+        for name, colors in THEMES.items():
+            for role in ("background", "text", "selection", "border"):
+                self.assertIn(colors[role], theme_css(name))
+            self.theme.sync(name)
+            self.assertEqual(self.values, theme_settings(name))
+            self.assertEqual(self.theme.xinitrc.read_bytes(), before)
+        self.assertFalse(any(args[0] == 'ibus-daemon' for args in self.calls))
+        self.theme.restore()
+        self.assertEqual(self.values, {"custom-theme": "'Adwaita'", "use-custom-theme": "false"})
+        self.assertTrue(all(not path.exists() for path, _ in self.theme._theme_files()))
+        self.assertFalse(self.theme.sync("green"))
+
+    def test_legacy_black_setting_is_migrated_without_losing_originals(self):
+        self.theme.apply()
+        state = json.loads(self.theme.state.read_text())
+        for key in ('follow', 'panel', 'applied_settings'):
+            state.pop(key, None)
+        old = []
+        for entry in state['files']:
+            if 'gtk.css' in entry['path'] and entry['path'] != str(self.theme.css):
+                Path(entry['path']).unlink()
+            else:
+                old.append(entry)
+        state['files'] = old
+        self.theme.state.write_text(json.dumps(state))
+        self.assertFalse(self.theme.sync('green'))
+        self.theme.apply('green')
+        self.assertEqual(self.values, theme_settings('green'))
+        self.theme.restore()
+        self.assertEqual(self.theme.xinitrc.read_text(), self.original)
+        self.assertEqual(self.values['custom-theme'], "'Adwaita'")
+
+    def test_failed_palette_switch_can_be_restored_and_does_not_lose_backup(self):
+        self.theme.apply('dark')
+        self.fail_next_set = True
+        with self.assertRaises(ThemeError):
+            self.theme.sync('green')
+        state = json.loads(self.theme.state.read_text())
+        self.assertFalse(state['applied'])
+        self.assertEqual(state['settings']['custom-theme'], "'Adwaita'")
+        self.theme.restore()
+        self.assertEqual(self.theme.xinitrc.read_text(), self.original)
+        self.assertEqual(self.values['custom-theme'], "'Adwaita'")
+
+    def test_external_theme_edit_and_concurrent_writer_are_not_overwritten(self):
+        self.theme.apply('dark')
+        with self.theme.locked():
+            with self.assertRaises(ThemeError):
+                self.theme.sync('green')
+        self.theme.css.write_text('user CSS')
+        with self.assertRaises(ThemeError):
+            self.theme.sync('green')
+        self.assertEqual(self.theme.css.read_text(), 'user CSS')
+
+    def prepare_fixed_panel(self):
+        from pomera.ime_repair import install_panel
+        binary = self.home / 'built-panel'
+        binary.write_bytes(b'fake executable for unit test')
+        with patch('pomera.ime_repair.subprocess.run'):
+            install_panel(binary, self.package_version, self.theme)
+        (self.components / 'gtkpanel.xml').write_text(
+            '<component><name>org.freedesktop.IBus.Panel</name><exec>/usr/libexec/ibus-ui-gtk3</exec></component>')
+        self.ibus_version = 'IBus 1.5.32'
+        return self.theme.repair_dir / 'ibus-ui-gtk3'
+
+    def test_verified_local_fix_allows_1532_and_selects_panel_on_restart(self):
+        binary = self.prepare_fixed_panel()
+        self.theme.apply('dark')
+        xml = ET.fromstring((self.theme.private_components / 'gtkpanel.xml').read_text())
+        self.assertIn(str(binary), xml.findtext('exec'))
+        calls = []
+        def run(args, **kwargs):
+            calls.append((args, kwargs))
+            return SimpleNamespace(returncode=0, stdout='mozc-jp\n')
+        restart_input_method(self.theme, run=run, environ={})
+        daemon = next(args for args, _ in calls if args[0] == 'ibus-daemon')
+        self.assertTrue(any(str(binary) in arg and arg.startswith('--panel=') for arg in daemon))
+        self.theme.restore()
+        self.assertEqual(self.theme.xinitrc.read_text(), self.original)
+        self.assertTrue(binary.is_file())  # kept for a future explicit reapply
+
+    def test_tampered_or_outdated_fix_is_rejected_before_config_changes(self):
+        binary = self.prepare_fixed_panel()
+        self.package_version = '1.5.32-3'
+        with self.assertRaises(ThemeError):
+            self.theme.apply('green')
+        self.package_version = '1.5.32-2'
+        binary.write_bytes(b'changed')
+        with self.assertRaises(ThemeError):
+            self.theme.apply('green')
+        self.assertFalse(self.theme.state.exists())
+        self.assertEqual(self.theme.xinitrc.read_text(), self.original)
+
+    def test_restore_discards_only_our_inherited_daemon_overrides(self):
+        calls = []
+        def run(args, **kwargs):
+            calls.append((args, kwargs))
+            return SimpleNamespace(returncode=0, stdout='mozc-jp\n')
+        restart_input_method(self.theme, run=run,
+                             environ={'GTK_THEME': THEME, 'IBUS_COMPONENT_PATH': str(self.theme.private_components)})
+        env = next(kwargs['env'] for args, kwargs in calls if args[0] == 'ibus-daemon')
+        self.assertNotIn('GTK_THEME', env)
+        self.assertNotIn('IBUS_COMPONENT_PATH', env)
 
 
 if __name__ == "__main__":

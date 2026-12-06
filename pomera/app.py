@@ -1546,10 +1546,10 @@ class MainWindow(QMainWindow):
         self._update_fullscreen_ui()
 
     def _update_fullscreen_ui(self):
-        # Both modes keep the writing surface full-size. F3 reveals the tabs
-        # as an overlay; switching manuscripts must keep the tabs visible.
+        # F3 and held tab-switch chords reveal an overlay in both modes;
+        # switching manuscripts must keep it visible without resizing text.
         peek = getattr(self, "tab_peek", None)
-        if peek is None or not peek.active:
+        if peek is None or not peek.visible:
             self.tab_strip.hide()
         else:
             peek.place()

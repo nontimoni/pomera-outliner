@@ -12,15 +12,20 @@ class TabPeekController(QObject):
         self.shell = window.centralWidget()
         self.application = QApplication.instance()
         self.active = False
+        self._switch_keys = set()
         self._confirm_key = None
         self._closed = False
         self.strip.hide()
         self.application.installEventFilter(self)
 
+    @property
+    def visible(self):
+        return self.active or bool(self._switch_keys)
+
     def place(self):
         height = min(self.shell.height(), self.strip.sizeHint().height())
         self.strip.setGeometry(0, 0, self.shell.width(), max(0, height))
-        if self.active:
+        if self.visible:
             self.strip.raise_()
 
     def reveal(self):
@@ -29,8 +34,22 @@ class TabPeekController(QObject):
         self.strip.show()
         self.strip.raise_()
 
+    def begin_switch(self, modifier):
+        # Transient visibility must not enable F3's plain-arrow/Tab bindings.
+        # Those keys continue to edit the manuscript when the chord ends.
+        self._switch_keys.add(modifier)
+        self.place()
+        self.strip.show()
+        self.strip.raise_()
+
+    def end_switch(self, modifier):
+        self._switch_keys.discard(modifier)
+        if not self.visible:
+            self.strip.hide()
+
     def cancel(self):
         self.active = False
+        self._switch_keys.clear()
         self._confirm_key = None
         self.strip.hide()
 
@@ -65,13 +84,25 @@ class TabPeekController(QObject):
             # Only actual input/composition ends the peek.
             if (event.preeditString() or event.commitString() or event.replacementLength()
                     or self.window.view.composing):
-                self.cancel()
+                if not self._switch_keys:
+                    self.cancel()
             return False
         if kind not in (QEvent.ShortcutOverride, QEvent.KeyPress, QEvent.KeyRelease):
             return False
         if self.window.view.composing:
             self.cancel()
             return False
+        if kind == QEvent.KeyRelease and event.key() == Qt.Key_Control and not event.isAutoRepeat():
+            self.end_switch(Qt.Key_Control)
+        sequential = (event.key() in (Qt.Key_Tab, Qt.Key_Backtab)
+                      and event.modifiers() in (Qt.ControlModifier, Qt.ControlModifier | Qt.ShiftModifier))
+        if sequential and kind in (QEvent.ShortcutOverride, QEvent.KeyPress):
+            # QAction still performs the normal tab-order switch. Reveal at
+            # ShortcutOverride because a matched action consumes KeyPress.
+            self.begin_switch(Qt.Key_Control)
+        elif (kind == QEvent.KeyPress and event.key() not in
+              (Qt.Key_Control, Qt.Key_Shift, Qt.Key_Alt, Qt.Key_Meta)):
+            self.end_switch(Qt.Key_Control)
         if event.key() == self.key and event.modifiers() == Qt.NoModifier:
             if kind == QEvent.KeyPress and not event.isAutoRepeat():
                 self.cancel() if self.active else self.reveal()

@@ -22,6 +22,7 @@ class RecentTabController(QObject):
                 self.application.installNativeEventFilter(self.native)
 
     def reset(self):
+        self.window.tab_peek.end_switch(Qt.Key_Alt)
         self.order = None
         self._finish_pending = False
 
@@ -54,6 +55,7 @@ class RecentTabController(QObject):
             self.finish()
             return True
         target = self.order[(position + 1) % len(self.order)]
+        w.tab_peek.begin_switch(Qt.Key_Alt)
         self.switching = True
         try:
             success = w._activate_tab(live[id(target)])

@@ -209,3 +209,13 @@ class NativeTabTests(unittest.TestCase):
         # A subsequent bare Alt tap retains normal Qt menu handling.
         self.raw(2, 64, 0);self.raw(3, 64)
         self.assertFalse(self.controller.eventFilter(self.window.view.title_edit, release))
+
+    def test_native_cycle_shows_strip_until_physical_alt_release(self):
+        self.raw(2, 64, 0)
+        for expected in (1, 0, 2):
+            self.raw(2);self.raw(3)
+            self.assertTrue(self.window.tab_strip.isVisible())
+            self.assertEqual(self.window.tabs.currentIndex(), expected)
+        self.raw(3, 64)
+        self.assertFalse(self.window.tab_strip.isVisible())
+        self.assertFalse(self.window.tab_peek.active)

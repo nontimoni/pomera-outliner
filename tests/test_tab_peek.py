@@ -140,7 +140,7 @@ class TabPeekTests(unittest.TestCase):
         self.assertEqual(self.window._active_index, 0)
         self.assert_hidden()
 
-    def test_alt_tab_toggles_recent_tabs_without_editing_or_revealing_tabs(self):
+    def test_alt_tab_toggles_recent_tabs_without_editing_and_hides_on_release(self):
         self.window.new_document()
         self.window.view.title_edit.insert('別の原稿')
         self.window.save()
@@ -426,6 +426,37 @@ class TabPeekTests(unittest.TestCase):
         finally:
             QToolTip.hideText()
             self.app.processEvents()
+
+    def test_ctrl_tab_reveals_temporarily_until_control_release(self):
+        w = self.window
+        w.new_document()
+        geometry = w.stack.geometry()
+        self.app.sendEvent(self.editor, QKeyEvent(QEvent.KeyPress, Qt.Key_Control, Qt.ControlModifier))
+        for mods, expected in ((Qt.ControlModifier, 0),
+                               (Qt.ControlModifier | Qt.ShiftModifier, 1)):
+            self.app.sendEvent(self.editor, QKeyEvent(QEvent.KeyPress, Qt.Key_Tab, mods))
+            self.app.sendEvent(self.editor, QKeyEvent(QEvent.KeyRelease, Qt.Key_Tab, mods))
+            self.assertTrue(w.tab_strip.isVisible())
+            self.assertEqual(w.tabs.currentIndex(), expected)
+            self.assertFalse(w.tab_peek.active)
+            self.assertEqual(w.stack.geometry(), geometry)
+        self.app.sendEvent(self.editor, QKeyEvent(QEvent.KeyRelease, Qt.Key_Control, Qt.NoModifier))
+        self.assert_hidden()
+        self.toggle()
+        QTest.keyClick(self.editor, Qt.Key_Tab, Qt.ControlModifier)
+        self.assertTrue(w.tab_strip.isVisible())
+        self.assertTrue(w.tab_peek.active)
+
+    def test_transient_ctrl_strip_does_not_capture_plain_arrows(self):
+        self.window.new_document()
+        self.window.view.title_edit.insert('abcdef')
+        self.window.view.title_edit.setCursorPosition(3)
+        self.window.tab_peek.begin_switch(Qt.Key_Control)
+        self.assertTrue(self.window.tab_strip.isVisible())
+        QTest.keyClick(self.editor, Qt.Key_Left)
+        self.assert_hidden()
+        self.assertEqual(self.window._active_index, 1)
+        self.assertEqual(self.editor.cursorPosition(), 2)
 
 
 if __name__ == "__main__":

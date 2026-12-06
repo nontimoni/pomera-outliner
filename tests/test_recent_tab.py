@@ -369,6 +369,70 @@ class RecentTabTests(unittest.TestCase):
         self.assertFalse(key(3, 64, 400))
         self.assertIsNone(w.recent_tab_controller.order)
 
+    def test_held_alt_reveals_strip_and_release_hides_it_without_relayout(self):
+        self.open_three()
+        w = self.window
+        before = [tab.outline.to_dict() for tab in w._tab_states]
+        geometry = w.stack.geometry()
+        self.hold_alt()
+        self.assertFalse(w.tab_strip.isVisible())
+        for expected in (1, 0, 2):
+            self.held_tab()
+            self.app.processEvents()
+            self.assertTrue(w.tab_strip.isVisible())
+            self.assertFalse(w.tab_peek.active)
+            self.assertEqual(w.tabs.currentIndex(), expected)
+            self.assertEqual(w.tab_strip.y(), 0)
+            self.assertEqual(w.stack.geometry(), geometry)
+            self.assertIs(self.app.focusWidget(), w.view.title_edit)
+        self.release_alt()
+        self.assertFalse(w.tab_strip.isVisible())
+        self.assertEqual(w.stack.geometry(), geometry)
+        self.assertEqual([tab.outline.to_dict() for tab in w._tab_states], before)
+
+    def test_f3_opened_strip_survives_alt_release(self):
+        self.open_three()
+        w = self.window
+        QTest.keyClick(w.view.title_edit, Qt.Key_F3)
+        self.hold_alt();self.held_tab();self.release_alt()
+        self.assertTrue(w.tab_strip.isVisible())
+        self.assertTrue(w.tab_peek.active)
+        QTest.keyClick(w.view.title_edit, Qt.Key_F3)
+        self.assertFalse(w.tab_strip.isVisible())
+        self.assertFalse(w.tab_peek.active)
+
+    def test_temporary_strip_closes_on_failed_switch_deactivation_and_resume(self):
+        self.open_three()
+        w = self.window
+        w.outline.set_text(w.outline.selected_id, 'Unsaved');w.view.rebuild();w.changed()
+        with patch.object(w.store, 'save', side_effect=OSError('full')):
+            self.hold_alt();self.held_tab()
+        self.assertFalse(w.tab_strip.isVisible())
+        self.release_alt()
+        self.assertTrue(w.save())
+        self.hold_alt();self.held_tab()
+        self.assertTrue(w.tab_strip.isVisible())
+        self.app.sendEvent(w, QEvent(QEvent.WindowDeactivate))
+        self.assertFalse(w.tab_strip.isVisible())
+        self.hold_alt();self.held_tab()
+        w._resume_after_system_sleep()
+        self.assertFalse(w.tab_strip.isVisible())
+
+    def test_ime_commit_for_alt_switch_does_not_hide_transient_strip_early(self):
+        self.open_three()
+        w = self.window
+        def commit_input():
+            event = QInputMethodEvent()
+            event.setCommitString('確定')
+            self.app.sendEvent(w.view.title_edit, event)
+            return True
+        self.hold_alt()
+        with patch.object(w, '_finish_input_for_file_action', side_effect=commit_input):
+            self.held_tab()
+        self.assertTrue(w.tab_strip.isVisible())
+        self.release_alt()
+        self.assertFalse(w.tab_strip.isVisible())
+
 
 if __name__ == '__main__':
     unittest.main()

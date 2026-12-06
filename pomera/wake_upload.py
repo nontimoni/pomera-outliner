@@ -117,8 +117,13 @@ def load_config(root):
 
 
 def import_connection(source, root=None):
+    return save_connection(read_json(source), root)
+
+
+def save_connection(value, root=None):
+    """Validate before replacing a connection, whether received or imported."""
     root = Path(root) if root is not None else directory()
-    config = validate_config(read_json(source))
+    config = validate_config(value)
     config['enabled'] = True
     write_json(root / 'sharing.json', config)
     # A changed connection may fix a previous failure; retry promptly.

@@ -1,16 +1,17 @@
-"""One-time connection import and status; network work stays outside Qt's GUI."""
+"""Browser-assisted connection and status; network work stays outside Qt's GUI."""
 from datetime import datetime
 from PyQt5.QtCore import QTimer, QUrl
 from PyQt5.QtGui import QDesktopServices
 from PyQt5.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QFileDialog,
                             QLabel, QMessageBox, QPushButton, QVBoxLayout)
 from . import wake_upload as sharing
+from .wake_connect import ConnectionSession
 from .wake_service import ensure_running, enabled as recording_enabled
 
 
 ERRORS = {
     'http_401': '接続情報を更新してください。',
-    'http_403': '受け取り先への接続が拒否されました。接続ファイルを読み込み直してください。',
+    'http_403': '受け取り先への接続が拒否されました。「接続する」から接続し直してください。',
     'http_507': '受け取り先の保存件数が上限です。送信待ちは端末に保持しています。',
     'queue_full': '送信待ちが100 MiBに達しました。未送信の元ファイルも保持しています。',
     'network_unavailable': '通信できません。接続が戻ると自動で再試行します。',
@@ -24,14 +25,21 @@ class SharingDialog(QDialog):
         super().__init__(parent)
         from pathlib import Path
         self.root = Path(root) if root is not None else sharing.directory()
+        self.connection = None
         self.setWindowTitle('診断ログの共有設定')
-        self.resize(560, 340)
+        self.resize(560, 460)
         layout = QVBoxLayout(self)
-        description = QLabel('本人限定の診断ログページで接続ファイルをダウンロードし、ここで一度読み込みます。\n'
-                             '以後、Ctrl＋Alt＋Mで印を付けた前後の記録を自動送信します。\n'
-                             '原稿・入力した文字は含みません。接続ファイルは本人だけで保管してください。')
+        description = QLabel('「接続する」でブラウザーを開き、必要なら本人のアカウントでログインします。\n'
+                             'ファイルのダウンロード・選択は不要です。\n'
+                             '原稿・入力した文字は送信しません。')
         description.setWordWrap(True)
         layout.addWidget(description)
+        self.connect_button = QPushButton('接続する')
+        self.connect_button.clicked.connect(self.connect_browser)
+        layout.addWidget(self.connect_button)
+        self.connection_status = QLabel()
+        self.connection_status.setWordWrap(True)
+        layout.addWidget(self.connection_status)
         button = QPushButton('接続ファイルを読み込む…')
         button.clicked.connect(self.choose_file)
         layout.addWidget(button)
@@ -55,6 +63,10 @@ class SharingDialog(QDialog):
         self.timer.setInterval(2000)
         self.timer.timeout.connect(self.refresh)
         self.timer.start()
+        self.connection_timer = QTimer(self)
+        self.connection_timer.setInterval(200)
+        self.connection_timer.timeout.connect(self.check_connection)
+        self.finished.connect(self.stop_connection)
         self.refresh()
 
     def refresh(self):
@@ -73,7 +85,7 @@ class SharingDialog(QDialog):
             self.open_site.setEnabled(config is not None)
             self.destination.setText('送信先：' + config['site_url'] if config else '未接続です。')
             if not config:
-                self.status.setText('接続ファイルを読み込むまで外部へ送信しません。')
+                self.status.setText('「接続する」で初回の設定をすると、残っている記録も自動送信します。')
                 return
             last = status.get('last_success')
             try:
@@ -91,10 +103,78 @@ class SharingDialog(QDialog):
             self.enabled.setEnabled(False)
             self.open_site.setEnabled(False)
 
+    def _desktop(self):
+        return getattr(self.parentWidget(), 'desktop_controller', None)
+
+    def connect_browser(self):
+        if self.connection is not None:
+            return
+        parent = self.parentWidget()
+        prepare = getattr(parent, '_prepare_linux_escape', None)
+        if prepare is not None and not prepare():
+            return
+        try:
+            self.connection = ConnectionSession()
+        except OSError:
+            self.connection_status.setText('接続の準備ができませんでした。もう一度試してください。')
+            return
+        desktop = self._desktop()
+        if desktop is not None:
+            desktop.release()
+        if not QDesktopServices.openUrl(QUrl(self.connection.url)):
+            self.stop_connection()
+            if desktop is not None:
+                desktop.set_active(True)
+            self.connection_status.setText('ブラウザーを開けませんでした。接続ファイルの読み込みも利用できます。')
+            return
+        self.connect_button.setEnabled(False)
+        self.connection_status.setText('ブラウザーで本人確認中です。この画面は開いたままにしてください。')
+        self.connection_timer.start()
+        self.lower()
+        if parent is not None:
+            parent.lower()
+
+    def stop_connection(self, *_):
+        self.connection_timer.stop()
+        if self.connection is not None:
+            self.connection.close()
+            self.connection = None
+        self.connect_button.setEnabled(True)
+
+    def check_connection(self):
+        session = self.connection
+        if session is None:
+            return
+        config = session.take_result()
+        if config is None:
+            if session.expired:
+                self.stop_connection()
+                self.connection_status.setText('接続の待ち時間が終了しました。「接続する」から再開できます。')
+            return
+        self.stop_connection()
+        try:
+            sharing.save_connection(config, self.root)
+        except (OSError, sharing.SharingError):
+            self.connection_status.setText('接続情報を保存できませんでした。空き容量などを確認してやり直してください。')
+        else:
+            ensure_running()
+            self.connection_status.setText('接続しました。残っている記録を自動送信します。')
+        self.refresh()
+        parent = self.parentWidget()
+        if parent is not None:
+            parent.raise_()
+            parent.activateWindow()
+        self.raise_()
+        self.activateWindow()
+        desktop = self._desktop()
+        if desktop is not None:
+            desktop.set_active(True)
+
     def choose_file(self):
         path, _ = QFileDialog.getOpenFileName(self, '診断ログの接続ファイル', '', '接続ファイル (*.json)')
         if not path:
             return
+        self.stop_connection()
         try:
             sharing.import_connection(path, self.root)
             ensure_running()

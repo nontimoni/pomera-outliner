@@ -1041,6 +1041,8 @@ class MainWindow(QMainWindow):
         QApplication.instance().installEventFilter(self)
         from .tab_peek import TabPeekController
         self.tab_peek = TabPeekController(self, Qt.Key_F3)
+        from .recent_tabs import RecentTabController
+        self.recent_tab_controller = RecentTabController(self)
         # Qt calls application filters in reverse installation order: observe
         # activity before our menu handler consumes the physical Menu key.
         from .power import IdleSleepController
@@ -1107,6 +1109,7 @@ class MainWindow(QMainWindow):
         self.sleep_controller.record_activity()
         self.menu_key.cancel()
         self.tab_peek.cancel()
+        self.recent_tab_controller.finish()
         # Key releases can be lost while suspended. Do not interpret the next
         # typed character or arrow as the end of an old physical Tab chord.
         for state in self._tab_states:
@@ -1917,6 +1920,11 @@ class MainWindow(QMainWindow):
             setattr(state, key, getattr(self, key))
 
     def _remember_recent_tab(self, state):
+        controller = getattr(self, 'recent_tab_controller', None)
+        if controller is not None:
+            if controller.switching:
+                return
+            controller.reset()
         # Track tab objects, not numeric positions or filenames: closing a tab
         # shifts indices, and named saves can change the document in that tab.
         live = {id(tab) for tab in self._tab_states}
@@ -2264,6 +2272,7 @@ class MainWindow(QMainWindow):
         self.desktop_controller.close()
         self.pointer_controller.close()
         self.tab_peek.close()
+        self.recent_tab_controller.close()
         self.workspace.close()
         self.battery_refresh_timer.stop()
         self.command_menu.close()
@@ -2325,4 +2334,4 @@ class MainWindow(QMainWindow):
                          "Tab単独：原稿の最上位へ／元の階層へ戻す\n"
                          "Shift+←→：文字選択（Shift+↑↓は画面送り）\n"
                          "Alt+←→：画面全体の左右移動\n\n")
-        QMessageBox.information(self, "キーボードで使う", vertical_keys + f"Enter：子項目を追加・カーソル以降を子へ移す\n文頭でEnterのあとBackspace：空の親へ本文を戻す\nTab：原稿の最上位へ／元の親・位置へ戻す\n最初から最上位の項目：直前の表示項目の子にする\nShift+Tab：一段上の階層へ戻す\n{root_move}：最上位の階層へ移す\n{move}+↑↓：子孫ごと上下へ移動\n{cmd}+↑↓：編集対象を変えず画面全体を上下スクロール\nF6：選択項目の折りたたみ／展開\n{zoom}+. / ,：ズーム / 親へ戻る\nShift+Enter／編集 → ノートを編集（Escで本文へ）\n{cmd}+Enter：完了の切り替え\n{cmd}+Shift+Backspace：枝を削除\n{cmd}+Z / Shift+Z：元に戻す / やり直す\n{cmd}+S：保存（Newは名前を指定、以後は上書き）\n{cmd}+Shift+S：名前をつけて保存 → 空の原稿\nF5 / {cmd}+Shift+W：文章の折り返しを切り替え\n{cmd}+O：原稿をタブで開く\n{cmd}+N：新しいタブ　{cmd}+W：タブを閉じる\nF3：原稿タブの表示／非表示　表示中は←→で切替、Enterで決定（Escでも閉じる）\nAlt+Tab：直前の別タブへ戻る（連続で往復）\nCtrl+Tab / Ctrl+Shift+Tab：順番にタブ切替\nF4：縦書き／横書き切替　 F11：全画面\nメニューキー／Shift+F10：操作メニュー（矢印・Enter、Escで閉じる）\n\n丸い点：ズーム　三角：折りたたみ\n折り返しオン：横書きは右端、縦書きは下端で次の行・列へ。\n折り返しオフ：長い行はスクロールして読めます。\n\n日本語の変換中は、変換操作を優先します。")
+        QMessageBox.information(self, "キーボードで使う", vertical_keys + f"Enter：子項目を追加・カーソル以降を子へ移す\n文頭でEnterのあとBackspace：空の親へ本文を戻す\nTab：原稿の最上位へ／元の親・位置へ戻す\n最初から最上位の項目：直前の表示項目の子にする\nShift+Tab：一段上の階層へ戻す\n{root_move}：最上位の階層へ移す\n{move}+↑↓：子孫ごと上下へ移動\n{cmd}+↑↓：編集対象を変えず画面全体を上下スクロール\nF6：選択項目の折りたたみ／展開\n{zoom}+. / ,：ズーム / 親へ戻る\nShift+Enter／編集 → ノートを編集（Escで本文へ）\n{cmd}+Enter：完了の切り替え\n{cmd}+Shift+Backspace：枝を削除\n{cmd}+Z / Shift+Z：元に戻す / やり直す\n{cmd}+S：保存（Newは名前を指定、以後は上書き）\n{cmd}+Shift+S：名前をつけて保存 → 空の原稿\nF5 / {cmd}+Shift+W：文章の折り返しを切り替え\n{cmd}+O：原稿をタブで開く\n{cmd}+N：新しいタブ　{cmd}+W：タブを閉じる\nF3：原稿タブの表示／非表示　表示中は←→で切替、Enterで決定（Escでも閉じる）\nAlt+Tab：最近使った順へ（Altを押したままTabで次、Altを離して確定）\nCtrl+Tab / Ctrl+Shift+Tab：順番にタブ切替\nF4：縦書き／横書き切替　 F11：全画面\nメニューキー／Shift+F10：操作メニュー（矢印・Enter、Escで閉じる）\n\n丸い点：ズーム　三角：折りたたみ\n折り返しオン：横書きは右端、縦書きは下端で次の行・列へ。\n折り返しオフ：長い行はスクロールして読めます。\n\n日本語の変換中は、変換操作を優先します。")

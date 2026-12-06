@@ -1,4 +1,4 @@
-"""Alt+Tab returns to the last visited live tab, independently of strip order."""
+"""Alt+Tab cycles frozen history until release, then commits the chosen tab."""
 import os
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from pathlib import Path
@@ -7,9 +7,9 @@ import unittest
 from unittest.mock import patch
 
 from PyQt5.QtCore import QEvent, Qt
-from PyQt5.QtGui import QKeyEvent
+from PyQt5.QtGui import QInputMethodEvent, QKeyEvent
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QDialog
 from pomera.app import MainWindow
 from pomera.model import Outline
 from pomera.storage import AtomicStore
@@ -51,6 +51,20 @@ class RecentTabTests(unittest.TestCase):
     def key(self, modifiers=Qt.AltModifier):
         QTest.keyClick(self.window.view.title_edit, Qt.Key_Tab, modifiers)
 
+    def hold_alt(self):
+        self.app.sendEvent(self.window.view.title_edit,
+                           QKeyEvent(QEvent.KeyPress, Qt.Key_Alt, Qt.AltModifier))
+
+    def held_tab(self):
+        self.app.sendEvent(self.window.view.title_edit,
+                           QKeyEvent(QEvent.KeyPress, Qt.Key_Tab, Qt.AltModifier))
+        self.app.sendEvent(self.window.view.title_edit,
+                           QKeyEvent(QEvent.KeyRelease, Qt.Key_Tab, Qt.AltModifier))
+
+    def release_alt(self):
+        self.app.sendEvent(self.window.view.title_edit,
+                           QKeyEvent(QEvent.KeyRelease, Qt.Key_Alt, Qt.NoModifier))
+
     def test_last_visited_not_adjacent_and_repeated_alt_tab_toggles(self):
         self.open_three()
         w = self.window
@@ -62,14 +76,129 @@ class RecentTabTests(unittest.TestCase):
             self.key()
             self.assertEqual(w._active_index, expected)
         self.assertEqual([state.outline.to_dict() for state in w._tab_states], before)
-        QTest.keyPress(w.view.title_edit, Qt.Key_Alt)
-        for expected in (2, 1):
-            self.key()
-            self.assertEqual(w._active_index, expected)
-        QTest.keyRelease(w.view.title_edit, Qt.Key_Alt)
         self.app.sendEvent(w.view.title_edit, QKeyEvent(
             QEvent.KeyPress, Qt.Key_Tab, Qt.AltModifier, '', True))
         self.assertEqual(w._active_index, 1)
+
+    def test_held_alt_walks_all_recent_tabs_and_release_promotes_only_choice(self):
+        self.open_three()
+        w = self.window
+        w.tabs.setCurrentIndex(0)  # MRU is A, C, B; strip order is A, B, C.
+        a, b, c = w._tab_states
+        original = [id(tab) for tab in w._recent_tabs]
+        documents = [tab.outline.to_dict() for tab in w._tab_states]
+        self.hold_alt()
+        for expected in (2, 1, 0, 2, 1):
+            self.held_tab()
+            self.assertEqual(w._active_index, expected)
+            self.assertEqual([id(tab) for tab in w._recent_tabs], original)
+        self.release_alt()
+        self.assertEqual([id(tab) for tab in w._recent_tabs], [id(b), id(a), id(c)])
+        self.assertIsNone(w.recent_tab_controller.order)
+        self.key()
+        self.assertEqual(w._active_index, 0)
+        self.key()
+        self.assertEqual(w._active_index, 1)
+        self.assertEqual([tab.outline.to_dict() for tab in w._tab_states], documents)
+
+    def test_repeat_during_cycle_does_not_step_and_alt_first_release_does_not_edit(self):
+        self.open_three()
+        w = self.window
+        before = [tab.outline.to_dict() for tab in w._tab_states]
+        self.hold_alt();self.held_tab()
+        self.assertEqual(w._active_index, 1)
+        for kind in (QEvent.KeyRelease, QEvent.KeyPress):
+            self.app.sendEvent(w.view.title_edit, QKeyEvent(kind, Qt.Key_Tab, Qt.AltModifier, '', True))
+        self.assertEqual(w._active_index, 1)
+        self.release_alt()
+        self.app.sendEvent(w.view.title_edit, QKeyEvent(QEvent.KeyRelease, Qt.Key_Tab, Qt.NoModifier))
+        self.assertEqual([tab.outline.to_dict() for tab in w._tab_states], before)
+        self.assertIsNone(w.recent_tab_controller.order)
+
+    def test_deactivation_resume_and_external_selection_end_cycle(self):
+        self.open_three()
+        w = self.window
+        self.hold_alt();self.held_tab()
+        self.assertEqual(w._active_index, 1)
+        self.app.sendEvent(w, QEvent(QEvent.WindowDeactivate))
+        self.assertIsNone(w.recent_tab_controller.order)
+        self.key()
+        self.assertEqual(w._active_index, 2)
+        self.hold_alt();self.held_tab()
+        w._resume_after_system_sleep()
+        self.assertIsNone(w.recent_tab_controller.order)
+        w.tabs.setCurrentIndex(0)
+        self.hold_alt();self.held_tab()
+        w.tabs.setCurrentIndex(2)
+        self.assertIsNone(w.recent_tab_controller.order)
+        self.key()
+        self.assertEqual(w._active_index, 0)
+
+    def test_failed_step_commits_last_successfully_displayed_tab(self):
+        self.open_three()
+        w = self.window
+        w.tabs.setCurrentIndex(0)
+        self.hold_alt();self.held_tab()
+        self.assertEqual(w._active_index, 2)
+        w.outline.set_text(w.outline.selected_id, 'Unsaved C');w.view.rebuild();w.changed()
+        with patch.object(w.store, 'save', side_effect=OSError('full')):
+            self.held_tab()
+        self.assertEqual(w._active_index, 2)
+        self.assertTrue(w.dirty)
+        self.assertIsNone(w.recent_tab_controller.order)
+        self.release_alt()
+        self.assertTrue(w.save())
+        self.key()
+        self.assertEqual(w._active_index, 0)
+
+    def test_closing_a_tab_mid_cycle_discards_snapshot(self):
+        self.open_three()
+        w = self.window
+        w.tabs.setCurrentIndex(0)
+        self.hold_alt();self.held_tab()
+        self.assertTrue(w.close_tab(w._active_index))
+        self.assertIsNone(w.recent_tab_controller.order)
+        self.release_alt()
+        self.key()
+        self.assertEqual(w.store.path.name, 'A.json')
+
+    def test_modal_ends_cycle_and_does_not_switch_the_background_tabs(self):
+        self.open_three()
+        w = self.window
+        self.hold_alt();self.held_tab()
+        dialog = QDialog(w)
+        dialog.setModal(True)
+        try:
+            dialog.show();self.app.processEvents()
+            self.assertIsNone(w.recent_tab_controller.order)
+            QTest.keyClick(dialog, Qt.Key_Tab, Qt.AltModifier)
+            self.assertEqual(w._active_index, 1)
+        finally:
+            dialog.close();dialog.deleteLater()
+        w.activateWindow();self.app.processEvents()
+        self.key()
+        self.assertEqual(w._active_index, 2)
+
+    def test_input_method_commit_during_step_does_not_reorder_history(self):
+        self.open_three()
+        w = self.window
+        original = [id(tab) for tab in w._recent_tabs]
+        def commit_input():
+            event = QInputMethodEvent()
+            event.setCommitString('確定')
+            self.app.sendEvent(w.view.title_edit, event)
+            return True
+        self.hold_alt()
+        with patch.object(w, '_finish_input_for_file_action', side_effect=commit_input):
+            self.held_tab()
+        self.assertEqual(w._active_index, 1)
+        self.assertIn('確定', w._tab_states[2].outline.nodes[w._tab_states[2].outline.selected_id].text)
+        self.assertEqual([id(tab) for tab in w._recent_tabs], original)
+        self.held_tab()
+        self.assertEqual(w._active_index, 0)
+        self.release_alt()
+        self.key()
+        self.assertEqual(w._active_index, 2)
 
     def test_ctrl_tab_keeps_order_and_f3_selection_updates_recent(self):
         self.open_three()

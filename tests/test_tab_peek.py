@@ -140,7 +140,7 @@ class TabPeekTests(unittest.TestCase):
         self.assertEqual(self.window._active_index, 0)
         self.assert_hidden()
 
-    def test_alt_tab_and_reverse_cycle_without_editing_or_revealing_tabs(self):
+    def test_alt_tab_toggles_recent_tabs_without_editing_or_revealing_tabs(self):
         self.window.new_document()
         self.window.view.title_edit.insert('別の原稿')
         self.window.save()
@@ -154,7 +154,7 @@ class TabPeekTests(unittest.TestCase):
                     before=[state.outline.to_dict() for state in self.window._tab_states]
                     QTest.keyClick(self.editor,Qt.Key_Tab,Qt.AltModifier)
                     self.assertEqual(self.window._active_index,1)
-                    QTest.keyClick(self.editor,Qt.Key_Tab,Qt.AltModifier | Qt.ShiftModifier)
+                    QTest.keyClick(self.editor,Qt.Key_Tab,Qt.AltModifier)
                     self.assertEqual(self.window._active_index,0)
                     self.assertEqual([state.outline.to_dict() for state in self.window._tab_states],before)
                     self.assertFalse(self.window.view._tab_held)
@@ -173,7 +173,7 @@ class TabPeekTests(unittest.TestCase):
         before=w.outline.to_dict()
         QTest.keyClick(view.editor,Qt.Key_Tab,Qt.AltModifier)
         self.assertEqual(w._active_index,0)
-        QTest.keyClick(self.editor,Qt.Key_Tab,Qt.AltModifier | Qt.ShiftModifier)
+        QTest.keyClick(self.editor,Qt.Key_Tab,Qt.AltModifier)
         self.assertEqual(w._active_index,1)
         self.assertEqual(w.outline.to_dict(),before)
         w.tabs.setCurrentIndex(0)

@@ -537,30 +537,43 @@ class Outline:
         return parent.id, 0
 
     def merge_previous(self, node_id: str) -> Optional[Tuple[str, int]]:
-        """Join a previous sibling; preserve both notes and every descendant.
+        """Join the preceding visible item, retaining notes and descendants.
 
-        No implicit cross-parent merge is performed. At the first child, the
-        GUI may offer an explicit outdent instead. This makes Backspace safe
-        even when either branch contains collapsed descendants.
+        A first child joins its parent; after an expanded branch, the last
+        visible descendant is the target. Never cross a zoom boundary or
+        merge an item hidden by a collapsed ancestor.
         """
-        siblings = self._siblings(node_id)
-        index = siblings.index(node_id)
-        if index == 0 or node_id == self.focus_id:
+        previous_id = None
+        for visible_id, _ in self.visible_rows():
+            if visible_id == node_id:
+                break
+            previous_id = visible_id
+        else:
+            previous_id = None
+        if previous_id is None:
             self.boundary()
             return None
         self._record()
-        previous_id = siblings[index - 1]
         previous = self.nodes[previous_id]
         node = self.nodes[node_id]
         cursor = len(previous.text)
         previous.text += node.text
         if node.note:
             previous.note += ("\n" if previous.note else "") + node.note
-        for child in node.children:
-            self.nodes[child].parent = previous_id
-        previous.children.extend(node.children)
+        siblings = self._siblings(node_id)
+        index = siblings.index(node_id)
+        for child_id in node.children:
+            self.nodes[child_id].parent = previous_id
+        if node.parent == previous_id:
+            # Replace the first child in place, ahead of its later siblings.
+            # Appending here would leave the deleted child dangling or reorder
+            # its descendants behind the rest of the parent's children.
+            siblings[index:index + 1] = node.children
+        else:
+            previous.children.extend(node.children)
+            siblings.pop(index)
+        previous.completed = previous.completed or node.completed
         previous.collapsed = False
-        siblings.pop(index)
         del self.nodes[node_id]
         self._root_level_origins.pop(node_id, None)
         self.selected_id = previous_id

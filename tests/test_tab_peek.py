@@ -140,6 +140,50 @@ class TabPeekTests(unittest.TestCase):
         self.assertEqual(self.window._active_index, 0)
         self.assert_hidden()
 
+    def test_alt_tab_and_reverse_cycle_without_editing_or_revealing_tabs(self):
+        self.window.new_document()
+        self.window.view.title_edit.insert('別の原稿')
+        self.window.save()
+        self.window.tabs.setCurrentIndex(0)
+        for mode in ('horizontal','vertical'):
+            self.window.set_writing_mode(mode)
+            for wrap in (False,True):
+                self.window.set_wrap_lines(wrap)
+                for field in ('text','note'):
+                    self.window.view.begin_edit(self.first,field,cursor=3)
+                    before=[state.outline.to_dict() for state in self.window._tab_states]
+                    QTest.keyClick(self.editor,Qt.Key_Tab,Qt.AltModifier)
+                    self.assertEqual(self.window._active_index,1)
+                    QTest.keyClick(self.editor,Qt.Key_Tab,Qt.AltModifier | Qt.ShiftModifier)
+                    self.assertEqual(self.window._active_index,0)
+                    self.assertEqual([state.outline.to_dict() for state in self.window._tab_states],before)
+                    self.assertFalse(self.window.view._tab_held)
+                    self.assert_hidden()
+        self.toggle()
+        QTest.keyClick(self.editor,Qt.Key_Tab,Qt.AltModifier)
+        self.assertEqual(self.window._active_index,1)
+        self.assertTrue(self.window.tab_strip.isVisible())
+
+    def test_alt_tab_from_canvas_editor_and_save_failure_keeps_current_tab(self):
+        w=self.window
+        w.new_document(kind='thinkdraw')
+        view=w.view
+        node=w.outline.create_text('配置と文章を保持する',100,90)
+        view.rebuild();view._start_edit(node_id=node)
+        before=w.outline.to_dict()
+        QTest.keyClick(view.editor,Qt.Key_Tab,Qt.AltModifier)
+        self.assertEqual(w._active_index,0)
+        QTest.keyClick(self.editor,Qt.Key_Tab,Qt.AltModifier | Qt.ShiftModifier)
+        self.assertEqual(w._active_index,1)
+        self.assertEqual(w.outline.to_dict(),before)
+        w.tabs.setCurrentIndex(0)
+        w.outline.set_text(self.first,'未保存の文章');w.view.rebuild(self.first);w.changed()
+        with patch.object(w.store,'save',side_effect=OSError('full')):
+            QTest.keyClick(self.editor,Qt.Key_Tab,Qt.AltModifier)
+        self.assertEqual(w._active_index,0)
+        self.assertTrue(w.dirty)
+        self.assertEqual(w.outline.nodes[self.first].text,'未保存の文章')
+
     def test_plain_arrows_switch_tabs_without_moving_text_carets(self):
         for mode in ("horizontal", "vertical"):
             self.window.set_writing_mode(mode)

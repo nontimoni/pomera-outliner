@@ -2,9 +2,9 @@
 from datetime import datetime
 from pathlib import Path
 
-from PyQt5.QtCore import Qt
-from PyQt5.QtWidgets import (QDialog, QDialogButtonBox, QHBoxLayout, QLabel,
-                            QMessageBox, QPlainTextEdit, QPushButton, QTreeWidget,
+from PyQt5.QtCore import QEvent, Qt
+from PyQt5.QtWidgets import (QDialog, QHBoxLayout, QLabel, QMessageBox,
+                            QPlainTextEdit, QPushButton, QSizePolicy, QTreeWidget,
                             QTreeWidgetItem, QVBoxLayout)
 
 from .bookmarks import BookmarkIndex, append_bookmarks, new_collection
@@ -215,39 +215,119 @@ class BookmarkDialog(QDialog):
     def __init__(self, controller):
         super().__init__(controller.window)
         self.controller = controller
+        self.setObjectName('bookmarkDialog')
         self.setWindowTitle('ブックマーク一覧 — 全ファイル・新しい順')
-        self.resize(800, 480)
+        available = controller.window.screen().availableGeometry()
+        self.resize(min(900, available.width() - 24), min(520, available.height() - 48))
+        c = controller.window.colors
+        self.setStyleSheet(f'''
+            QDialog#bookmarkDialog, QDialog#bookmarkDialog QWidget {{ font-size: 16px; }}
+            QDialog#bookmarkDialog QTreeWidget {{ border: none; background: {c['background']}; padding: 0; }}
+            QDialog#bookmarkDialog QTreeWidget::item {{ padding: 5px 2px; }}
+            QDialog#bookmarkDialog QTreeWidget::item:selected {{ background: {c['selection']}; color: {c['selection_text']}; }}
+            QDialog#bookmarkDialog QPlainTextEdit {{ border: none; border-top: 1px solid {c['border']}; background: {c['background']}; padding: 4px 0; }}
+            QDialog#bookmarkDialog QLabel {{ color: {c['muted']}; }}
+            QDialog#bookmarkDialog QPushButton {{ background: {c['background']}; border: 2px solid {c['border']}; padding: 6px 10px; }}
+            QDialog#bookmarkDialog QPushButton:focus {{ background: {c['selection']}; color: {c['selection_text']}; border-color: {c['accent']}; }}
+        ''')
         layout = QVBoxLayout(self)
-        description = QLabel('全ファイルのブックマークを新しい順に表示します。\n編集用原稿は独立したコピーです。開いているタブに新しい項目だけ追記します。')
-        description.setWordWrap(True)
-        layout.addWidget(description)
         self.tree = QTreeWidget()
-        self.tree.setHeaderLabels(['項目', '元ファイル', '登録日時'])
+        self.tree.setColumnCount(1)
+        self.tree.setHeaderHidden(True)
         self.tree.setRootIsDecorated(False)
-        self.tree.setColumnWidth(0, 380)
-        self.tree.setColumnWidth(1, 170)
+        self.tree.setUniformRowHeights(True)
+        self.tree.setTabKeyNavigation(False)
+        self.tree.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.tree.setTextElideMode(Qt.ElideRight)
+        self.tree.setMinimumHeight(80)
         self.tree.itemSelectionChanged.connect(self.selection_changed)
         self.tree.itemDoubleClicked.connect(lambda *_: self.open_original())
-        layout.addWidget(self.tree, 2)
+        layout.addWidget(self.tree, 3)
         self.preview = QPlainTextEdit()
         self.preview.setReadOnly(True)
+        self.preview.setTabChangesFocus(True)
+        self.preview.setMinimumHeight(60)
         self.preview.setMaximumHeight(120)
         layout.addWidget(self.preview, 1)
+        self.source_label = QLabel()
+        self.source_label.setTextFormat(Qt.PlainText)
+        self.source_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.source_label.setMinimumWidth(0)
+        self._source_text = ''
+        layout.addWidget(self.source_label)
+        self.key_hint = QLabel('↑↓ 選択　Enter 元の項目　Tab 操作へ　Alt＋B 解除')
+        self.key_hint.setWordWrap(True)
+        layout.addWidget(self.key_hint)
         actions = QHBoxLayout()
-        self.open_button = QPushButton('元の項目を開く')
-        self.open_button.clicked.connect(self.open_original)
-        actions.addWidget(self.open_button)
-        self.remove_button = QPushButton('ブックマークを解除')
-        self.remove_button.clicked.connect(self.remove)
-        actions.addWidget(self.remove_button)
-        copy_button = QPushButton('編集用アウトライナーとして開く')
-        copy_button.clicked.connect(self.open_copy)
-        actions.addWidget(copy_button)
+        self.copy_button = QPushButton('編集用ファイルを開く（Ctrl＋Enter）')
+        self.copy_button.clicked.connect(self.open_copy)
+        actions.addWidget(self.copy_button, 1)
+        self.close_button = QPushButton('閉じる（Esc）')
+        self.close_button.clicked.connect(self.reject)
+        actions.addWidget(self.close_button)
         layout.addLayout(actions)
-        buttons = QDialogButtonBox(QDialogButtonBox.Close)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        for button in (self.copy_button, self.close_button):
+            button.setAutoDefault(False)
+            button.setDefault(False)
+        # The first Tab goes straight to the main action, not through cells or
+        # the read-only preview. Focus remains visibly distinct from selection.
+        self.setTabOrder(self.tree, self.copy_button)
+        self.setTabOrder(self.copy_button, self.close_button)
+        self.setTabOrder(self.close_button, self.preview)
+        self.setTabOrder(self.preview, self.tree)
+        for widget in (self.tree, self.copy_button, self.close_button, self.preview):
+            widget.installEventFilter(self)
         self.refresh()
+        self.tree.setFocus(Qt.OtherFocusReason)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.update_source_label()
+
+    def update_source_label(self):
+        if hasattr(self, 'source_label'):
+            self.source_label.setText(self.source_label.fontMetrics().elidedText(
+                self._source_text, Qt.ElideMiddle, max(0, self.width() - 24)))
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QEvent.ShortcutOverride, QEvent.KeyPress, QEvent.KeyRelease):
+            key, mods = event.key(), event.modifiers() & ~Qt.KeypadModifier
+            action = None
+            if key in (Qt.Key_Return, Qt.Key_Enter) and mods == Qt.ControlModifier:
+                action = self.open_copy
+            elif key == Qt.Key_B and mods == Qt.AltModifier:
+                action = self.remove
+            elif key in (Qt.Key_Return, Qt.Key_Enter) and mods == Qt.NoModifier:
+                if watched is self.tree:
+                    action = self.open_original
+                elif watched in (self.copy_button, self.close_button):
+                    action = watched.click
+            if action is not None:
+                if event.type() == QEvent.KeyPress and not event.isAutoRepeat():
+                    action()
+                event.accept()
+                return True
+            if event.type() == QEvent.KeyPress and mods == Qt.NoModifier:
+                target = None
+                if watched is self.tree and key == Qt.Key_Down:
+                    row = self.tree.indexOfTopLevelItem(self.tree.currentItem())
+                    if row >= self.tree.topLevelItemCount() - 1:
+                        target = self.copy_button
+                elif watched is self.copy_button:
+                    if key == Qt.Key_Up:
+                        target = self.tree
+                    elif key in (Qt.Key_Right, Qt.Key_Down):
+                        target = self.close_button
+                elif watched is self.close_button:
+                    if key == Qt.Key_Up:
+                        target = self.tree
+                    elif key == Qt.Key_Left:
+                        target = self.copy_button
+                if target is not None:
+                    target.setFocus(Qt.TabFocusReason)
+                    event.accept()
+                    return True
+        return super().eventFilter(watched, event)
 
     def current(self):
         selected = self.tree.currentItem()
@@ -256,23 +336,30 @@ class BookmarkDialog(QDialog):
         return next((i for i in self.controller.index.data['items'] if i['id'] == selected.data(0, Qt.UserRole)), None)
 
     def refresh(self):
+        previous = self.tree.indexOfTopLevelItem(self.tree.currentItem())
         self.tree.clear()
         for item in self.controller.index.newest():
             label = item['text'].replace('\n', ' ')[:120] or '（空の項目）'
-            when = datetime.fromisoformat(item['created_at']).astimezone().strftime('%m/%d %H:%M:%S')
-            row = QTreeWidgetItem([label, Path(item['source']).name, when])
+            row = QTreeWidgetItem([label])
             row.setData(0, Qt.UserRole, item['id'])
-            row.setToolTip(1, item['source'])
             self.tree.addTopLevelItem(row)
         if self.tree.topLevelItemCount():
-            self.tree.setCurrentItem(self.tree.topLevelItem(0))
+            index = max(0, min(previous, self.tree.topLevelItemCount() - 1))
+            self.tree.setCurrentItem(self.tree.topLevelItem(index))
+            self.tree.scrollToItem(self.tree.currentItem())
         self.selection_changed()
 
     def selection_changed(self):
         item = self.current()
-        self.open_button.setEnabled(item is not None)
-        self.remove_button.setEnabled(item is not None)
         self.preview.setPlainText(item['text'] + ('\n\n' + item['note'] if item['note'] else '') if item else 'ブックマークはまだありません。Alt＋Bで追加できます。')
+        if item:
+            when = datetime.fromisoformat(item['created_at']).astimezone().strftime('%Y/%m/%d %H:%M')
+            self._source_text = Path(item['source']).name + ' · ' + when
+            self.source_label.setToolTip(item['source'])
+        else:
+            self._source_text = ''
+            self.source_label.setToolTip('')
+        self.update_source_label()
 
     def remove(self):
         item = self.current()

@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
-from PyQt5.QtCore import Qt,QEvent
+from PyQt5.QtCore import Qt,QEvent,QRect
 from PyQt5.QtGui import QColor,QPalette
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication
@@ -18,6 +18,7 @@ class BookmarkGuiTests(unittest.TestCase):
     def setUpClass(cls):cls.app=QApplication.instance() or QApplication([])
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.root=Path(self.temp.name)
+        self.dialogs=[]
         doc=Outline();self.first=doc.selected_id;doc.nodes[self.first].text='First'
         self.second=doc.add_after(self.first,'Second');doc.selected_id=self.first
         doc.appearance={'font_size':14,'writing_mode':'vertical','wrap_lines':False}
@@ -25,6 +26,8 @@ class BookmarkGuiTests(unittest.TestCase):
         self.w=MainWindow(doc,self.store);self.w.show();self.w.activateWindow()
         self.app.processEvents();self.w.view.begin_edit(self.first,cursor=0)
     def tearDown(self):
+        for dialog in self.dialogs:
+            dialog.close();dialog.deleteLater()
         self.w.close();self.w.deleteLater();self.app.sendPostedEvents(None,QEvent.DeferredDelete);self.temp.cleanup()
     def test_alt_b_toggles_highlight_and_leaves_text_intact(self):
         w=self.w;before=w.outline.nodes[self.first].text
@@ -125,5 +128,82 @@ class BookmarkGuiTests(unittest.TestCase):
         self.assertEqual(len(w.outline.roots),1)
         w.mutate(w.outline.redo)
         self.assertEqual(len(w.outline.roots),2)
+
+    def show_dialog(self):
+        dialog=BookmarkDialog(self.w.bookmarks)
+        dialog.setModal(True);dialog.show();dialog.activateWindow()
+        self.app.processEvents();dialog.tree.setFocus()
+        self.dialogs.append(dialog)
+        return dialog
+
+    def test_dialog_tab_once_reaches_copy_and_enter_creates_file(self):
+        self.w.bookmarks.toggle();dialog=self.show_dialog()
+        QTest.keyClick(dialog.tree,Qt.Key_Tab)
+        self.assertIs(self.app.focusWidget(),dialog.copy_button)
+        QTest.keyClick(dialog.copy_button,Qt.Key_Return)
+        self.assertFalse(dialog.isVisible())
+        self.assertTrue(self.w.store.path.name.startswith('bookmark_'))
+        self.assertEqual(self.w.outline.nodes[self.w.outline.roots[0]].text,'First')
+
+    def test_dialog_direct_copy_shortcut_from_preview_and_keypad(self):
+        self.w.bookmarks.toggle();dialog=self.show_dialog()
+        dialog.preview.setFocus()
+        QTest.keyClick(dialog.preview,Qt.Key_Enter,Qt.ControlModifier | Qt.KeypadModifier)
+        self.assertFalse(dialog.isVisible())
+        self.assertTrue(self.w.store.path.name.startswith('bookmark_'))
+
+    def test_dialog_arrow_navigation_enter_original_and_escape(self):
+        self.w.bookmarks.toggle();dialog=self.show_dialog()
+        QTest.keyClick(dialog.tree,Qt.Key_Down)
+        self.assertIs(self.app.focusWidget(),dialog.copy_button)
+        QTest.keyClick(dialog.copy_button,Qt.Key_Right)
+        self.assertIs(self.app.focusWidget(),dialog.close_button)
+        QTest.keyClick(dialog.close_button,Qt.Key_Left)
+        self.assertIs(self.app.focusWidget(),dialog.copy_button)
+        QTest.keyClick(dialog.copy_button,Qt.Key_Up)
+        self.assertIs(self.app.focusWidget(),dialog.tree)
+        with patch.object(self.w.bookmarks,'open_source',return_value=True) as opened:
+            QTest.keyClick(dialog.tree,Qt.Key_Return)
+            opened.assert_called_once()
+        self.assertFalse(dialog.isVisible())
+        dialog=self.show_dialog();QTest.keyClick(dialog.tree,Qt.Key_Escape)
+        self.assertFalse(dialog.isVisible())
+
+    def test_dialog_remove_keeps_adjacent_selection_and_handles_empty_list(self):
+        w=self.w;w.bookmarks.toggle();w.view.begin_edit(self.second,cursor=0);w.bookmarks.toggle()
+        dialog=self.show_dialog()
+        QTest.keyClick(dialog.tree,Qt.Key_B,Qt.AltModifier)
+        self.assertEqual(dialog.tree.topLevelItemCount(),1)
+        self.assertEqual(dialog.tree.currentItem().text(0),'First')
+        QTest.keyClick(dialog.tree,Qt.Key_B,Qt.AltModifier)
+        self.assertEqual(dialog.tree.topLevelItemCount(),0)
+        QTest.keyClick(dialog.tree,Qt.Key_Down)
+        self.assertIs(self.app.focusWidget(),dialog.copy_button)
+        QTest.keyClick(dialog.copy_button,Qt.Key_Return)
+        self.assertTrue(w.store.path.name.startswith('bookmark_'))
+
+    def test_dialog_single_column_fits_screen_and_previews_full_text(self):
+        long_text='長い文章を省略せず確認する。'*50
+        self.w.outline.nodes[self.first].text=long_text
+        long_path=self.root/('LongName'*25+'.json')
+        self.w.bookmarks.index.toggle(long_path,self.w.outline.nodes[self.first])
+        for width,height in ((1024,600),(800,480),(640,360)):
+            with patch.object(self.w,'screen') as screen:
+                screen.return_value.availableGeometry.return_value=QRect(0,0,width,height)
+                dialog=self.show_dialog()
+            self.assertLessEqual(dialog.width(),width)
+            self.assertLessEqual(dialog.height(),height)
+            self.assertEqual(dialog.tree.columnCount(),1)
+            self.assertTrue(dialog.tree.isHeaderHidden())
+            self.assertEqual(dialog.preview.toPlainText(),long_text)
+            self.assertGreaterEqual(dialog.tree.viewport().height(),30)
+            for widget in (dialog.tree,dialog.preview,dialog.copy_button,dialog.close_button):
+                self.assertTrue(dialog.rect().contains(widget.geometry()))
+            dialog.close()
+
+    def test_alt_tab_does_not_switch_manuscripts_while_dialog_is_open(self):
+        self.w.new_document();dialog=self.show_dialog();before=self.w._active_index
+        QTest.keyClick(dialog.tree,Qt.Key_Tab,Qt.AltModifier)
+        self.assertEqual(self.w._active_index,before)
 
 if __name__=='__main__':unittest.main()

@@ -12,7 +12,14 @@ class RecentTabController(QObject):
         self.switching = False
         self._finish_pending = False
         self._closed = False
+        self.native = None
         self.application.installEventFilter(self)
+        if self.application.platformName() == 'xcb':
+            from .native_tab import NativeTabFilter, load_keymap
+            keymap = load_keymap()
+            if keymap is not None:
+                self.native = NativeTabFilter(self, keymap)
+                self.application.installNativeEventFilter(self.native)
 
     def reset(self):
         self.order = None
@@ -62,13 +69,19 @@ class RecentTabController(QObject):
         kind = event.type()
         if kind == QEvent.ApplicationDeactivate or (
                 watched is self.window and kind in (QEvent.WindowDeactivate, QEvent.Hide, QEvent.Close)):
-            self.finish()
+            self.cancel()
         if (kind == QEvent.Show and isinstance(watched, QWidget) and watched.isWindow()
                 and watched is not self.window and watched.windowType() != Qt.ToolTip):
-            self.finish()
+            self.cancel()
         if kind == QEvent.KeyRelease and event.key() == Qt.Key_Alt and not event.isAutoRepeat():
             cycling = self.order is not None
-            self.finish()
+            if self.native is None:
+                self.finish()
+            elif self.native.suppress_alt_release:
+                # The native release already committed the cycle. Qt never
+                # saw Tab, so consume this release to prevent a bare-Alt menu.
+                cycling = True
+                self.native.suppress_alt_release = False
             if cycling and isinstance(watched, QWidget) and QWidget.window(watched) is self.window:
                 event.accept()
                 return True
@@ -89,13 +102,22 @@ class RecentTabController(QObject):
                 self.step()
             event.accept()
             return True
-        if kind == QEvent.KeyPress and not event.isAutoRepeat():
+        if (kind == QEvent.KeyPress and not event.isAutoRepeat()
+                and not (self.native is not None and event.key() == Qt.Key_Alt)):
             # Another command/input ends the cycle. This also recovers from a
             # missed Alt release before a new chord or ordinary text input.
             self.finish()
         return False
 
+    def cancel(self):
+        if self.native is not None:
+            self.native.reset()
+        self.finish()
+
     def close(self):
         self.finish()
         self._closed = True
         self.application.removeEventFilter(self)
+        if self.native is not None:
+            self.native.reset()
+            self.application.removeNativeEventFilter(self.native)

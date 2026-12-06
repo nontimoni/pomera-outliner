@@ -1109,7 +1109,7 @@ class MainWindow(QMainWindow):
         self.sleep_controller.record_activity()
         self.menu_key.cancel()
         self.tab_peek.cancel()
-        self.recent_tab_controller.finish()
+        self.recent_tab_controller.cancel()
         # Key releases can be lost while suspended. Do not interpret the next
         # typed character or arrow as the end of an old physical Tab chord.
         for state in self._tab_states:

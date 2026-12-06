@@ -1,0 +1,129 @@
+import os
+os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+from PyQt5.QtCore import Qt,QEvent
+from PyQt5.QtGui import QColor,QPalette
+from PyQt5.QtTest import QTest
+from PyQt5.QtWidgets import QApplication
+from pomera.app import MainWindow,OutlineView
+from pomera.bookmark_ui import BookmarkDialog
+from pomera.model import Outline
+from pomera.storage import AtomicStore
+
+class BookmarkGuiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):cls.app=QApplication.instance() or QApplication([])
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory();self.root=Path(self.temp.name)
+        doc=Outline();self.first=doc.selected_id;doc.nodes[self.first].text='First'
+        self.second=doc.add_after(self.first,'Second');doc.selected_id=self.first
+        doc.appearance={'font_size':14,'writing_mode':'vertical','wrap_lines':False}
+        self.store=AtomicStore(self.root/'original.json');self.store.save(doc)
+        self.w=MainWindow(doc,self.store);self.w.show();self.w.activateWindow()
+        self.app.processEvents();self.w.view.begin_edit(self.first,cursor=0)
+    def tearDown(self):
+        self.w.close();self.w.deleteLater();self.app.sendPostedEvents(None,QEvent.DeferredDelete);self.temp.cleanup()
+    def test_alt_b_toggles_highlight_and_leaves_text_intact(self):
+        w=self.w;before=w.outline.nodes[self.first].text
+        QTest.keyClick(w.view.title_edit,Qt.Key_B,Qt.AltModifier);self.app.processEvents()
+        self.assertEqual(w.bookmarks.index.ids_for(w.store.path),{self.first})
+        self.assertEqual(w.view.title_edit.palette().color(QPalette.Base),QColor('#504328'))
+        w.view.begin_edit(self.second,cursor=0)
+        self.assertEqual(w.view.item_background(self.first),'#3b3420')
+        self.assertEqual(w.view.title_edit.palette().color(QPalette.Base),QColor(w.colors['active']))
+        w.view.begin_edit(self.first,cursor=0)
+        QTest.keyClick(w.view.title_edit,Qt.Key_B,Qt.AltModifier);self.app.processEvents()
+        self.assertEqual(w.bookmarks.index.ids_for(w.store.path),set())
+        self.assertEqual(w.outline.nodes[self.first].text,before)
+    def test_only_open_copies_append_and_closed_copy_catches_up(self):
+        w=self.w;w.bookmarks.toggle();self.assertTrue(w.bookmarks.open_collection())
+        copy_path=w.store.path;copy_first=w.outline.roots[0]
+        self.assertTrue(copy_path.name.startswith('bookmark_'))
+        w.view.title_edit.setText('Edited copy');w.outline.set_text(copy_first,'Edited copy');w.changed();w.save()
+        self.assertTrue(w._activate_tab(0));w.view.begin_edit(self.second,cursor=0);w.bookmarks.toggle()
+        self.assertEqual([w._tab_states[1].outline.nodes[i].text for i in w._tab_states[1].outline.roots],['Edited copy','Second'])
+        w.close_tab(1)
+        before=copy_path.read_bytes()
+        third=w.outline.add_after(self.second,'Third');w.view.rebuild(third);w.changed();w.bookmarks.toggle()
+        self.assertEqual(copy_path.read_bytes(),before)
+        self.assertTrue(w.open_path(copy_path))
+        self.assertEqual([w.outline.nodes[i].text for i in w.outline.roots],['Edited copy','Second','Third'])
+        after=copy_path.read_bytes();w.bookmarks.sync_open();self.assertEqual(copy_path.read_bytes(),after)
+        self.assertEqual(w.bookmarks.index.newest()[-1]['text'],'First')
+    def test_list_includes_closed_files_newest_first_and_jumps_to_item(self):
+        w=self.w;w.bookmarks.toggle();other=Outline();other.nodes[other.selected_id].text='Other file'
+        path=self.root/'other.json';AtomicStore(path).save(other);w.open_path(path);w.bookmarks.toggle();w.close_tab(1)
+        dialog=BookmarkDialog(w.bookmarks)
+        try:
+            self.assertEqual(dialog.tree.topLevelItem(0).text(0),'Other file')
+            self.assertEqual(dialog.tree.topLevelItem(1).text(0),'First')
+            self.assertTrue(w.bookmarks.open_source(w.bookmarks.index.newest()[0]))
+            self.assertEqual(w.store.path,path);self.assertEqual(w.view.edit_id,other.selected_id)
+        finally:dialog.deleteLater();self.app.sendPostedEvents(None,QEvent.DeferredDelete)
+    def test_vertical_slope_is_two_thirds_and_horizontal_is_unchanged(self):
+        w=self.w
+        for size in (8,14,28,72):
+            w.set_font_size(size)
+            normal=max(28,w.view.metrics.height()+6)
+            self.assertEqual(w.view.indent,max(18,round(normal*2/3)))
+        w.set_writing_mode('horizontal')
+        self.assertEqual(w.view.indent,max(28,w.view.metrics.height()+6))
+    def test_new_collection_never_overwrites_same_day_file(self):
+        w=self.w;w.bookmarks.toggle();w.bookmarks.open_collection();first=w.store.path;before=first.read_bytes()
+        w.bookmarks.open_collection();second=w.store.path
+        self.assertNotEqual(first,second);self.assertEqual(first.read_bytes(),before)
+        self.assertTrue(second.stem.endswith('_2'))
+    def test_named_save_moves_bookmark_from_draft_to_named_file(self):
+        w=self.w;w.bookmarks.toggle();target=self.root/'named.json'
+        with patch('pomera.app.QFileDialog.getSaveFileName',return_value=(str(target),'')):
+            self.assertTrue(w._save_named(start_fresh=False))
+        self.assertEqual(w.bookmarks.index.ids_for(target),{self.first})
+        self.assertIn(self.first,w.view.bookmark_ids)
+        self.assertEqual(w.bookmarks.index.ids_for(self.store.path),set())
+    def test_failed_append_preserves_open_copy_and_retries(self):
+        w=self.w;w.bookmarks.toggle();w.bookmarks.open_collection();state=w._tab_states[1]
+        w._activate_tab(0);w.view.begin_edit(self.second,cursor=0)
+        w.bookmarks.index.toggle(w.store.path,w.outline.nodes[self.second])
+        before=state.outline.to_dict()
+        with patch.object(state.store,'save',side_effect=OSError('full')):
+            with patch('pomera.bookmark_ui.QMessageBox.warning') as warning:
+                self.assertTrue(w.bookmarks.sync_open(report_errors=True))
+                warning.assert_called_once()
+        self.assertEqual(state.outline.to_dict(),before)
+        self.assertEqual(w.bookmarks.sync_open(),[])
+        self.assertEqual(len(state.outline.roots),2)
+
+    def test_highlight_survives_all_themes_writing_modes_and_wrapping(self):
+        w=self.w;w.bookmarks.toggle()
+        for theme in ('dark','black','green'):
+            w.set_theme(theme)
+            for mode in ('horizontal','vertical'):
+                w.set_writing_mode(mode)
+                for wrap in (False,True):
+                    w.set_wrap_lines(wrap)
+                    w.view.begin_edit(self.first,cursor=0)
+                    self.assertIn(self.first,w.view.bookmark_ids)
+                    self.assertEqual(w.view.title_edit.palette().color(QPalette.Base),QColor('#504328'))
+                    w.view.begin_edit(self.second,cursor=0)
+                    self.assertEqual(w.view.item_background(self.first),'#3b3420')
+                    self.assertEqual(w.view.title_edit.palette().color(QPalette.Base),QColor(w.colors['active']))
+
+    def test_append_preserves_cursor_and_undo_does_not_restore_deleted_copy(self):
+        w=self.w;w.bookmarks.toggle();w.bookmarks.open_collection()
+        selected=w.view.edit_id;w.view.title_edit.setCursorPosition(3)
+        w._activate_tab(0);w.view.begin_edit(self.second,cursor=0);w.bookmarks.toggle()
+        w._activate_tab(1)
+        self.assertEqual(w.view.edit_id,selected)
+        self.assertEqual(w.view.title_edit.cursorPosition(),3)
+        self.assertEqual(len(w.outline.roots),2)
+        w.mutate(w.outline.undo)
+        self.assertEqual(len(w.outline.roots),1)
+        w.bookmarks.sync_open()
+        self.assertEqual(len(w.outline.roots),1)
+        w.mutate(w.outline.redo)
+        self.assertEqual(len(w.outline.roots),2)
+
+if __name__=='__main__':unittest.main()

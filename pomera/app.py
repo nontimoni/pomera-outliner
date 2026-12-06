@@ -91,7 +91,9 @@ class OutlineView(QAbstractScrollArea):
         self.font_note.setPointSize(max(8, window.font_size - 2))
         self.metrics = QFontMetrics(self.font_body)
         self.note_metrics = QFontMetrics(self.font_note)
-        self.indent = max(INDENT, self.metrics.height() + 6)
+        self.indent = self.indentation()
+        controller = getattr(window, 'bookmarks', None)
+        self.bookmark_ids = controller.index.ids_for(window.store.path) if controller and controller.index else set()
         self.title_height = max(TITLE_HEIGHT, self.metrics.height() + 12)
         self.note_line = max(NOTE_LINE, self.note_metrics.height() + 6)
         self.setFrameShape(QAbstractScrollArea.NoFrame)
@@ -127,12 +129,32 @@ class OutlineView(QAbstractScrollArea):
         self.note_edit.setPlaceholderText("ノートを書く…（Escで本文に戻る）")
         self.note_edit.document().setDocumentMargin(0)
 
+    def indentation(self):
+        return max(INDENT, self.metrics.height() + 6)
+
+    def item_background(self, node_id):
+        if node_id in self.bookmark_ids:
+            return '#504328' if node_id == self.edit_id else '#3b3420'
+        return self.window.colors['active' if node_id == self.edit_id else 'background']
+
+    def apply_bookmark_style(self):
+        background = self.item_background(self.edit_id)
+        c = self.window.colors
+        for editor in (self.title_edit, self.note_edit):
+            palette = editor.palette()
+            if palette.color(QPalette.Base) != QColor(background):
+                palette.setColor(QPalette.Base, QColor(background))
+                editor.setPalette(palette)
+            style = f"background: {background}; color: {c['text']}; border: none; selection-background-color: {c['selection']}; selection-color: {c['selection_text']};"
+            if editor.styleSheet() != style:
+                editor.setStyleSheet(style)
+
     def set_font_size(self, size):
         self.font_body.setPointSize(size)
         self.font_note.setPointSize(max(8, size - 2))
         self.metrics = QFontMetrics(self.font_body)
         self.note_metrics = QFontMetrics(self.font_note)
-        self.indent = max(INDENT, self.metrics.height() + 6)
+        self.indent = self.indentation()
         self.title_height = max(TITLE_HEIGHT, self.metrics.height() + 12)
         self.note_line = max(NOTE_LINE, self.note_metrics.height() + 6)
         title_font = QFont(self.font_body)
@@ -353,8 +375,8 @@ class OutlineView(QAbstractScrollArea):
                 break
             x = 48 + depth * self.indent - sx
             active = node_id == self.edit_id
-            if active:
-                painter.fillRect(0, y, self.viewport().width(), self.node_height(node_id), QColor(colors["active"]))
+            if active or node_id in self.bookmark_ids:
+                painter.fillRect(0, y, self.viewport().width(), self.node_height(node_id), QColor(self.item_background(node_id)))
             if depth and x - 20 > 0:
                 painter.setPen(QColor(colors["guide"]))
                 painter.drawLine(x - self.indent - 9, y, x - self.indent - 9, y + self.node_height(node_id))
@@ -665,6 +687,8 @@ class MainWindow(QMainWindow):
         self.workspace = workspace or WorkspaceSession.from_current(outline, self.session)
         self._active_index = self.workspace.active_index
         self._tab_states = []
+        from .bookmark_ui import BookmarkController
+        self.bookmarks = BookmarkController(self)
         self._resume_focus_pending = False
         self.relaunch_request = None
         self.prepare_relaunch = None
@@ -872,6 +896,12 @@ class MainWindow(QMainWindow):
         edit_menu.addAction("やり直す", lambda: self.mutate(self.outline.redo))
         edit_menu.addAction("選択項目を削除", self.delete_selection)
         self.note_action = edit_menu.addAction("ノートを編集", self.edit_note)
+        self.bookmark_action = edit_menu.addAction('ブックマークを追加／解除', self.bookmarks.toggle)
+        self.bookmark_action.setShortcut(QKeySequence('Alt+B'))
+        self.bookmark_action.setAutoRepeat(False)
+        bookmark_list = edit_menu.addAction('ブックマーク一覧（全ファイル）', self.bookmarks.show)
+        bookmark_list.setShortcut(QKeySequence('Alt+Shift+B'))
+        bookmark_list.setAutoRepeat(False)
         edit_menu.addSeparator()
         view_menu = self.menuBar().addMenu("表示(&V)")
         theme_menu = view_menu.addMenu("背景色")
@@ -1024,6 +1054,7 @@ class MainWindow(QMainWindow):
         self.pointer_controller = PointerVisibilityController(self)
         if sys.platform.startswith('linux'):
             QTimer.singleShot(1000, self.start_wake_recording)
+        self.bookmarks.sync_open(report_errors=True)
 
     def start_wake_recording(self):
         from .wake_service import ensure_running
@@ -1714,10 +1745,11 @@ class MainWindow(QMainWindow):
             self.setStyleSheet(stylesheet)
         for editor in (() if self.is_canvas() else (self.view.title_edit, self.view.note_edit)):
             editor_palette = QPalette(palette)
-            editor_palette.setColor(QPalette.Base, QColor(c["active"]))
+            background = self.view.item_background(self.view.edit_id)
+            editor_palette.setColor(QPalette.Base, QColor(background))
             if editor.palette() != editor_palette:
                 editor.setPalette(editor_palette)
-            editor_style = f"background: {c['active']}; color: {c['text']}; border: none; selection-background-color: {c['selection']}; selection-color: {c['selection_text']};"
+            editor_style = f"background: {background}; color: {c['text']}; border: none; selection-background-color: {c['selection']}; selection-color: {c['selection_text']};"
             if editor.styleSheet() != editor_style:
                 editor.setStyleSheet(editor_style)
         hint_style = f"font-size: 11px; color: {c['muted']};"
@@ -1813,6 +1845,10 @@ class MainWindow(QMainWindow):
         self.update_status()
 
     def update_status(self):
+        if hasattr(self, 'bookmark_action'):
+            self.bookmark_action.setEnabled(not self.is_canvas())
+        if getattr(self, 'view', None) is not None and not self.is_canvas():
+            self.view.apply_bookmark_style()
         if hasattr(self, "fold_action"):
             self.fold_action.setEnabled(self.can_toggle_fold())
         if not hasattr(self, "status"):
@@ -1877,10 +1913,14 @@ class MainWindow(QMainWindow):
         state = self._tab_states[index]
         for key in ("outline", "store", "session", "view", "dirty", "last_error", "notice", "font_size", "writing_mode"):
             setattr(self, key, getattr(state, key))
+        self.bookmarks.saved(self.store.path, self.outline)
+        self.bookmarks.sync_open(report_errors=True)
         if self.view is None:
             self.view = self.create_view()
             state.view = self.view
             self.stack.addWidget(self.view)
+        elif getattr(state, 'bookmark_refresh', False):
+            self.bookmarks.rebuild_view(state)
         self.stack.setCurrentWidget(self.view)
         controller = getattr(self, "sync_controller", None)
         self.view.setEnabled(controller is None or self.store.path.resolve() not in controller._pending_reloads)
@@ -2029,6 +2069,7 @@ class MainWindow(QMainWindow):
     def _save_named(self, start_fresh):
         if not self._finish_input_for_file_action():
             return False
+        previous_path, saved_document = self.store.path, self.outline
         try:
             canvas = self.is_canvas()
             initial = self.session.directory / (default_save_name().removesuffix(".json") + ".thinkdraw" if canvas else default_save_name())
@@ -2066,6 +2107,8 @@ class MainWindow(QMainWindow):
                 self.dirty = False
                 self.last_error = None
                 self._capture_tab()
+            self.bookmarks.relocated(previous_path, target)
+            self.bookmarks.saved(target, saved_document)
             self.sync_controller.register_path(target, target.parent.name if canvas else target.name)
             self.notice = (target.parent.name if canvas else target.name) + " を保存しました"
             self.update_status()
@@ -2148,6 +2191,7 @@ class MainWindow(QMainWindow):
             return False
         self.last_error = None
         self.dirty = False
+        self.bookmarks.saved(self.store.path, self.outline)
         self.update_status()
         return True
 

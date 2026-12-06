@@ -34,6 +34,7 @@ class Outline:
         # None marks legacy/new documents whose display preferences have not
         # yet been initialized by the editor. Preferences travel with the file.
         self.appearance: Optional[dict] = None
+        self.bookmark_export: Optional[dict] = None
         self._root_level_origins: Dict[str, dict] = {}
         self._undo: List[dict] = []
         self._redo: List[dict] = []
@@ -60,6 +61,9 @@ class Outline:
         }
         if self.appearance is not None:
             data["appearance"] = dict(self.appearance)
+        if self.bookmark_export is not None:
+            data['bookmark_export'] = {**self.bookmark_export,
+                                       'copied_ids': list(self.bookmark_export['copied_ids'])}
         if self._root_level_origins:
             data["root_level_origins"] = {
                 node_id: dict(origin)
@@ -91,6 +95,16 @@ class Outline:
             if "wrap_lines" in appearance and type(appearance["wrap_lines"]) is not bool:
                 invalid("wrap_lines must be a boolean")
             appearance = {key: appearance[key] for key in ("font_size", "writing_mode", "wrap_lines") if key in appearance}
+        bookmark_export = data.get('bookmark_export')
+        if bookmark_export is not None:
+            if (not isinstance(bookmark_export, dict) or bookmark_export.get('version') != 1
+                    or not isinstance(bookmark_export.get('id'), str) or not bookmark_export['id']
+                    or not isinstance(bookmark_export.get('copied_ids'), list)
+                    or not all(isinstance(i, str) and i for i in bookmark_export['copied_ids'])
+                    or len(set(bookmark_export['copied_ids'])) != len(bookmark_export['copied_ids'])):
+                invalid('invalid bookmark export metadata')
+            bookmark_export = {'version': 1, 'id': bookmark_export['id'],
+                               'copied_ids': list(bookmark_export['copied_ids'])}
         raw_nodes = data.get("nodes")
         roots = data.get("roots")
         if not isinstance(raw_nodes, dict) or not raw_nodes:
@@ -182,6 +196,7 @@ class Outline:
         outline.focus_id = focus
         outline.selected_id = selected
         outline.appearance = appearance
+        outline.bookmark_export = bookmark_export
         outline._root_level_origins = origins
         outline._undo = []
         outline._redo = []
@@ -223,7 +238,8 @@ class Outline:
         self.focus_id = restored.focus_id
         self.selected_id = restored.selected_id
         self._root_level_origins = restored._root_level_origins
-        # Undo/redo changes manuscript editing, not display settings.
+        # Undo/redo changes manuscript editing, not display settings or the
+        # bookmark IDs already copied. Deleted/undone copies must not reappear.
         self.boundary()
 
     def undo(self) -> bool:

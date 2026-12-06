@@ -609,8 +609,8 @@ class WrappedOutlineView(OutlineView):
             if y > event.rect().bottom():
                 break
             active = node_id == self.edit_id
-            if active:
-                painter.fillRect(0, y, self.viewport().width(), self.node_height(node_id), QColor(colors["active"]))
+            if active or node_id in self.bookmark_ids:
+                painter.fillRect(0, y, self.viewport().width(), self.node_height(node_id), QColor(self.item_background(node_id)))
             if depth:
                 painter.setPen(QColor(colors["guide"]))
                 painter.drawLine(x - self.indent - 9, y, x - self.indent - 9, y + self.node_height(node_id))

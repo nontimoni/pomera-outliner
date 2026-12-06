@@ -47,6 +47,9 @@ class OverflowIndicator(QWidget):
 
 
 class VerticalOutlineView(OutlineView):
+    def indentation(self):
+        return max(18, round(super().indentation() * 2 / 3))
+
     def __init__(self, window):
         self.title_layouts = {}
         self.note_layouts = {}
@@ -306,7 +309,7 @@ class VerticalOutlineView(OutlineView):
                     continue
                 directions = layout.overflow_directions(QRectF(visible).translated(-origin))
                 x = max(0, min(viewport.width() - 10, frame.right() + 2))
-                background = c["active"] if active else c["background"]
+                background = self.item_background(node_id)
                 for direction in ("up", "down"):
                     if direction not in directions:
                         continue
@@ -690,9 +693,9 @@ class VerticalOutlineView(OutlineView):
             block_left = note.left() if node.note or (active and self.edit_field == "note") else title.left()
             if block_left > self.viewport().width() or title.right() < 0:
                 continue
-            if active:
+            if active or node_id in self.bookmark_ids:
                 height = max(title.height(), note.height()) if node.note or self.edit_field == "note" else title.height()
-                painter.fillRect(QRect(block_left - 8, title.top() - 38, title.right() - block_left + 20, height + 46), QColor(c["active"]))
+                painter.fillRect(QRect(block_left - 8, title.top() - 38, title.right() - block_left + 20, height + 46), QColor(self.item_background(node_id)))
             if depth:
                 painter.setPen(QColor(c["guide"]))
                 painter.drawLine(block_left - 8, title.top() - self.indent - 14, title.right() + 8, title.top() - self.indent - 14)

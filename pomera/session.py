@@ -196,6 +196,7 @@ class DocumentSession:
         reserved = (
             self.pointer_path,
             self.directory / "pomera-settings.ini",
+            self.directory / "bookmark-index.json",
             self.store.backup_path,
         )
         if any(self._same_file(target, path) for path in reserved):

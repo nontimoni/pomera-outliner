@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Read-only sleep/display recorder. No power requests or input-event capture.
+"""Sleep/display diagnostics with a local Ctrl+Alt+M observation marker.
 
 The monitor uses the application's existing Qt dependencies. Potentially slow
 sysfs/display reads run in a disposable subprocess, never in the editor.
+No power settings are changed. Input text and manuscripts are not recorded.
 """
 import argparse
+from collections import deque
 from datetime import datetime, timezone
 import json
 import os
@@ -19,6 +21,7 @@ import time
 
 MAX_LOG_BYTES = 32 * 1024 * 1024
 MAX_WORKER_BYTES = 65536
+AUTO_FILE_BYTES = 8 * 1024 * 1024
 IRQ_NAMES = re.compile(r"lid|power button|tc358|keyboard|gpio0", re.I)
 
 
@@ -123,25 +126,140 @@ def snapshot(sys_root=Path("/sys"), proc_root=Path("/proc"), run=query):
     return result
 
 
+class ActivityGate:
+    """Only the first key after a wake notice or 10 seconds without input."""
+    def __init__(self):
+        self.last = None
+        self.pending = None
+
+    def arm(self, reason):
+        self.pending = reason
+
+    def accept(self, category, now):
+        if category not in ('ordinary', 'shift', 'modifier', 'power'):
+            return None
+        reason = self.pending
+        if reason is None and (self.last is None or now - self.last >= 10):
+            reason = 'after_inactivity'
+        self.last = now
+        self.pending = None
+        return reason
+
+
+def screen_values(state):
+    return {'x11': state.get('x11'), 'backlight': state.get('backlight')}
+
+
 class Recorder:
-    def __init__(self, directory):
+    def __init__(self, directory, automatic=False):
         directory = Path(directory).expanduser()
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd, name = tempfile.mkstemp(prefix="wake-", suffix=".jsonl", dir=directory)
-        self.path = Path(name)
-        self.stream = os.fdopen(fd, "w", encoding="utf-8")
-        self.size = 0
+        self.automatic = automatic
+        self.recent = deque(maxlen=80)
+        self.context = deque()
+        self.context_bytes = 0
+        self.incident = None
+        self.incident_path = None
+        self.incident_bytes = 0
+        self.incident_until = 0
+        if automatic:
+            self.path = directory / 'auto.jsonl'
+            self._open_auto()
+        else:
+            fd, name = tempfile.mkstemp(prefix="wake-", suffix=".jsonl", dir=directory)
+            self.path = Path(name)
+            self.stream = os.fdopen(fd, "w", encoding="utf-8")
+            self.size = 0
+
+    def _open_auto(self):
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        os.fchmod(fd, 0o600)
+        self.size = os.fstat(fd).st_size
+        self.stream = os.fdopen(fd, 'a', encoding='utf-8')
+
+    def _rotate(self):
+        paths = [self.path] + [self.path.with_name('auto.jsonl.' + str(i)) for i in range(1, 4)]
+        if any(p.is_symlink() or (p.exists() and not p.is_file()) for p in paths):
+            raise OSError('記録先が通常のファイルではありません。')
+        self.stream.close()
+        paths[-1].unlink(missing_ok=True)
+        for index in range(2, -1, -1):
+            if paths[index].exists():
+                paths[index].replace(paths[index + 1])
+        self._open_auto()
 
     def write(self, kind, **data):
-        line = json.dumps({"event": kind, **clocks(), **data}, ensure_ascii=False) + "\n"
+        row = {"event": kind, **clocks(), **data}
+        line = json.dumps(row, ensure_ascii=False) + "\n"
         size = len(line.encode("utf-8"))
-        if self.size + size > MAX_LOG_BYTES:
+        if self.automatic and self.size + size > AUTO_FILE_BYTES:
+            self._rotate()
+        if not self.automatic and self.size + size > MAX_LOG_BYTES:
             raise RuntimeError("記録が32 MiBに達したため終了します。")
         self.stream.write(line)
         self.stream.flush()
         self.size += size
+        self.context.append(line)
+        self.context_bytes += size
+        while self.context_bytes > 512 * 1024:
+            self.context_bytes -= len(self.context.popleft().encode('utf-8'))
+        if self.incident is not None:
+            if elapsed_clock() >= self.incident_until or self.incident_bytes + size > 1024 * 1024:
+                self.incident.close()
+                self.incident = None
+            else:
+                self.incident.write(line)
+                self.incident.flush()
+                self.incident_bytes += size
+        if self.automatic and kind in ('start', 'stop', 'prepare_for_sleep', 'lid_notification',
+                                       'first_input', 'display_change', 'input_unavailable', 'sampling_gap',
+                                       'observation_marker', 'shortcut_unavailable'):
+            self.recent.append(row)
+            self._summary()
+
+    def mark(self, requested_at=None):
+        now = elapsed_clock()
+        if self.incident is not None and now >= self.incident_until:
+            self.incident.close()
+            self.incident = None
+        if self.incident is None:
+            stamp = datetime.now().strftime('%Y%m%d-%H%M%S-')
+            fd, name = tempfile.mkstemp(prefix='incident-' + stamp, suffix='.jsonl', dir=self.path.parent)
+            self.incident_path = Path(name)
+            self.incident = os.fdopen(fd, 'w', encoding='utf-8')
+            context = ''.join(self.context)
+            self.incident.write(context)
+            self.incident.flush()
+            self.incident_bytes = len(context.encode('utf-8'))
+            files = sorted((p for p in self.path.parent.glob('incident-*.jsonl')
+                            if p.is_file() and not p.is_symlink()), key=lambda p: p.stat().st_mtime_ns)
+            for old in files[:-10]:
+                old.unlink()
+        self.incident_until = now + 30
+        self.write('observation_marker', incident=self.incident_path.name, requested_at=requested_at)
+        return self.incident_path
+
+    def _summary(self):
+        text = ['# 復帰の自動記録', '', '時刻は端末の現地時刻。画面の物理的な点灯・復帰原因を確定する記録ではありません。',
+                '入力は種類のみ。ordinary=通常キー、shift=Shift、modifier=修飾キー、power=電源関連キー。',
+                'この一覧は今回の記録プロセスの直近80イベント。詳細・過去の記録はauto.jsonlとその世代ファイルです。', '']
+        for row in self.recent:
+            local = datetime.fromisoformat(row['utc']).astimezone().isoformat(timespec='seconds')
+            details = {k: v for k, v in row.items() if k not in ('utc', 'monotonic', 'boottime', 'event')}
+            text.append('- ' + local + ' ' + row['event'] + ' ' + json.dumps(details, ensure_ascii=False))
+        fd, name = tempfile.mkstemp(prefix='.summary-', dir=self.path.parent)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                stream.write('\n'.join(text) + '\n')
+            os.replace(name, self.path.parent / 'latest.md')
+        finally:
+            if os.path.exists(name):
+                os.unlink(name)
 
     def close(self):
+        if self.incident is not None:
+            self.incident.close()
+            self.incident = None
         self.stream.close()
 
 
@@ -155,7 +273,8 @@ def run_monitor(args):
         return 1
 
     app = QCoreApplication([sys.argv[0]])
-    recorder = Recorder(args.output_dir)
+    automatic = getattr(args, 'automatic', False)
+    recorder = Recorder(args.output_dir, automatic=automatic)
 
     class Monitor(QObject):
         def __init__(self):
@@ -167,6 +286,13 @@ def run_monitor(args):
             self.started = elapsed_clock()
             self.stopped = False
             self.requested = None
+            self.activity = ActivityGate()
+            self.screen = None
+            self.source_stamp = Path(__file__).stat().st_mtime_ns
+            self.input_buffer = bytearray()
+            self.input_ready = False
+            self.input_process = None
+            self.last_marker = -10.0
             self.timer = QTimer(self)
             self.timer.setInterval(5000)
             self.timer.timeout.connect(self.tick)
@@ -186,6 +312,8 @@ def run_monitor(args):
                       sleep_signal=self.sleep_signal, lid_signal=self.lid_signal)
             self.timer.start()
             self.take_snapshot("start")
+            if automatic:
+                self.start_input()
 
         def note(self, kind, **data):
             if self.stopped:
@@ -199,6 +327,8 @@ def run_monitor(args):
 
         @pyqtSlot(bool)
         def sleep_changed(self, sleeping):
+            if not sleeping:
+                self.activity.arm('resume_notice')
             self.note("prepare_for_sleep", sleeping=sleeping)
             print("スリープ開始通知" if sleeping else "復帰通知を記録しました", flush=True)
             self.take_snapshot("sleep" if sleeping else "resume")
@@ -209,20 +339,113 @@ def run_monitor(args):
         @pyqtSlot(str, "QVariantMap", "QStringList")
         def lid_changed(self, interface, changed, invalidated):
             if interface == "org.freedesktop.UPower" and type(changed.get("LidIsClosed")) is bool:
+                if not changed['LidIsClosed']:
+                    self.activity.arm('lid_open_notice')
                 self.note("lid_notification", closed=changed["LidIsClosed"])
                 self.take_snapshot("lid")
 
         def tick(self):
+            if automatic:
+                try:
+                    stop = ((recorder.path.parent / 'disabled').exists() or
+                            Path(__file__).stat().st_mtime_ns != self.source_stamp)
+                except OSError:
+                    stop = True
+                if stop:
+                    app.quit()
+                    return
+                request = recorder.path.parent / 'marker-request.json'
+                if request.is_file() and not request.is_symlink():
+                    try:
+                        value = json.loads(request.read_text()[:512])
+                        requested = value.get('utc')
+                        datetime.fromisoformat(requested)
+                        request.unlink()
+                        self.mark(requested)
+                    except (OSError, ValueError, TypeError, AttributeError):
+                        self.note('marker_request_invalid')
             now = time.monotonic()
             elapsed = now - self.last_tick
             self.last_tick = now
             if elapsed > 10:
                 self.note("sampling_gap", seconds=elapsed)
-            if elapsed_clock() - self.started >= args.seconds:
+            if not automatic and elapsed_clock() - self.started >= args.seconds:
                 self.note("stop", reason="duration")
                 app.quit()
                 return
             self.take_snapshot("periodic")
+
+        def start_input(self):
+            self.input_process = QProcess(self)
+            self.input_process.setProcessChannelMode(QProcess.SeparateChannels)
+            self.input_process.readyReadStandardOutput.connect(self.read_input)
+            self.input_process.readyReadStandardError.connect(lambda: self.input_process.readAllStandardError())
+            self.input_process.finished.connect(self.input_finished)
+            self.input_process.errorOccurred.connect(lambda error: self.note('input_unavailable', error=int(error)))
+            self.input_process.start(sys.executable, [str(Path(__file__).resolve()), '--input-watch'])
+
+        def read_input(self):
+            self.input_buffer.extend(bytes(self.input_process.readAllStandardOutput()))
+            if len(self.input_buffer) > MAX_WORKER_BYTES:
+                self.input_buffer.clear()
+                self.input_process.kill()
+                return
+            while b'\n' in self.input_buffer:
+                line, _, remainder = self.input_buffer.partition(b'\n')
+                self.input_buffer[:] = remainder
+                try:
+                    value = json.loads(line)
+                    if value.get('ready') is True:
+                        self.input_ready = True
+                        self.note('input_ready', marker_shortcut=value.get('marker_shortcut') is True)
+                        if not value.get('marker_shortcut'):
+                            self.note('shortcut_unavailable')
+                            self.notify('Ctrl＋Alt＋Mを登録できません。Linuxメニューの「復帰の症状を記録」を使えます。')
+                        continue
+                    if value.get('marker') is True:
+                        self.mark()
+                        continue
+                    category = value.get('category')
+                    observed = value.get('monotonic')
+                    if not isinstance(observed, (int, float)):
+                        continue
+                    reason = self.activity.accept(category, observed)
+                    if reason:
+                        self.note('first_input', category=category, reason=reason,
+                                  observed_monotonic=observed)
+                        self.take_snapshot('first_input')
+                        QTimer.singleShot(1000, lambda: self.take_snapshot('first_input+1s'))
+                except (ValueError, AttributeError):
+                    continue
+
+        def notify(self, message):
+            program = shutil.which('notify-send')
+            if program:
+                QProcess.startDetached(program, ['-a', 'Pomera', '-t', '3000', message])
+
+        def mark(self, requested_at=None):
+            now = time.monotonic()
+            if now - self.last_marker < 2:
+                return
+            self.last_marker = now
+            try:
+                recorder.mark(requested_at)
+            except (OSError, RuntimeError) as error:
+                self.notify('復帰の診断記録を保存できません。')
+                self.note('marker_failed', error=type(error).__name__)
+                return
+            self.notify('復帰の症状を記録しました')
+            self.take_snapshot('observation_marker')
+            for delay in (1000, 3000, 10000, 25000):
+                QTimer.singleShot(delay, lambda: self.take_snapshot('after_observation'))
+
+        def input_finished(self, code, status):
+            self.note('input_unavailable', exit_code=code)
+            if not self.input_ready and not self.stopped:
+                self.notify('Ctrl＋Alt＋Mを利用できません。Linuxメニューの「復帰の症状を記録」を使えます。')
+            # The X session ended: desktop autostart will use the next DISPLAY.
+            if self.input_ready and not self.stopped:
+                app.quit()
 
         def take_snapshot(self, reason):
             if self.stopped:
@@ -272,6 +495,10 @@ def run_monitor(args):
                 try:
                     value = json.loads(self.buffer)
                     self.note("snapshot", reason=reason, state=value)
+                    screen = screen_values(value)
+                    if screen != self.screen:
+                        self.screen = screen
+                        self.note('display_change', state=screen)
                 except (ValueError, UnicodeError):
                     self.note("snapshot_invalid")
             elif not self.timed_out:
@@ -289,13 +516,17 @@ def run_monitor(args):
             self.deadline.stop()
             self.note("stop", reason="exit")
             self.stopped = True
+            if self.input_process is not None:
+                self.input_process.kill()
+                self.input_process.waitForFinished(200)
             if self.process is not None:
                 self.process.kill()
                 self.process.waitForFinished(200)
 
     monitor = Monitor()
     print("記録中です。ターミナルを閉じずに、普段どおり使ってください。", flush=True)
-    print("蓋は閉じて構いません。終了：このターミナルでCtrl+C（最長24時間）。", flush=True)
+    print("蓋は閉じて構いません。" + ("自動記録はLinuxメニューで停止できます。" if automatic else
+          "終了：このターミナルでCtrl+C（最長24時間）。"), flush=True)
     print("記録ファイル：" + str(recorder.path), flush=True)
     if not monitor.sleep_signal:
         print("注意：復帰通知を購読できません。画面状態の定期記録のみ続けます。", flush=True)
@@ -316,6 +547,8 @@ def run_monitor(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshot", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--input-watch", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--automatic", action="store_true", help="バックグラウンド自動記録（世代管理あり）")
     parser.add_argument("--seconds", type=int, default=86400,
                         help="記録時間（秒、最大86400。通常は指定不要）")
     parser.add_argument("--output-dir", default=str(Path.home() / "pomera-wake-logs"))
@@ -325,9 +558,39 @@ def main():
     if args.snapshot:
         print(json.dumps(snapshot(), ensure_ascii=False))
         return 0
+    if args.input_watch:
+        try:
+            if __package__:
+                from .wake_input import watch
+            else:
+                from wake_input import watch
+            return watch()
+        except (OSError, AttributeError):
+            return 1
     if not 1 <= args.seconds <= 86400:
         parser.error("--secondsは1〜86400です。")
-    return run_monitor(args)
+    if not args.automatic:
+        return run_monitor(args)
+    import fcntl
+    directory = Path(args.output_dir).expanduser()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(directory / '.recorder.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        # An older recorder notices an application update within five seconds.
+        # Wait only in this detached process, never in the editor's GUI.
+        for attempt in range(41):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if attempt == 40:
+                    return 0
+                time.sleep(0.2)
+        if (directory / 'disabled').exists():
+            return 0
+        return run_monitor(args)
+    finally:
+        os.close(fd)
 
 
 if __name__ == "__main__":

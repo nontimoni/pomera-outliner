@@ -966,6 +966,16 @@ class MainWindow(QMainWindow):
         linux_menu = QMenu("Linux", self)
         self.linux_terminal_action = linux_menu.addAction("端末を開く", self.open_linux_terminal)
         self.linux_desktop_action = linux_menu.addAction("デスクトップへ", self.open_linux_desktop)
+        if sys.platform.startswith('linux'):
+            from .wake_service import enabled, supported
+            self.wake_recording_action = linux_menu.addAction('復帰の自動記録')
+            self.wake_recording_action.setCheckable(True)
+            self.wake_recording_action.setEnabled(supported())
+            self.wake_recording_action.setChecked(supported() and enabled())
+            self.wake_recording_action.toggled.connect(self.set_wake_recording)
+            marker_action = linux_menu.addAction('復帰の症状を記録（Ctrl＋Alt＋M）', self.mark_wake_problem)
+            marker_action.setEnabled(supported())
+            linux_menu.addAction('復帰の診断記録を開く', self.open_wake_records)
         linux_menu.addSeparator()
         linux_menu.addAction("起動時の黒画面を設定", lambda: self.configure_quiet_boot("enable"))
         linux_menu.addAction("起動時の黒画面を解除", lambda: self.configure_quiet_boot("disable"))
@@ -1011,6 +1021,43 @@ class MainWindow(QMainWindow):
         self.desktop_controller.lidOpened.connect(self.brightness_controller.restore_after_wake)
         from .pointer import PointerVisibilityController
         self.pointer_controller = PointerVisibilityController(self)
+        if sys.platform.startswith('linux'):
+            QTimer.singleShot(1000, self.start_wake_recording)
+
+    def start_wake_recording(self):
+        from .wake_service import ensure_running
+        ensure_running()
+
+    def set_wake_recording(self, checked):
+        from .wake_service import set_enabled, enabled, SetupError
+        try:
+            set_enabled(checked)
+            if checked:
+                self.start_wake_recording()
+        except (OSError, SetupError) as error:
+            QMessageBox.warning(self, '復帰の記録を設定できません', str(error))
+            self.wake_recording_action.blockSignals(True)
+            self.wake_recording_action.setChecked(enabled())
+            self.wake_recording_action.blockSignals(False)
+
+    def mark_wake_problem(self):
+        from .wake_service import request_marker, SetupError
+        try:
+            request_marker()
+        except (OSError, SetupError) as error:
+            QMessageBox.warning(self, '症状を記録できません', str(error))
+
+    def open_wake_records(self):
+        from PyQt5.QtCore import QUrl
+        from PyQt5.QtGui import QDesktopServices
+        from .wake_service import log_directory
+        directory = log_directory()
+        try:
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory))):
+                raise OSError('フォルダーを開けません。保存先: ' + str(directory))
+        except OSError as error:
+            QMessageBox.warning(self, '診断記録を開けません', str(error))
 
     def _resume_after_system_sleep(self):
         self.sleep_controller.record_activity()

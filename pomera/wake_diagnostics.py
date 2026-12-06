@@ -9,6 +9,7 @@ import argparse
 from collections import deque
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -22,6 +23,7 @@ import time
 MAX_LOG_BYTES = 32 * 1024 * 1024
 MAX_WORKER_BYTES = 65536
 AUTO_FILE_BYTES = 8 * 1024 * 1024
+POWER_HISTORY_BYTES = 128 * 1024
 IRQ_NAMES = re.compile(r"lid|power button|tc358|keyboard|gpio0", re.I)
 
 
@@ -46,6 +48,103 @@ def read_value(path):
             return stream.read(1024).replace("\x00", "").strip()
     except OSError as error:
         return {"errno": error.errno}
+
+
+def power_supplies(sys_root):
+    """Keep raw system-battery counters, never serials or guessed percentages.
+
+    Linux ABI units: uV, uA, uW, uAh, uWh; capacity is percent. Some Pomera
+    gauges report contradictory counters, so do not derive consumption here.
+    """
+    result = {}
+    for device in sorted((sys_root / 'class/power_supply').glob('*'))[:16]:
+        kind = read_value(device / 'type')
+        if (not isinstance(kind, str) or
+                not (kind in ('Battery', 'Mains', 'Wireless') or kind.startswith('USB'))):
+            continue
+        if read_value(device / 'scope') == 'Device':
+            continue
+        fields = ('online',)
+        if kind == 'Battery':
+            fields = ('status', 'present', 'capacity', 'voltage_now', 'current_now',
+                      'power_now', 'charge_now', 'charge_full', 'charge_full_design',
+                      'energy_now', 'energy_full', 'energy_full_design')
+        values = {name: read_value(device / name) for name in fields}
+        values['type'] = kind
+        result[device.name] = values
+        if len(result) >= 8:
+            break
+    return result
+
+
+def clock_span(before, after):
+    """Separate OS-awake time from suspend using Linux clocks, not wall time.
+
+    CLOCK_BOOTTIME includes suspend; CLOCK_MONOTONIC does not. This cannot
+    establish sleep depth, physical power draw or the number of wakeups.
+    """
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return None
+    for point in (before, after):
+        for key in ('monotonic', 'boottime'):
+            value = point.get(key)
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                return None
+    awake = after['monotonic'] - before['monotonic']
+    elapsed = after['boottime'] - before['boottime']
+    if awake < 0 or elapsed < 0 or awake > elapsed + 0.05:
+        return None
+    awake = min(awake, elapsed)
+    return dict(elapsed_seconds=round(elapsed, 3), awake_seconds=round(awake, 3),
+                suspended_seconds=round(elapsed - awake, 3))
+
+
+class PowerIntervals:
+    """Retain endpoints over five minutes or across a detected suspend."""
+    def __init__(self):
+        self.before = None
+
+    def observe(self, state, force=False):
+        if not isinstance(state, dict) or not isinstance(state.get('power_supply'), dict):
+            return None
+        clock = state.get('capture_started')
+        capture = clock_span(clock, state.get('capture_finished'))
+        # A worker can itself be frozen while collecting a snapshot. Never
+        # treat its post-wake counters as a reliable pre-suspend measurement.
+        if capture is None or capture['suspended_seconds'] > 0.1 or capture['elapsed_seconds'] > 10:
+            return None
+        after = dict(clock=clock, supplies=state['power_supply'])
+        before = self.before
+        if before is None:
+            self.before = after
+            return None
+        span = clock_span(before['clock'], clock)
+        if span is None:
+            self.before = after
+            return None
+        def connection(point):
+            return {name: {key: values.get(key) for key in ('type', 'status', 'present', 'online')}
+                    for name, values in point['supplies'].items() if isinstance(values, dict)}
+        changed = connection(before) != connection(after)
+        if (not force and not changed and span['elapsed_seconds'] < 300
+                and span['suspended_seconds'] < 0.5):
+            return None
+        if span['elapsed_seconds'] <= 0:
+            return None
+        self.before = after
+        return dict(**span, before=before, after=after, supply_state_changed=changed)
+
+
+class SnapshotCadence:
+    def __init__(self):
+        self.last = None
+
+    def started(self, now):
+        self.last = now
+
+    def due(self, now, automatic, observing):
+        interval = 60 if automatic and not observing else 5
+        return self.last is None or now - self.last >= interval
 
 
 def parse_interrupts(text):
@@ -103,6 +202,7 @@ def parse_xset(text):
 
 def snapshot(sys_root=Path("/sys"), proc_root=Path("/proc"), run=query):
     result = {"capture_started": clocks()}
+    result['power_supply'] = power_supplies(sys_root)
     result["mem_sleep"] = read_value(sys_root / "power/mem_sleep")
     result["gpio_wakeup"] = read_value(sys_root / "devices/platform/gpio-keys/power/wakeup")
     result["pm_wakeup_irq"] = read_value(sys_root / "power/pm_wakeup_irq")
@@ -158,6 +258,8 @@ class Recorder:
         self.recent = deque(maxlen=80)
         self.context = deque()
         self.context_bytes = 0
+        self.power_history = deque()
+        self.power_history_bytes = 0
         self.incident = None
         self.incident_path = None
         self.incident_bytes = 0
@@ -206,6 +308,12 @@ class Recorder:
         if self.on_finalized is not None:
             self.on_finalized()
 
+    def finish_due(self):
+        if self.incident is not None and elapsed_clock() >= self.incident_until:
+            self._finish_incident()
+            return True
+        return False
+
     def _open_auto(self):
         fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
         os.fchmod(fd, 0o600)
@@ -238,6 +346,11 @@ class Recorder:
         self.context_bytes += size
         while self.context_bytes > 512 * 1024:
             self.context_bytes -= len(self.context.popleft().encode('utf-8'))
+        if kind == 'power_interval':
+            self.power_history.append(line)
+            self.power_history_bytes += size
+            while len(self.power_history) > 288 or self.power_history_bytes > POWER_HISTORY_BYTES:
+                self.power_history_bytes -= len(self.power_history.popleft().encode('utf-8'))
         if self.incident is not None:
             if elapsed_clock() >= self.incident_until or self.incident_bytes + size > 1024 * 1024:
                 self._finish_incident()
@@ -247,7 +360,7 @@ class Recorder:
                 self.incident_bytes += size
         if self.automatic and kind in ('start', 'stop', 'prepare_for_sleep', 'lid_notification',
                                        'first_input', 'display_change', 'input_unavailable', 'sampling_gap',
-                                       'observation_marker', 'shortcut_unavailable'):
+                                       'observation_marker', 'shortcut_unavailable', 'power_interval'):
             self.recent.append(row)
             self._summary()
 
@@ -260,7 +373,11 @@ class Recorder:
             fd, name = tempfile.mkstemp(prefix='incident-' + stamp, suffix='.jsonl', dir=self.path.parent)
             self.incident_path = Path(name)
             self.incident = os.fdopen(fd, 'w', encoding='utf-8')
-            context = ''.join(self.context)
+            current = set(self.context)
+            # Keep older power intervals even after ordinary context rotates
+            # out; avoid duplicating intervals still present in that context.
+            context = ''.join(line for line in self.power_history if line not in current)
+            context += ''.join(self.context)
             self.incident.write(context)
             self.incident.flush()
             self.incident_bytes = len(context.encode('utf-8'))
@@ -327,6 +444,8 @@ def run_monitor(args):
             self.requested = None
             self.activity = ActivityGate()
             self.screen = None
+            self.power_intervals = PowerIntervals()
+            self.cadence = SnapshotCadence()
             self.source_stamp = Path(__file__).stat().st_mtime_ns
             self.input_buffer = bytearray()
             self.input_ready = False
@@ -453,7 +572,16 @@ def run_monitor(args):
                 self.note("stop", reason="duration")
                 app.quit()
                 return
-            self.take_snapshot("periodic")
+            # Finalize at 30 seconds even when the next routine sample is a
+            # minute away. The five-second timer also checks stop/marker files.
+            try:
+                recorder.finish_due()
+            except (OSError, RuntimeError) as error:
+                self.note('incident_finalize_failed', error=type(error).__name__)
+                app.quit()
+                return
+            if self.cadence.due(now, automatic, recorder.incident is not None):
+                self.take_snapshot("periodic")
 
         def start_input(self):
             self.input_process = QProcess(self)
@@ -537,6 +665,7 @@ def run_monitor(args):
                 self.requested = reason
                 return
             self.requested = None
+            self.cadence.started(time.monotonic())
             self.buffer.clear()
             self.timed_out = False
             process = QProcess(self)
@@ -575,6 +704,9 @@ def run_monitor(args):
                 try:
                     value = json.loads(self.buffer)
                     self.note("snapshot", reason=reason, state=value)
+                    interval = self.power_intervals.observe(value, force=reason == 'observation_marker')
+                    if interval is not None:
+                        self.note('power_interval', **interval)
                     screen = screen_values(value)
                     if screen != self.screen:
                         self.screen = screen
@@ -619,7 +751,10 @@ def run_monitor(args):
     import signal
     signal.signal(signal.SIGINT, lambda *_: app.quit())
     pulse = QTimer()
-    pulse.start(250)
+    # Automatic mode already has a five-second control timer. Avoid four
+    # otherwise idle wakeups per second solely to service terminal SIGINT.
+    if not automatic:
+        pulse.start(250)
     pulse.timeout.connect(lambda: None)
     try:
         return app.exec_()

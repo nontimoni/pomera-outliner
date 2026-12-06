@@ -202,7 +202,15 @@ worker.write_text('import sys,time,json\n'
     ' time.sleep(0.3)\n'
     ' print(json.dumps({"marker":True}),flush=True)\n'
     ' time.sleep(20)\n'
-    'else:\n print(json.dumps({"x11":{"monitor":"Off"},"backlight":{}}))\n')
+    'else:\n'
+    ' from pathlib import Path\n'
+    ' path = Path(__file__).with_name("counter")\n'
+    ' count = int(path.read_text()) if path.exists() else 0\n'
+    ' path.write_text(str(count + 1))\n'
+    ' clock = {"monotonic":100+300*count,"boottime":100+18300*count}\n'
+    ' print(json.dumps({"capture_started":clock,"capture_finished":clock,\n'
+    ' "power_supply":{"BATTERY":{"type":"Battery","capacity":"100"}},\n'
+    ' "x11":{"monitor":"Off"},"backlight":{}}))\n')
 original = wake.Recorder
 class Recorder(original):
     def __init__(self, *args, **kwargs):
@@ -224,6 +232,10 @@ with patch.object(wake, '__file__', str(worker)), patch.object(wake, 'Recorder',
             incident = [json.loads(line) for line in files[0].read_text().splitlines()]
             self.assertIn('snapshot', [r['event'] for r in incident])
             self.assertIn('observation_marker', [r['event'] for r in incident])
+            power = [r for r in incident if r['event'] == 'power_interval']
+            self.assertTrue(power)
+            self.assertEqual(power[0]['awake_seconds'], 300)
+            self.assertEqual(power[0]['suspended_seconds'], 18000)
 
 
 if __name__ == '__main__':

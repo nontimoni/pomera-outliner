@@ -976,6 +976,7 @@ class MainWindow(QMainWindow):
             marker_action = linux_menu.addAction('復帰の症状を記録（Ctrl＋Alt＋M）', self.mark_wake_problem)
             marker_action.setEnabled(supported())
             linux_menu.addAction('復帰の診断記録を開く', self.open_wake_records)
+            linux_menu.addAction('診断ログの共有設定', self.configure_wake_sharing)
         linux_menu.addSeparator()
         linux_menu.addAction("起動時の黒画面を設定", lambda: self.configure_quiet_boot("enable"))
         linux_menu.addAction("起動時の黒画面を解除", lambda: self.configure_quiet_boot("disable"))
@@ -1027,6 +1028,10 @@ class MainWindow(QMainWindow):
     def start_wake_recording(self):
         from .wake_service import ensure_running
         ensure_running()
+
+    def configure_wake_sharing(self):
+        from .wake_sharing import SharingDialog
+        SharingDialog(self).exec_()
 
     def set_wake_recording(self, checked):
         from .wake_service import set_enabled, enabled, SetupError

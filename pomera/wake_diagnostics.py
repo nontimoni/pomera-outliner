@@ -162,6 +162,7 @@ class Recorder:
         self.incident_path = None
         self.incident_bytes = 0
         self.incident_until = 0
+        self.on_finalized = None
         if automatic:
             self.path = directory / 'auto.jsonl'
             self._open_auto()
@@ -170,6 +171,40 @@ class Recorder:
             self.path = Path(name)
             self.stream = os.fdopen(fd, "w", encoding="utf-8")
             self.size = 0
+        self.queue_closed()
+
+    def queue_closed(self):
+        # On process restart, the previous active bundle is closed as well.
+        # Never queue the file currently receiving its 30-second post-context.
+        if not (self.path.parent / 'sharing.json').exists():
+            return
+        if __package__:
+            from . import wake_upload as sharing
+        else:
+            import wake_upload as sharing
+        error = None
+        for path in self.path.parent.glob('incident-*.jsonl'):
+            if self.incident is not None and path == self.incident_path:
+                continue
+            try:
+                sharing.enqueue(path)
+            except (OSError, sharing.SharingError) as exc:
+                error = str(exc) if isinstance(exc, sharing.SharingError) else 'local_io_error'
+        try:
+            sharing.write_json(self.path.parent / 'sharing-queue-status.json', {'error': error})
+        except (OSError, sharing.SharingError):
+            pass
+
+    def _finish_incident(self):
+        if self.incident is None:
+            return
+        self.incident.flush()
+        os.fsync(self.incident.fileno())
+        self.incident.close()
+        self.incident = None
+        self.queue_closed()
+        if self.on_finalized is not None:
+            self.on_finalized()
 
     def _open_auto(self):
         fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
@@ -205,8 +240,7 @@ class Recorder:
             self.context_bytes -= len(self.context.popleft().encode('utf-8'))
         if self.incident is not None:
             if elapsed_clock() >= self.incident_until or self.incident_bytes + size > 1024 * 1024:
-                self.incident.close()
-                self.incident = None
+                self._finish_incident()
             else:
                 self.incident.write(line)
                 self.incident.flush()
@@ -220,8 +254,7 @@ class Recorder:
     def mark(self, requested_at=None):
         now = elapsed_clock()
         if self.incident is not None and now >= self.incident_until:
-            self.incident.close()
-            self.incident = None
+            self._finish_incident()
         if self.incident is None:
             stamp = datetime.now().strftime('%Y%m%d-%H%M%S-')
             fd, name = tempfile.mkstemp(prefix='incident-' + stamp, suffix='.jsonl', dir=self.path.parent)
@@ -234,7 +267,14 @@ class Recorder:
             files = sorted((p for p in self.path.parent.glob('incident-*.jsonl')
                             if p.is_file() and not p.is_symlink()), key=lambda p: p.stat().st_mtime_ns)
             for old in files[:-10]:
-                old.unlink()
+                if __package__:
+                    from .wake_upload import is_preserved
+                else:
+                    from wake_upload import is_preserved
+                # A queue-full or disk failure must not let normal retention
+                # delete the only copy of an unsent observation.
+                if not (self.path.parent / 'sharing.json').exists() or is_preserved(old):
+                    old.unlink()
         self.incident_until = now + 30
         self.write('observation_marker', incident=self.incident_path.name, requested_at=requested_at)
         return self.incident_path
@@ -258,8 +298,7 @@ class Recorder:
 
     def close(self):
         if self.incident is not None:
-            self.incident.close()
-            self.incident = None
+            self._finish_incident()
         self.stream.close()
 
 
@@ -293,6 +332,13 @@ def run_monitor(args):
             self.input_ready = False
             self.input_process = None
             self.last_marker = -10.0
+            self.upload_process = None
+            self.last_upload = -60.0
+            self.upload_deadline = QTimer(self)
+            self.upload_deadline.setSingleShot(True)
+            self.upload_deadline.setInterval(45000)
+            self.upload_deadline.timeout.connect(self.upload_timeout)
+            recorder.on_finalized = self.start_upload if automatic else None
             self.timer = QTimer(self)
             self.timer.setInterval(5000)
             self.timer.timeout.connect(self.tick)
@@ -314,6 +360,38 @@ def run_monitor(args):
             self.take_snapshot("start")
             if automatic:
                 self.start_input()
+                self.start_upload()
+
+        def start_upload(self):
+            if self.stopped or self.upload_process is not None:
+                return
+            self.last_upload = time.monotonic()
+            recorder.queue_closed()
+            if not (recorder.path.parent / 'sharing.json').exists():
+                return
+            process = QProcess(self)
+            process.setStandardOutputFile(os.devnull)
+            process.setStandardErrorFile(os.devnull)
+            process.finished.connect(self.upload_finished)
+            process.errorOccurred.connect(self.upload_error)
+            self.upload_process = process
+            process.start(sys.executable, [str(Path(__file__).with_name('wake_upload.py').resolve()),
+                                           '--directory', str(recorder.path.parent)])
+            self.upload_deadline.start()
+
+        def upload_timeout(self):
+            if self.upload_process is not None:
+                self.upload_process.kill()
+
+        def upload_error(self, error):
+            if error == QProcess.FailedToStart:
+                self.upload_finished()
+
+        def upload_finished(self, *_):
+            self.upload_deadline.stop()
+            if self.upload_process is not None:
+                self.upload_process.deleteLater()
+                self.upload_process = None
 
         def note(self, kind, **data):
             if self.stopped:
@@ -365,6 +443,8 @@ def run_monitor(args):
                     except (OSError, ValueError, TypeError, AttributeError):
                         self.note('marker_request_invalid')
             now = time.monotonic()
+            if automatic and now - self.last_upload >= 60:
+                self.start_upload()
             elapsed = now - self.last_tick
             self.last_tick = now
             if elapsed > 10:
@@ -516,6 +596,11 @@ def run_monitor(args):
             self.deadline.stop()
             self.note("stop", reason="exit")
             self.stopped = True
+            recorder.on_finalized = None
+            self.upload_deadline.stop()
+            if self.upload_process is not None:
+                self.upload_process.kill()
+                self.upload_process.waitForFinished(200)
             if self.input_process is not None:
                 self.input_process.kill()
                 self.input_process.waitForFinished(200)

@@ -21,6 +21,7 @@ class FakeControl(QObject):
     failed = pyqtSignal(str)
     restoreFailed = pyqtSignal(str)
     resumed = pyqtSignal()
+    recovered = pyqtSignal()
     lidOpened = pyqtSignal()
     changed = pyqtSignal(int)
 
@@ -180,6 +181,18 @@ class SystemControlsGuiTests(unittest.TestCase):
         self.assertFalse(self.window.linux_terminal_action.isVisible())
         self.assertFalse(self.window.linux_desktop_action.isVisible())
         self.assertTrue(all(not a.isEnabled() for a in self.window.brightness_actions))
+
+    def test_keyboard_control_failure_is_nonmodal_and_clears_on_recovery(self):
+        before = self.window.outline.to_dict()
+        self.desktop.failed.emit('temporary X11 keyboard failure')
+        self.warning.assert_not_called()
+        self.assertIn('Linuxキー制御を確認', self.window.status.text())
+        self.assertEqual(self.window.status.toolTip(), 'temporary X11 keyboard failure')
+        self.assertIsNone(QApplication.activeModalWidget())
+        self.assertEqual(self.window.outline.to_dict(), before)
+        self.desktop.recovered.emit()
+        self.assertNotIn('Linuxキー制御を確認', self.window.status.text())
+        self.assertIsNone(self.window._desktop_error)
 
 
 if __name__ == "__main__":

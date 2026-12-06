@@ -28,10 +28,14 @@ class FakeSuspendMonitor(QObject):
 class NativeHandle:
     def __init__(self, succeeds=True, above=False):
         self.grabs = []
+        self.exposed = True
         self.succeeds = succeeds
         self.bits = Qt.Window | (Qt.WindowStaysOnTopHint if above else Qt.Widget)
         self.flag_changes = []
         self.raised = 0
+
+    def isExposed(self):
+        return self.exposed
 
     def flags(self):
         return self.bits
@@ -164,10 +168,21 @@ class LinuxDesktopTests(unittest.TestCase):
         self.handle.succeeds = False
         self.guard.refresh()
         self.guard.refresh()
+        self.assertEqual(errors, [])
+        self.assertEqual(self.handle.grabs, [True])
+        for _ in self.guard.RETRY_DELAYS:
+            self.guard.retry_timer.stop()
+            self.guard.refresh()
         self.assertEqual(len(errors), 1)
+        self.assertFalse(self.guard.retry_timer.isActive())
+        self.guard.refresh()
+        self.assertEqual(len(errors), 1)
+        recovered = []
+        self.guard.recovered.connect(lambda: recovered.append(True))
         self.handle.succeeds = True
         self.guard.refresh()
         self.assertIs(self.guard._held, self.handle)
+        self.assertEqual(recovered, [True])
 
     def test_ime_text_and_shortcuts_are_never_consumed_or_rewritten(self):
         editor = QLineEdit(self.window)
@@ -287,6 +302,63 @@ class LinuxDesktopTests(unittest.TestCase):
                     guard.set_active(True)
                     guard.close()
                     get_handle.assert_not_called()
+
+    def test_dialog_not_exposed_waits_then_retries_without_warning(self):
+        self.guard.refresh()
+        dialog = QDialog(self.window)
+        dialog_handle = NativeHandle()
+        dialog_handle.exposed = False
+        self.modal.return_value = dialog
+        self.handles.side_effect = lambda w: dialog_handle if w is dialog else self.handle
+        errors = []
+        self.guard.failed.connect(errors.append)
+        self.guard.refresh()
+        self.assertEqual(dialog_handle.grabs, [])
+        self.assertIsNone(self.guard._held)
+        self.assertTrue(self.guard.retry_timer.isActive())
+        dialog_handle.exposed = True
+        QTest.qWait(180)
+        self.assertIs(self.guard._held, dialog_handle)
+        self.assertEqual(dialog_handle.grabs, [True])
+        self.assertFalse(self.guard.retry_timer.isActive())
+        self.assertEqual(errors, [])
+
+    def test_temporary_grab_failure_recovers_on_timer(self):
+        self.handle.succeeds = False
+        errors = []
+        self.guard.failed.connect(errors.append)
+        self.guard.refresh()
+        self.handle.succeeds = True
+        QTest.qWait(180)
+        self.assertIs(self.guard._held, self.handle)
+        self.assertEqual(self.handle.grabs, [True, True])
+        self.assertEqual(errors, [])
+
+    def test_pending_retry_is_canceled_for_handoff_sleep_and_close(self):
+        self.handle.succeeds = False
+        self.guard.refresh()
+        self.assertTrue(self.guard.retry_timer.isActive())
+        self.guard.release()
+        self.assertFalse(self.guard.retry_timer.isActive())
+        self.guard.set_active(True)
+        self.assertTrue(self.guard.retry_timer.isActive())
+        self.monitor.sleepingChanged.emit(True)
+        self.assertFalse(self.guard.retry_timer.isActive())
+        self.monitor.sleepingChanged.emit(False)
+        self.guard._awaiting_input = False
+        self.guard.refresh()
+        self.assertTrue(self.guard.retry_timer.isActive())
+        self.guard.close()
+        self.assertFalse(self.guard.retry_timer.isActive())
+
+    def test_popup_cancels_retry_without_ungrabbing_qt(self):
+        self.handle.succeeds = False
+        self.guard.refresh()
+        self.assertTrue(self.guard.retry_timer.isActive())
+        self.popup.return_value = QMenu(self.window)
+        self.guard.refresh()
+        self.assertFalse(self.guard.retry_timer.isActive())
+        self.assertEqual(self.handle.grabs, [True])
 
 
 if __name__ == "__main__":

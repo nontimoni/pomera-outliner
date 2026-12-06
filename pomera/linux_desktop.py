@@ -18,6 +18,8 @@ from PyQt5.QtWidgets import QApplication, QWidget
 
 class LinuxDesktopController(QObject):
     failed = pyqtSignal(str)
+    recovered = pyqtSignal()
+    RETRY_DELAYS = (100, 300, 700)
     resumed = pyqtSignal()
     lidOpened = pyqtSignal()
 
@@ -43,6 +45,11 @@ class LinuxDesktopController(QObject):
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.refresh)
+        self.retry_timer = QTimer(self)
+        self.retry_timer.setSingleShot(True)
+        self.retry_timer.timeout.connect(self.refresh)
+        self._retry_target = None
+        self._retry_count = 0
         if self.supported:
             from .power import SuspendMonitor
             self.sleep_monitor = (sleep_monitor if sleep_monitor is not None
@@ -65,6 +72,11 @@ class LinuxDesktopController(QObject):
     def _queue_refresh(self):
         if self.supported and not self._closed:
             self.timer.start(0)
+
+    def _clear_retry(self):
+        self.retry_timer.stop()
+        self._retry_target = None
+        self._retry_count = 0
 
     def _handle_for(self, widget):
         return widget.window().windowHandle()
@@ -113,6 +125,7 @@ class LinuxDesktopController(QObject):
         if (not self.sleep_monitor.available or self._sleeping or self._awaiting_input
                 or not self._enabled or self._suspended or not visible or not owns_active
                 or self.application.applicationState() != Qt.ApplicationActive):
+            self._clear_retry()
             self._drop_grab()
             self._restore_above()
             return
@@ -123,26 +136,42 @@ class LinuxDesktopController(QObject):
             # QMenu/QComboBox have already replaced the native grab. Ungrabbing
             # here would release *their* grab on the same X connection. Forget
             # ours and let Qt restore normal delivery when the popup closes.
+            self._clear_retry()
             self._held = None
             return
         target = modal if self._owns(modal) else active
         handle = self._handle_for(target)
         if handle is None or handle is self._held:
             return
+        if handle is not self._retry_target:
+            self._clear_retry()
+            self._retry_target = handle
+        elif self.retry_timer.isActive():
+            # Show/focus notifications can arrive in a burst. Honor the
+            # backoff instead of retrying each event before X11 maps a dialog.
+            return
         try:
-            acquired = handle.setKeyboardGrabEnabled(True)
+            acquired = handle.isExposed() and handle.setKeyboardGrabEnabled(True)
         except RuntimeError:
             acquired = False
         if acquired:
             # Replacing an active grab on our own X connection is atomic.
             self._held = handle
+            self._clear_retry()
+            was_reported = self._reported_failure
             self._reported_failure = False
+            if was_reported:
+                self.recovered.emit()
         else:
             self._drop_grab()
-            if not self._reported_failure:
+            if self._retry_count < len(self.RETRY_DELAYS):
+                delay = self.RETRY_DELAYS[self._retry_count]
+                self._retry_count += 1
+                self.retry_timer.start(delay)
+            elif not self._reported_failure:
                 self._reported_failure = True
-                self.failed.emit("Linux側のショートカットを一時停止できませんでした。"
-                                 "本文の編集は続けられます。")
+                self.failed.emit("Linux側のキー制御を取得できませんでした。"
+                                 "Alt＋TabなどはLinux側に渡る場合があります。本文の編集は続けられます。")
 
     def _system_sleep_changed(self, sleeping):
         if self._closed:
@@ -153,6 +182,7 @@ class LinuxDesktopController(QObject):
         # stale activeWindow state must not grab keys away from a lock screen.
         self._awaiting_input = True
         self.timer.stop()
+        self._clear_retry()
         self._drop_grab()
         self._restore_above()
         # Qt popups own their own grabs. Close only our popups so those grabs
@@ -181,6 +211,7 @@ class LinuxDesktopController(QObject):
         """Allow an explicit terminal/desktop handoff until we return to it."""
         self._suspended = True
         self._left_after_release = False
+        self._clear_retry()
         self._drop_grab()
         self._restore_above()
 
@@ -195,6 +226,7 @@ class LinuxDesktopController(QObject):
             self._awaiting_input = False
             self._queue_refresh()
         if kind == QEvent.ApplicationDeactivate:
+            self._clear_retry()
             self._drop_grab()
             self._restore_above()
             if self._suspended:
@@ -226,6 +258,7 @@ class LinuxDesktopController(QObject):
             return
         self._closed = True
         self.timer.stop()
+        self._clear_retry()
         self._drop_grab()
         self._restore_above()
         if self.sleep_monitor is not None:

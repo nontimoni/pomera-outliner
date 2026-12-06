@@ -6,13 +6,14 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from PyQt5.QtCore import QEvent, Qt
+from PyQt5.QtCore import QEvent, Qt, QSettings
 from PyQt5.QtGui import QInputMethodEvent, QKeyEvent
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QDialog
 from pomera.app import MainWindow
 from pomera.model import Outline
 from pomera.storage import AtomicStore
+from pomera.session import WorkspaceSession
 
 
 class RecentTabTests(unittest.TestCase):
@@ -272,12 +273,101 @@ class RecentTabTests(unittest.TestCase):
         self.assertEqual(w.store.path.name, 'A.json')
         self.key()
         self.assertEqual(w.store.path, target)
+        self.restart()
+        self.key()
+        self.assertEqual(self.window.store.path.name, 'A.json')
 
     def test_no_previous_tab_is_a_noop(self):
         before = self.window.outline.to_dict()
         self.key()
         self.assertEqual(self.window._active_index, 0)
         self.assertEqual(self.window.outline.to_dict(), before)
+
+    def restart(self, *, clear_history=False, history=None):
+        self.window.close()
+        self.window.deleteLater()
+        self.app.sendPostedEvents(None, QEvent.DeferredDelete)
+        settings = QSettings(str(self.directory / 'pomera-settings.ini'), QSettings.IniFormat)
+        if clear_history:
+            settings.remove('tabs/recent_paths')
+        elif history is not None:
+            settings.setValue('tabs/recent_paths', history)
+        settings.sync()
+        workspace = WorkspaceSession.restore(self.directory)
+        index = workspace.active_index
+        session = workspace.sessions[index]
+        self.window = MainWindow(workspace.outlines[index], session.store,
+                                 session=session, workspace=workspace)
+        self.window.show();self.window.activateWindow();self.app.processEvents()
+
+    def test_restored_tabs_without_saved_history_are_all_reachable(self):
+        self.open_three()
+        self.window.tabs.setCurrentIndex(0)
+        self.restart(clear_history=True)
+        w = self.window
+        before = [tab.outline.to_dict() for tab in w._tab_states]
+        self.hold_alt()
+        for expected in (2, 1, 0):
+            self.held_tab()
+            self.assertEqual(w._active_index, expected)
+        self.release_alt()
+        self.assertEqual([tab.outline.to_dict() for tab in w._tab_states], before)
+
+    def test_new_tab_after_restart_does_not_exclude_the_restored_tabs(self):
+        self.open_three()
+        self.restart(clear_history=True)
+        self.window.new_document()
+        self.assertEqual(self.window._active_index, 3)
+        self.hold_alt()
+        for expected in (2, 1, 0, 3):
+            self.held_tab()
+            self.assertEqual(self.window._active_index, expected)
+        self.release_alt()
+
+    def test_recent_order_survives_restart_and_only_final_selection_is_saved(self):
+        self.open_three()
+        for index in (0, 2, 1):
+            self.window.tabs.setCurrentIndex(index)
+        self.restart()
+        self.key()
+        self.assertEqual(self.window._active_index, 2)
+        self.key()
+        self.assertEqual(self.window._active_index, 1)
+        before = self.window.settings.value('tabs/recent_paths')
+        self.hold_alt();self.held_tab();self.held_tab()
+        self.assertEqual(self.window._active_index, 0)
+        self.assertEqual(self.window.settings.value('tabs/recent_paths'), before)
+        self.release_alt()
+        self.restart()
+        self.key()
+        self.assertEqual(self.window._active_index, 1)
+
+    def test_partial_duplicate_or_stale_saved_history_is_completed(self):
+        self.open_three()
+        self.restart(history=[str(self.directory / 'missing.json'),
+                              str(self.directory / 'A.json'), str(self.directory / 'A.json')])
+        self.assertEqual([tab.store.path.name for tab in self.window._recent_tabs],
+                         ['C.json', 'A.json', 'B.json'])
+        self.assertTrue(self.window.switch_recent_tab())
+        self.assertEqual(self.window._active_index, 0)
+
+    def test_native_alt_tab_reaches_restored_lazy_tabs(self):
+        import struct
+        from pomera.native_tab import NativeTabFilter, TabKeymap
+        self.open_three()
+        self.restart(clear_history=True)
+        w = self.window
+        native = NativeTabFilter(w.recent_tab_controller, TabKeymap(23, frozenset((64,)), 8, 18))
+        w.recent_tab_controller.native = native
+        def key(kind, code, stamp):
+            return native.handle_packet(struct.pack('=BBHIIIIhhhhHBB', kind, code, 0,
+                stamp, 0, int(w.winId()), 0, 0, 0, 0, 0, 8, 1, 0))
+        for stamp, expected in ((100, 1), (200, 0), (300, 2)):
+            self.assertTrue(key(2, 23, stamp))
+            self.assertTrue(key(3, 23, stamp + 1))
+            self.assertEqual(w._active_index, expected)
+        self.assertFalse(key(3, 64, 400))
+        self.assertIsNone(w.recent_tab_controller.order)
 
 
 if __name__ == '__main__':

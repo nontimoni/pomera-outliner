@@ -206,4 +206,26 @@ class BookmarkGuiTests(unittest.TestCase):
         QTest.keyClick(dialog.tree,Qt.Key_Tab,Qt.AltModifier)
         self.assertEqual(self.w._active_index,before)
 
+    def test_ctrl_alt_b_opens_list_without_toggling_bookmark_or_editing_text(self):
+        before = self.w.outline.to_dict()
+        with patch('pomera.bookmark_ui.BookmarkDialog.exec_', return_value=0) as show:
+            QTest.keyClick(self.w.view.title_edit, Qt.Key_B, Qt.ControlModifier | Qt.AltModifier)
+            self.app.processEvents()
+            show.assert_called_once()
+        self.assertEqual(self.w.outline.to_dict(), before)
+        self.assertFalse(self.w.view.bookmark_ids)
+        QTest.keyClick(self.w.view.title_edit, Qt.Key_B, Qt.AltModifier)
+        self.app.processEvents()
+        self.assertIn(self.first, self.w.view.bookmark_ids)
+
+    def test_linux_control_warning_does_not_interrupt_bookmark_dialog(self):
+        self.w.bookmarks.toggle()
+        dialog = self.show_dialog()
+        with patch('pomera.app.QMessageBox.warning') as warning:
+            self.w._desktop_failed('test keyboard control error')
+            warning.assert_not_called()
+        self.assertIs(QApplication.activeModalWidget(), dialog)
+        self.assertTrue(dialog.isVisible())
+        self.w._desktop_recovered()
+
 if __name__=='__main__':unittest.main()

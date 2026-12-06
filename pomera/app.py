@@ -691,6 +691,7 @@ class MainWindow(QMainWindow):
         from .bookmark_ui import BookmarkController
         self.bookmarks = BookmarkController(self)
         self._resume_focus_pending = False
+        self._desktop_error = None
         self.relaunch_request = None
         self.prepare_relaunch = None
         self.settings = QSettings(str(self.session.directory / "pomera-settings.ini"), QSettings.IniFormat)
@@ -833,7 +834,7 @@ class MainWindow(QMainWindow):
             self._tab_states.append(state)
             self.tabs.addTab(self.document_name(state.store, state.session))
             self._add_tab_close_button(index)
-        self._remember_recent_tab(self._tab_states[self._active_index])
+        self._restore_recent_tabs()
         self.tabs.setCurrentIndex(self._active_index)
         self.tabs.currentChanged.connect(self._activate_tab)
         self.tabs.tabCloseRequested.connect(self.close_tab)
@@ -908,7 +909,7 @@ class MainWindow(QMainWindow):
         self.bookmark_action.setShortcut(QKeySequence('Alt+B'))
         self.bookmark_action.setAutoRepeat(False)
         bookmark_list = edit_menu.addAction('ブックマーク一覧（全ファイル）', self.bookmarks.show)
-        bookmark_list.setShortcut(QKeySequence('Alt+Shift+B'))
+        bookmark_list.setShortcut(QKeySequence('Ctrl+Alt+B'))
         bookmark_list.setAutoRepeat(False)
         edit_menu.addSeparator()
         view_menu = self.menuBar().addMenu("表示(&V)")
@@ -1058,6 +1059,7 @@ class MainWindow(QMainWindow):
         from .linux_desktop import LinuxDesktopController
         self.desktop_controller = LinuxDesktopController(self)
         self.desktop_controller.failed.connect(self._desktop_failed)
+        self.desktop_controller.recovered.connect(self._desktop_recovered)
         self.desktop_controller.resumed.connect(self._resume_after_system_sleep)
         self.desktop_controller.lidOpened.connect(self.brightness_controller.restore_after_wake)
         from .pointer import PointerVisibilityController
@@ -1148,7 +1150,15 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "画面の明るさを変更できません", message)
 
     def _desktop_failed(self, message):
-        QMessageBox.warning(self, "Linux画面の制御を確認してください", message)
+        # A warning dialog changes native focus again and can itself trigger
+        # another grab failure. Keep the editor/dialog usable during recovery.
+        self._desktop_error = message
+        logging.getLogger(__name__).warning("Linux keyboard control failed: %s", message)
+        self.update_status()
+
+    def _desktop_recovered(self):
+        self._desktop_error = None
+        self.update_status()
 
     def _prepare_linux_escape(self):
         if not sys.platform.startswith("linux"):
@@ -1870,7 +1880,7 @@ class MainWindow(QMainWindow):
         # Typing normally leaves these labels unchanged. Reapplying the style
         # on every key repolishes widgets even though the footer is hidden.
         status_key = (self._active_index, name, str(self.store.path), self.dirty,
-                      str(self.last_error), self.notice, count, self.is_canvas(), self.theme)
+                      str(self.last_error), self.notice, count, self.is_canvas(), self.theme, self._desktop_error)
         if getattr(self, "_status_key", None) == status_key:
             return
         self._status_key = status_key
@@ -1880,8 +1890,9 @@ class MainWindow(QMainWindow):
         shown_name = name if len(name) <= 32 else name[:29] + "…"
         headline = self.notice if self.notice and not self.last_error and not self.dirty else state
         kind = "ThinkDraw" if self.is_canvas() else ""
-        self.status.setText(f"{headline}    ·    {shown_name}    ·    {count:,} 項目" + ("    ·    " + kind if kind else ""))
-        self.status.setToolTip(str(self.last_error or self.store.path))
+        warning = "    ·    Linuxキー制御を確認" if self._desktop_error else ""
+        self.status.setText(f"{headline}    ·    {shown_name}    ·    {count:,} 項目" + ("    ·    " + kind if kind else "") + warning)
+        self.status.setToolTip(str(self.last_error or self._desktop_error or self.store.path))
         self.status.setStyleSheet("font-size: 11px; color: " + (self.colors["error"] if self.last_error else self.colors["muted"]) + ";")
         self.setWindowTitle(("● " if self.dirty else "") + name + " — Pomera Outliner")
 
@@ -1919,6 +1930,17 @@ class MainWindow(QMainWindow):
         for key in ("outline", "store", "session", "view", "dirty", "last_error", "notice", "font_size", "writing_mode"):
             setattr(state, key, getattr(self, key))
 
+    def _restore_recent_tabs(self):
+        paths = self.settings.value('tabs/recent_paths', [])
+        if isinstance(paths, str):
+            paths = [paths]
+        if not isinstance(paths, (list, tuple)):
+            paths = []
+        by_path = {str(tab.store.path.resolve()): tab for tab in self._tab_states}
+        self._recent_tabs = [by_path[path] for path in paths
+                             if isinstance(path, str) and path in by_path]
+        self._remember_recent_tab(self._tab_states[self._active_index])
+
     def _remember_recent_tab(self, state):
         controller = getattr(self, 'recent_tab_controller', None)
         if controller is not None:
@@ -1928,8 +1950,16 @@ class MainWindow(QMainWindow):
         # Track tab objects, not numeric positions or filenames: closing a tab
         # shifts indices, and named saves can change the document in that tab.
         live = {id(tab) for tab in self._tab_states}
-        self._recent_tabs = [state] + [tab for tab in self._recent_tabs
-                                      if tab is not state and id(tab) in live]
+        # Include every restored tab even when upgrading from a version that
+        # saved no history. Unrecorded tabs follow newest-opened-first order.
+        recent, seen = [], set()
+        for tab in [state, *self._recent_tabs, *reversed(self._tab_states)]:
+            if id(tab) in live and id(tab) not in seen:
+                recent.append(tab)
+                seen.add(id(tab))
+        self._recent_tabs = recent
+        self.settings.setValue('tabs/recent_paths',
+                               [str(tab.store.path.resolve()) for tab in recent])
 
     def switch_recent_tab(self):
         for recent in self._recent_tabs:
@@ -2247,6 +2277,8 @@ class MainWindow(QMainWindow):
                     QMessageBox.critical(self, "保存できません", "編集中のタブを保持しています。\n\n" + str(error))
                     event.ignore()
                     return
+        self.recent_tab_controller.finish()
+        self._remember_recent_tab(self._tab_states[self._active_index])
         if self.relaunch_request is not None:
             try:
                 self.workspace.active_index = self._active_index
@@ -2273,6 +2305,7 @@ class MainWindow(QMainWindow):
         self.pointer_controller.close()
         self.tab_peek.close()
         self.recent_tab_controller.close()
+        self.settings.sync()
         self.workspace.close()
         self.battery_refresh_timer.stop()
         self.command_menu.close()
@@ -2334,4 +2367,4 @@ class MainWindow(QMainWindow):
                          "Tab単独：原稿の最上位へ／元の階層へ戻す\n"
                          "Shift+←→：文字選択（Shift+↑↓は画面送り）\n"
                          "Alt+←→：画面全体の左右移動\n\n")
-        QMessageBox.information(self, "キーボードで使う", vertical_keys + f"Enter：子項目を追加・カーソル以降を子へ移す\n文頭でBackspace：直前の項目の末尾へ結合する\nTab：原稿の最上位へ／元の親・位置へ戻す\n最初から最上位の項目：直前の表示項目の子にする\nShift+Tab：一段上の階層へ戻す\n{root_move}：最上位の階層へ移す\n{move}+↑↓：子孫ごと上下へ移動\n{cmd}+↑↓：編集対象を変えず画面全体を上下スクロール\nF6：選択項目の折りたたみ／展開\n{zoom}+. / ,：ズーム / 親へ戻る\nShift+Enter／編集 → ノートを編集（Escで本文へ）\n{cmd}+Enter：完了の切り替え\n{cmd}+Shift+Backspace：枝を削除\n{cmd}+Z / Shift+Z：元に戻す / やり直す\n{cmd}+S：保存（Newは名前を指定、以後は上書き）\n{cmd}+Shift+S：名前をつけて保存 → 空の原稿\nF5 / {cmd}+Shift+W：文章の折り返しを切り替え\n{cmd}+O：原稿をタブで開く\n{cmd}+N：新しいタブ　{cmd}+W：タブを閉じる\nF3：原稿タブの表示／非表示　表示中は←→で切替、Enterで決定（Escでも閉じる）\nAlt+Tab：最近使った順へ（Altを押したままTabで次、Altを離して確定）\nCtrl+Tab / Ctrl+Shift+Tab：順番にタブ切替\nF4：縦書き／横書き切替　 F11：全画面\nメニューキー／Shift+F10：操作メニュー（矢印・Enter、Escで閉じる）\n\n丸い点：ズーム　三角：折りたたみ\n折り返しオン：横書きは右端、縦書きは下端で次の行・列へ。\n折り返しオフ：長い行はスクロールして読めます。\n\n日本語の変換中は、変換操作を優先します。")
+        QMessageBox.information(self, "キーボードで使う", vertical_keys + f"Enter：子項目を追加・カーソル以降を子へ移す\n文頭でBackspace：直前の項目の末尾へ結合する\nTab：原稿の最上位へ／元の親・位置へ戻す\n最初から最上位の項目：直前の表示項目の子にする\nShift+Tab：一段上の階層へ戻す\n{root_move}：最上位の階層へ移す\n{move}+↑↓：子孫ごと上下へ移動\n{cmd}+↑↓：編集対象を変えず画面全体を上下スクロール\nF6：選択項目の折りたたみ／展開\n{zoom}+. / ,：ズーム / 親へ戻る\nShift+Enter／編集 → ノートを編集（Escで本文へ）\n{cmd}+Enter：完了の切り替え\n{cmd}+Shift+Backspace：枝を削除\n{cmd}+Z / Shift+Z：元に戻す / やり直す\n{cmd}+S：保存（Newは名前を指定、以後は上書き）\n{cmd}+Shift+S：名前をつけて保存 → 空の原稿\nF5 / {cmd}+Shift+W：文章の折り返しを切り替え\n{cmd}+O：原稿をタブで開く\n{cmd}+N：新しいタブ　{cmd}+W：タブを閉じる\nF3：原稿タブの表示／非表示　表示中は←→で切替、Enterで決定（Escでも閉じる）\nAlt+Tab：最近使った順へ（Altを押したままTabで次、Altを離して確定）\nAlt+B：ブックマークを追加／解除　Ctrl+Alt+B：ブックマーク一覧\nCtrl+Tab / Ctrl+Shift+Tab：順番にタブ切替\nF4：縦書き／横書き切替　 F11：全画面\nメニューキー／Shift+F10：操作メニュー（矢印・Enter、Escで閉じる）\n\n丸い点：ズーム　三角：折りたたみ\n折り返しオン：横書きは右端、縦書きは下端で次の行・列へ。\n折り返しオフ：長い行はスクロールして読めます。\n\n日本語の変換中は、変換操作を優先します。")

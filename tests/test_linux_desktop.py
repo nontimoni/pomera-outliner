@@ -162,6 +162,76 @@ class LinuxDesktopTests(unittest.TestCase):
         self.guard.refresh()
         self.assertEqual(self.handle.grabs, [True, False])
 
+    def test_external_workflow_cannot_regrab_after_window_activation_or_explicit_restore(self):
+        self.guard.set_fullscreen(True)
+        with self.guard.external_input():
+            self.guard.eventFilter(self.window, QEvent(QEvent.WindowDeactivate))
+            self.guard.eventFilter(self.window, QEvent(QEvent.WindowActivate))
+            self.guard.set_active(True)
+            self.guard.set_fullscreen(True)
+            self.guard.refresh()
+            self.assertEqual(self.handle.grabs, [True, False])
+            self.assertFalse(self.handle.flags() & Qt.WindowStaysOnTopHint)
+            self.assertFalse(self.guard.retry_timer.isActive())
+        # Even stale activeWindow/applicationState cannot steal browser input.
+        self.guard.refresh()
+        self.assertEqual(self.handle.grabs, [True, False])
+        self.assertTrue(self.guard._awaiting_input)
+        editor = QLineEdit(self.window)
+        editor.show(); editor.setFocus()
+        QTest.keyClick(editor, Qt.Key_A)
+        self.guard.refresh()
+        self.assertEqual(editor.text(), 'a')
+        self.assertEqual(self.handle.grabs, [True, False, True])
+
+    def test_external_workflow_keeps_modal_dialog_ungrabbed_during_sleep_and_input(self):
+        self.guard.refresh()
+        dialog = QDialog(self.window)
+        dialog_handle = NativeHandle()
+        self.modal.return_value = dialog
+        self.handles.side_effect = lambda widget: dialog_handle if widget is dialog else self.handle
+        with self.guard.external_input():
+            self.monitor.sleepingChanged.emit(True)
+            self.monitor.sleepingChanged.emit(False)
+            QTest.keyClick(dialog, Qt.Key_Shift)
+            self.guard.set_active(True)
+            self.guard.refresh()
+            self.assertEqual(dialog_handle.grabs, [])
+            self.assertEqual(self.handle.grabs, [True, False])
+
+    def test_nested_external_workflows_and_errors_restore_only_after_final_exit(self):
+        self.guard.refresh()
+        with self.assertRaisesRegex(ValueError, 'fixture'):
+            with self.guard.external_input():
+                with self.guard.external_input():
+                    self.guard.set_active(True)
+                QTest.keyClick(self.window, Qt.Key_Shift)
+                self.guard.refresh()
+                self.assertEqual(self.handle.grabs, [True, False])
+                raise ValueError('fixture')
+        self.assertEqual(self.guard._external_input_depth, 0)
+        self.guard.refresh()
+        self.assertEqual(self.handle.grabs, [True, False])
+
+    def test_sharing_entry_point_holds_external_input_for_entire_dialog(self):
+        from pomera.app import MainWindow
+        self.window.desktop_controller = self.guard
+        self.guard.refresh()
+
+        def show_dialog():
+            self.assertEqual(self.guard._external_input_depth, 1)
+            self.guard.eventFilter(self.window, QEvent(QEvent.WindowDeactivate))
+            self.guard.eventFilter(self.window, QEvent(QEvent.WindowActivate))
+            self.guard.set_active(True)
+            self.assertEqual(self.handle.grabs, [True, False])
+
+        with patch('pomera.wake_sharing.SharingDialog') as dialog:
+            dialog.return_value.exec_.side_effect = show_dialog
+            MainWindow.configure_wake_sharing(self.window)
+        self.assertEqual(self.guard._external_input_depth, 0)
+        self.guard.refresh()
+        self.assertEqual(self.handle.grabs, [True, False])
+
     def test_failure_reported_once_and_can_recover(self):
         errors = []
         self.guard.failed.connect(errors.append)

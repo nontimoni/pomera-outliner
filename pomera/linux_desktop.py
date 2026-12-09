@@ -10,6 +10,7 @@ https://doc.qt.io/archives/qt-5.15/qwindow.html#setKeyboardGrabEnabled
 https://github.com/qt/qtbase/blob/5.15/src/plugins/platforms/xcb/qxcbwindow.cpp
 https://github.com/xfce-mirror/xfwm4/blob/master/src/stacking.c
 """
+from contextlib import contextmanager
 import sys
 
 from PyQt5.QtCore import QEvent, QObject, Qt, QTimer, pyqtSignal
@@ -34,6 +35,7 @@ class LinuxDesktopController(QObject):
         self._enabled = True
         self._suspended = False
         self._left_after_release = False
+        self._external_input_depth = 0
         self._held = None
         self._above_handle = None
         self._above_before = False
@@ -123,7 +125,8 @@ class LinuxDesktopController(QObject):
         owns_active = self._owns(active) or owns_popup or self._owns(modal)
         visible = self.window.isVisible() and not self.window.isMinimized()
         if (not self.sleep_monitor.available or self._sleeping or self._awaiting_input
-                or not self._enabled or self._suspended or not visible or not owns_active
+                or not self._enabled or self._suspended or self._external_input_depth
+                or not visible or not owns_active
                 or self.application.applicationState() != Qt.ApplicationActive):
             self._clear_retry()
             self._drop_grab()
@@ -214,6 +217,27 @@ class LinuxDesktopController(QObject):
         self._clear_retry()
         self._drop_grab()
         self._restore_above()
+
+    @contextmanager
+    def external_input(self):
+        """Keep native grabs off throughout an external-app workflow.
+
+        Window activation and explicit set_active calls may happen while a
+        modal settings dialog opens a browser. Neither ends this lease.
+        On return, require real input before recapturing the keyboard, as
+        focus state can still refer to our window while the browser is front.
+        """
+        self._external_input_depth += 1
+        try:
+            self.release()
+            yield
+        finally:
+            self._external_input_depth -= 1
+            if not self._external_input_depth:
+                self._suspended = False
+                self._left_after_release = False
+                self._awaiting_input = True
+                self._queue_refresh()
 
     def eventFilter(self, watched, event):
         if self._closed or not self.supported:

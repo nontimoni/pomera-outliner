@@ -1057,7 +1057,10 @@ class MainWindow(QMainWindow):
 
     def configure_wake_sharing(self):
         from .wake_sharing import SharingDialog
-        SharingDialog(self).exec_()
+        # Use normal desktop input throughout login, terminal setup and the
+        # settings dialog. An activation event must not re-grab browser keys.
+        with self.desktop_controller.external_input():
+            SharingDialog(self).exec_()
 
     def set_wake_recording(self, checked):
         from .wake_service import set_enabled, enabled, SetupError

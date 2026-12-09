@@ -226,6 +226,27 @@ def send(config, name, content, opener=None):
     return digest
 
 
+def retry_due(state, now):
+    # Ignore corrupt deadlines or an RTC correction beyond the maximum delay.
+    try:
+        delay = float(state.get('next_retry', 0)) - now
+    except (TypeError, ValueError, OverflowError):
+        return True
+    return not 0 < delay <= 3600
+
+
+def upload_due(root):
+    """Cheap preflight only. The worker checks config and deadlines under lock."""
+    try:
+        if not queued(root):
+            return False
+        config = load_config(root)
+        return bool(config and config['enabled'] and retry_due(read_status(root), time.time()))
+    except (OSError, SharingError):
+        # Let the worker report configuration errors through its normal path.
+        return True
+
+
 def upload_pending(root, *, sender=send, now=None):
     """One locked batch; an interrupted request is safely retried by its hash."""
     import fcntl
@@ -238,8 +259,7 @@ def upload_pending(root, *, sender=send, now=None):
             return
         state = read_status(root)
         now = time.time() if now is None else now
-        # Clamp stale/future deadlines after an RTC correction.
-        if now < min(float(state.get('next_retry', 0)), now + 3600) and float(state.get('next_retry', 0)) - now <= 3600:
+        if not retry_due(state, now):
             return
         try:
             config = load_config(root)

@@ -20,6 +20,7 @@ from pomera.storage import AtomicStore
 class FakeControl(QObject):
     failed = pyqtSignal(str)
     restoreFailed = pyqtSignal(str)
+    suspending = pyqtSignal()
     resumed = pyqtSignal()
     recovered = pyqtSignal()
     lidOpened = pyqtSignal()
@@ -109,6 +110,22 @@ class SystemControlsGuiTests(unittest.TestCase):
         self.brightness.changed.emit(50)
         self.brightness.failed.emit("permission denied")
         self.assertEqual(self.warning.call_count, 2)
+
+    def test_desktop_sleep_notices_pause_idle_requests_without_changing_text(self):
+        before = self.window.outline.to_dict()
+        idle = self.window.sleep_controller
+        with patch.object(idle.backend, 'request_suspend') as suspend:
+            idle.set_minutes(1)
+            self.desktop.suspending.emit()
+            self.assertFalse(idle.timer.isActive())
+            idle.last_activity -= 600
+            idle.poll()
+            self.desktop.resumed.emit()
+            self.assertTrue(idle.timer.isActive())
+            idle.poll()
+            suspend.assert_not_called()
+            idle.set_minutes(0)
+        self.assertEqual(self.window.outline.to_dict(), before)
 
     def test_resume_and_lid_open_restore_brightness_without_editing_text(self):
         before = self.window.outline.to_dict()

@@ -103,6 +103,12 @@ class PowerIntervals:
     """Retain endpoints over five minutes or across a detected suspend."""
     def __init__(self):
         self.before = None
+        self.latest = None
+
+    def finish_before_sleep(self):
+        # Use the last completed reading, with its original timestamp. Starting
+        # a new Python worker now can leave it frozen until after resume.
+        return self.observe(self.latest, force=True)
 
     def observe(self, state, force=False):
         if not isinstance(state, dict) or not isinstance(state.get('power_supply'), dict):
@@ -113,7 +119,11 @@ class PowerIntervals:
         # treat its post-wake counters as a reliable pre-suspend measurement.
         if capture is None or capture['suspended_seconds'] > 0.1 or capture['elapsed_seconds'] > 10:
             return None
+        self.latest = state
         after = dict(clock=clock, supplies=state['power_supply'])
+        for key in ('wlan_blocks', 'suspend_success'):
+            if key in state:
+                after[key] = state[key]
         before = self.before
         if before is None:
             self.before = after
@@ -200,9 +210,37 @@ def parse_xset(text):
     return result
 
 
-def snapshot(sys_root=Path("/sys"), proc_root=Path("/proc"), run=query):
+class LidQuery:
+    """Keep listening to signals when UPower property reads repeatedly fail."""
+    def __init__(self):
+        self.failures = 0
+        self.retry_at = 0
+
+    def observe(self, value, now):
+        if type(value) is bool:
+            self.failures = 0
+            self.retry_at = 0
+        elif now >= self.retry_at:
+            self.failures += 1
+            if self.failures >= 2:
+                self.retry_at = now + 900
+
+
+def wlan_blocks(sys_root):
+    """Read only block flags. No wireless addresses, names or scan results."""
+    result = []
+    for path in sorted((sys_root / 'class/rfkill').glob('rfkill*'))[:16]:
+        if read_value(path / 'type') == 'wlan':
+            result.append({key: {'0': False, '1': True}.get(str(read_value(path / key)))
+                           for key in ('soft', 'hard')})
+    return result
+
+
+def snapshot(sys_root=Path("/sys"), proc_root=Path("/proc"), run=query, *, query_lid=True):
     result = {"capture_started": clocks()}
     result['power_supply'] = power_supplies(sys_root)
+    result['wlan_blocks'] = wlan_blocks(sys_root)
+    result['suspend_success'] = read_value(sys_root / 'power/suspend_stats/success')
     result["mem_sleep"] = read_value(sys_root / "power/mem_sleep")
     result["gpio_wakeup"] = read_value(sys_root / "devices/platform/gpio-keys/power/wakeup")
     result["pm_wakeup_irq"] = read_value(sys_root / "power/pm_wakeup_irq")
@@ -216,8 +254,9 @@ def snapshot(sys_root=Path("/sys"), proc_root=Path("/proc"), run=query):
     except OSError as error:
         result["interrupts"] = {"errno": error.errno}
     result["x11"] = parse_xset(run(["xset", "q"]))
-    lid = run(["busctl", "--system", "get-property", "org.freedesktop.UPower",
-               "/org/freedesktop/UPower", "org.freedesktop.UPower", "LidIsClosed"])
+    lid = (run(["busctl", "--system", "get-property", "org.freedesktop.UPower",
+                "/org/freedesktop/UPower", "org.freedesktop.UPower", "LidIsClosed"])
+           if query_lid else {"skipped": True})
     if isinstance(lid, str):
         result["upower_lid_closed"] = {"b true": True, "b false": False}.get(lid.strip())
     else:
@@ -279,7 +318,7 @@ class Recorder:
         # On process restart, the previous active bundle is closed as well.
         # Never queue the file currently receiving its 30-second post-context.
         if not (self.path.parent / 'sharing.json').exists():
-            return
+            return False
         if __package__:
             from . import wake_upload as sharing
         else:
@@ -292,10 +331,17 @@ class Recorder:
                 sharing.enqueue(path)
             except (OSError, sharing.SharingError) as exc:
                 error = str(exc) if isinstance(exc, sharing.SharingError) else 'local_io_error'
+        status = self.path.parent / 'sharing-queue-status.json'
         try:
-            sharing.write_json(self.path.parent / 'sharing-queue-status.json', {'error': error})
+            previous = sharing.read_json(status)
         except (OSError, sharing.SharingError):
-            pass
+            previous = None
+        if previous != {'error': error}:
+            try:
+                sharing.write_json(status, {'error': error})
+            except (OSError, sharing.SharingError):
+                pass
+        return sharing.upload_due(self.path.parent)
 
     def _finish_incident(self):
         if self.incident is None:
@@ -446,6 +492,9 @@ def run_monitor(args):
             self.screen = None
             self.power_intervals = PowerIntervals()
             self.cadence = SnapshotCadence()
+            self.lid_query = LidQuery()
+            self.sleep_notice = None
+            self.after_resume = False
             self.source_stamp = Path(__file__).stat().st_mtime_ns
             self.input_buffer = bytearray()
             self.input_ready = False
@@ -485,8 +534,7 @@ def run_monitor(args):
             if self.stopped or self.upload_process is not None:
                 return
             self.last_upload = time.monotonic()
-            recorder.queue_closed()
-            if not (recorder.path.parent / 'sharing.json').exists():
+            if not recorder.queue_closed():
                 return
             process = QProcess(self)
             process.setStandardOutputFile(os.devnull)
@@ -524,10 +572,24 @@ def run_monitor(args):
 
         @pyqtSlot(bool)
         def sleep_changed(self, sleeping):
-            if not sleeping:
+            now = elapsed_clock()
+            details = {}
+            if sleeping:
+                self.sleep_notice = now
+            else:
                 self.activity.arm('resume_notice')
-            self.note("prepare_for_sleep", sleeping=sleeping)
+                self.after_resume = True
+                if self.sleep_notice is not None and now >= self.sleep_notice:
+                    # Time between notices includes transition costs, not sleep depth.
+                    details['notice_elapsed_seconds'] = round(now - self.sleep_notice, 3)
+                self.sleep_notice = None
+            self.note("prepare_for_sleep", sleeping=sleeping, **details)
             print("スリープ開始通知" if sleeping else "復帰通知を記録しました", flush=True)
+            if sleeping and automatic:
+                interval = self.power_intervals.finish_before_sleep()
+                if interval is not None:
+                    self.note('power_interval', **interval)
+                return
             self.take_snapshot("sleep" if sleeping else "resume")
             if not sleeping:
                 QTimer.singleShot(1000, lambda: self.take_snapshot("resume+1s"))
@@ -671,11 +733,16 @@ def run_monitor(args):
             process = QProcess(self)
             process.setProcessChannelMode(QProcess.MergedChannels)
             process.readyReadStandardOutput.connect(self.read_worker)
-            process.finished.connect(lambda code, status: self.worker_finished(code, status, reason))
+            after_resume = self.after_resume
+            process.finished.connect(lambda code, status: self.worker_finished(
+                code, status, reason, after_resume))
             process.errorOccurred.connect(self.worker_error)
             self.process = process
             self.note("snapshot_requested", reason=reason)
-            process.start(sys.executable, [str(Path(__file__).resolve()), "--snapshot"])
+            args = [str(Path(__file__).resolve()), "--snapshot"]
+            if automatic and time.monotonic() < self.lid_query.retry_at:
+                args.append("--skip-lid-query")
+            process.start(sys.executable, args)
             self.deadline.start()
 
         def read_worker(self):
@@ -697,14 +764,22 @@ def run_monitor(args):
                 self.process.deleteLater()
                 self.process = None
 
-        def worker_finished(self, code, status, reason):
+        def worker_finished(self, code, status, reason, after_resume):
             self.deadline.stop()
             self.read_worker()
             if not self.timed_out and code == 0 and status == QProcess.NormalExit:
                 try:
                     value = json.loads(self.buffer)
                     self.note("snapshot", reason=reason, state=value)
-                    interval = self.power_intervals.observe(value, force=reason == 'observation_marker')
+                    lid = value.get('upower_lid_closed')
+                    if automatic and lid != {'skipped': True}:
+                        self.lid_query.observe(lid, time.monotonic())
+                    # A worker launched before resume can finish after the notice.
+                    # Only a new sample may consume the post-resume request.
+                    interval = self.power_intervals.observe(
+                        value, force=after_resume or reason == 'observation_marker')
+                    if after_resume and interval is not None:
+                        self.after_resume = False
                     if interval is not None:
                         self.note('power_interval', **interval)
                     screen = screen_values(value)
@@ -767,6 +842,7 @@ def run_monitor(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshot", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--skip-lid-query", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--input-watch", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--automatic", action="store_true", help="バックグラウンド自動記録（世代管理あり）")
     parser.add_argument("--seconds", type=int, default=86400,
@@ -776,7 +852,7 @@ def main():
     if not sys.platform.startswith("linux"):
         parser.error("Linux専用の診断です。")
     if args.snapshot:
-        print(json.dumps(snapshot(), ensure_ascii=False))
+        print(json.dumps(snapshot(query_lid=not args.skip_lid_query), ensure_ascii=False))
         return 0
     if args.input_watch:
         try:

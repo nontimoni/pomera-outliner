@@ -65,6 +65,46 @@ class WifiUiTests(unittest.TestCase):
         self.assertEqual(kind, 'connect')
         self.assertEqual(args, ['--ask', 'device', 'wifi', 'connect', 'AA:BB:CC:DD:EE:FF', 'ifname', 'wlan0'])
 
+    def test_explicit_off_and_on_are_serialized_and_refresh_both_menus(self):
+        self.controller.refresh()
+        self.backend.submit.assert_any_call('radio', ['--terse', 'radio', 'wifi'])
+        self.backend.finished.emit('radio', True, 'enabled\n')
+        self.backend.finished.emit('status', True, 'wlan0:wifi:connected:Home')
+        self.backend.submit.reset_mock()
+        self.controller.menus[0]['off'].trigger()
+        self.controller.enable()
+        self.controller.scan()
+        self.controller.refresh()
+        self.backend.submit.assert_called_once_with('disable', ['radio', 'wifi', 'off'])
+        self.backend.finished.emit('disable', True, '')
+        self.backend.finished.emit('radio', True, 'disabled\n')
+        self.backend.finished.emit('status', True, 'wlan0:wifi:unavailable:--')
+        for item in self.controller.menus:
+            self.assertIn('オフ', item['status'].text())
+            self.assertFalse(item['disconnect'].isEnabled())
+            self.assertFalse(item['networks'].isEnabled())
+            self.assertFalse(item['off'].isEnabled())
+            self.assertTrue(item['on'].isEnabled())
+        self.controller.menus[1]['on'].trigger()
+        self.backend.submit.assert_called_with('enable', ['radio', 'wifi', 'on'])
+        self.backend.finished.emit('enable', True, '')
+        self.backend.finished.emit('radio', True, 'enabled')
+        self.backend.finished.emit('status', True, 'wlan0:wifi:disconnected:--')
+        self.assertTrue(self.controller.menus[0]['networks'].isEnabled())
+
+    def test_radio_failure_keeps_recovery_available_without_exposing_output(self):
+        self.controller.disable()
+        self.backend.finished.emit('disable', False, 'private-error')
+        self.backend.finished.emit('radio', False, 'private-error')
+        for item in self.controller.menus:
+            self.assertIn('切り替えられません', item['result'].text())
+            self.assertNotIn('private-error', item['result'].text())
+            self.assertTrue(item['on'].isEnabled())
+        self.backend.submit.return_value = False
+        self.controller.enable()
+        self.assertIsNone(self.controller.radio_pending)
+        self.assertIn('開始できません', self.controller.last_result)
+
     def test_connect_results_are_menu_only(self):
         with patch('PyQt5.QtWidgets.QMessageBox.information') as info, \
                 patch('PyQt5.QtWidgets.QMessageBox.warning') as warning:

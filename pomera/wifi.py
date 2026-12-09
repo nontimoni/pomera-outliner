@@ -83,7 +83,7 @@ class WifiBackend(QObject):
     def submit(self, kind, args):
         if self.closed or not self.supported:
             return False
-        if kind in ('status', 'scan') and any(job[0] == kind for job in self.queue):
+        if kind in ('status', 'scan', 'radio') and any(job[0] == kind for job in self.queue):
             return True
         self.queue.append((kind, list(args)))
         self._next()
@@ -144,7 +144,7 @@ class WifiBackend(QObject):
         self.output += self.decoder.decode(bytes(self.process.readAllStandardOutput()), final=True)
         kind = self.current
         ok = code == 0 and status == QProcess.NormalExit
-        text = self.output if ok and kind in ('status', 'scan') else ''
+        text = self.output if ok and kind in ('status', 'scan', 'radio') else ''
         self._release()
         if not self.closed:
             self.finished.emit(kind, ok, text)

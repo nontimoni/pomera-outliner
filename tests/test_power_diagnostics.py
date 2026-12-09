@@ -43,6 +43,47 @@ class PowerDiagnosticsTests(unittest.TestCase):
                 for key, value in fields.items():
                     self.assertEqual((sysroot / 'class/power_supply' / name / key).read_text(), value)
 
+    def test_only_wifi_block_flags_and_suspend_counter_are_added_to_power_samples(self):
+        with tempfile.TemporaryDirectory() as root:
+            sysroot = Path(root)
+            for i, kind in enumerate(('wlan', 'bluetooth', 'wlan')):
+                path = sysroot / 'class/rfkill' / ('rfkill' + str(i))
+                path.mkdir(parents=True)
+                (path / 'type').write_text(kind)
+                (path / 'name').write_text('private-radio-name')
+                (path / 'soft').write_text('1' if i == 0 else '0')
+                if i == 0:
+                    (path / 'hard').write_text('0')
+            stats = sysroot / 'power/suspend_stats'
+            stats.mkdir(parents=True)
+            (stats / 'success').write_text('5')
+            calls = []
+            state = wake.snapshot(sysroot, sysroot, lambda args: calls.append(args) or '', query_lid=False)
+            self.assertEqual(calls, [['xset', 'q']])
+            self.assertEqual(state['upower_lid_closed'], {'skipped': True})
+            self.assertEqual(state['wlan_blocks'], [{'soft': True, 'hard': False},
+                                                    {'soft': False, 'hard': None}])
+            self.assertNotIn('private-radio-name', json.dumps(state))
+            tracker = wake.PowerIntervals()
+            tracker.observe(state)
+            row = tracker.observe(sample(state['capture_started']['monotonic'] + 1,
+                                         state['capture_started']['boottime'] + 1), force=True)
+            self.assertEqual(row['before']['suspend_success'], '5')
+            self.assertEqual(row['before']['wlan_blocks'], state['wlan_blocks'])
+            self.assertNotIn('wlan_blocks', row['after'])
+
+    def test_repeated_upower_failures_wait_15_minutes_then_success_resets(self):
+        lid = wake.LidQuery()
+        lid.observe({'timeout': True}, 10)
+        self.assertEqual(lid.retry_at, 0)
+        lid.observe({'exit_code': 1}, 70)
+        self.assertEqual(lid.retry_at, 970)
+        lid.observe(None, 120)
+        self.assertEqual(lid.retry_at, 970)
+        lid.observe(False, 970)
+        lid.observe(None, 1030)
+        self.assertEqual(lid.retry_at, 0)
+
     def test_missing_battery_files_stay_unknown(self):
         with tempfile.TemporaryDirectory() as root:
             self.assertEqual(wake.power_supplies(Path(root)), {})
@@ -78,6 +119,23 @@ class PowerDiagnosticsTests(unittest.TestCase):
         self.assertEqual(row['before']['supplies']['BATTERY']['capacity'], '90')
         self.assertEqual(row['after']['supplies']['BATTERY']['capacity'], '85')
         self.assertNotIn('consumption', row)
+
+    def test_sleep_uses_last_valid_sample_without_inventing_a_new_timestamp(self):
+        tracker = wake.PowerIntervals()
+        self.assertIsNone(tracker.finish_before_sleep())
+        tracker.observe(sample(100, 100))
+        tracker.observe(sample(160, 160, '98'))
+        stalled = sample(180, 180, '96')
+        stalled['capture_finished'].update(monotonic=200, boottime=200)
+        tracker.observe(stalled)
+        row = tracker.finish_before_sleep()
+        self.assertEqual(row['elapsed_seconds'], 60)
+        self.assertIsNone(tracker.finish_before_sleep())
+        resumed = tracker.observe(sample(210, 210, '95'), force=True)
+        self.assertEqual(resumed['before']['clock']['boottime'], 160)
+        self.assertEqual(resumed['before']['supplies']['BATTERY']['capacity'], '98')
+        self.assertEqual(resumed['elapsed_seconds'], 50)
+        self.assertEqual(resumed['suspended_seconds'], 0)
 
     def test_capture_spanning_sleep_is_not_mistaken_for_pre_sleep_counters(self):
         tracker = wake.PowerIntervals()

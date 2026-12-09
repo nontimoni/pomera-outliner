@@ -21,6 +21,7 @@ class LinuxDesktopController(QObject):
     failed = pyqtSignal(str)
     recovered = pyqtSignal()
     RETRY_DELAYS = (100, 300, 700)
+    suspending = pyqtSignal()
     resumed = pyqtSignal()
     lidOpened = pyqtSignal()
 
@@ -180,6 +181,8 @@ class LinuxDesktopController(QObject):
         if self._closed:
             return
         self._sleeping = sleeping
+        if sleeping:
+            self.suspending.emit()
         # Resume does not necessarily generate Qt WindowDeactivate/Activate.
         # Keep native input released until an input event actually reaches us;
         # stale activeWindow state must not grab keys away from a lock screen.

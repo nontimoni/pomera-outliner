@@ -141,6 +141,9 @@ with patch.object(QDBusConnection, 'systemBus', return_value=Bus()), \
             rows = [json.loads(line) for line in files[0].read_text().splitlines()]
             self.assertEqual([r["sleeping"] for r in rows
                               if r["event"] == "prepare_for_sleep"], [True, False])
+            notices = [r for r in rows if r["event"] == "prepare_for_sleep"]
+            self.assertNotIn("notice_elapsed_seconds", notices[0])
+            self.assertGreaterEqual(notices[1]["notice_elapsed_seconds"], 0)
             self.assertEqual([r["closed"] for r in rows
                               if r["event"] == "lid_notification"], [False])
             snapshots = [r for r in rows if r["event"] == "snapshot"]

@@ -1048,6 +1048,8 @@ class MainWindow(QMainWindow):
         self.desktop_controller = LinuxDesktopController(self)
         self.desktop_controller.failed.connect(self._desktop_failed)
         self.desktop_controller.recovered.connect(self._desktop_recovered)
+        self.desktop_controller.suspending.connect(
+            lambda: self.sleep_controller.system_sleep_changed(True))
         self.desktop_controller.resumed.connect(self._resume_after_system_sleep)
         self.desktop_controller.lidOpened.connect(self.brightness_controller.restore_after_wake)
         from .pointer import PointerVisibilityController
@@ -1117,7 +1119,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, '診断記録を開けません', str(error))
 
     def _resume_after_system_sleep(self):
-        self.sleep_controller.record_activity()
+        self.sleep_controller.system_sleep_changed(False)
         self.menu_key.cancel()
         self.tab_peek.cancel()
         self.recent_tab_controller.cancel()

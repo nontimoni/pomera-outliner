@@ -101,6 +101,50 @@ class IdleSleepTests(unittest.TestCase):
     def key(self, target=None):
         self.app.sendEvent(target or self.editor, QKeyEvent(QEvent.KeyPress, Qt.Key_A, Qt.NoModifier, "a"))
 
+    def test_sleep_stops_expired_timer_and_resume_restarts_whole_interval(self):
+        self.controller.set_minutes(1)
+        self.assertTrue(self.controller.timer.isActive())
+        self.advance(59)
+        self.controller.system_sleep_changed(True)
+        self.assertFalse(self.controller.timer.isActive())
+        self.advance(1800)
+        self.controller.timer.timeout.emit()
+        self.assertFalse(self.controller.sleep_now())
+        self.prepare.assert_not_called()
+        self.controller.system_sleep_changed(False)
+        self.assertTrue(self.controller.timer.isActive())
+        self.advance(59)
+        self.assertEqual(self.backend.requests, 0)
+        self.advance(1)
+        self.assertEqual(self.backend.requests, 1)
+        self.controller.set_minutes(0)
+        self.controller.system_sleep_changed(True)
+        self.controller.system_sleep_changed(False)
+        self.assertFalse(self.controller.timer.isActive())
+
+    def test_missed_sleep_signals_and_late_tick_do_not_trigger_another_suspend(self):
+        self.controller.set_minutes(1)
+        self.now += 900
+        self.controller.timer.timeout.emit()
+        for _ in range(59):
+            self.now += 1
+            self.controller.timer.timeout.emit()
+        self.assertEqual(self.backend.requests, 0)
+        self.now += 1
+        self.controller.timer.timeout.emit()
+        self.assertEqual(self.backend.requests, 1)
+
+    def test_real_key_restores_idle_timeout_if_resume_notification_was_lost(self):
+        self.controller.set_minutes(1)
+        self.controller.system_sleep_changed(True)
+        self.advance(120)
+        self.key()
+        self.assertTrue(self.controller.timer.isActive())
+        self.advance(59)
+        self.assertEqual(self.backend.requests, 0)
+        self.advance(1)
+        self.assertEqual(self.backend.requests, 1)
+
     def test_default_disabled_and_setting_persists_without_duration_cap(self):
         self.advance(10**9)
         self.assertEqual(self.backend.requests, 0)

@@ -42,6 +42,8 @@ class WifiController(QObject):
         self.notifications.finished.connect(self.notification_finished)
         self.status = '接続状況を確認できます' if self.backend.supported else 'NetworkManagerを利用できません'
         self.device = None
+        self.radio_enabled = None
+        self.radio_pending = None
         self.networks = []
         self.scan_state = 'idle'
         self.menus = []
@@ -69,23 +71,26 @@ class WifiController(QObject):
         networks.aboutToShow.connect(self.scan)
         disconnect = menu.addAction('切断', self.disconnect)
         on = menu.addAction('Wi-Fiをオンにする', self.enable)
-        on.setEnabled(self.backend.supported)
+        off = menu.addAction('Wi-Fiをオフにする（省電力）', self.disable)
         menu.addSeparator()
         hidden = menu.addAction('接続・切断の通知を表示しない')
         hidden.setCheckable(True)
         hidden.setChecked(self.hidden)
         hidden.toggled.connect(self.set_hidden)
         self.menus.append(dict(menu=menu, status=status, result=result, networks=networks,
-                               disconnect=disconnect, on=on, hidden=hidden))
+                               disconnect=disconnect, on=on, off=off, hidden=hidden))
         menu.aboutToShow.connect(self.refresh)
         self.render()
 
     def refresh(self):
+        if self.radio_pending is not None:
+            return
+        self.backend.submit('radio', ['--terse', 'radio', 'wifi'])
         self.backend.submit('status', ['--terse', '--escape', 'yes', '--fields',
                                       'DEVICE,TYPE,STATE,CONNECTION', 'device', 'status'])
 
     def scan(self):
-        if self.connecting is None:
+        if self.connecting is None and self.radio_pending is None and self.radio_enabled is not False:
             if self.backend.submit('scan', ['--terse', '--escape', 'yes', '--fields',
                                            'IN-USE,SSID,BSSID,SIGNAL,SECURITY,DEVICE',
                                            'device', 'wifi', 'list', '--rescan', 'auto']):
@@ -93,7 +98,7 @@ class WifiController(QObject):
                 self.render()
 
     def connect(self, network):
-        if self.connecting is not None:
+        if self.connecting is not None or self.radio_pending is not None or self.radio_enabled is False:
             return
         if not self.window._finish_input_for_file_action():
             return
@@ -123,19 +128,49 @@ class WifiController(QObject):
         dialog.deleteLater()
 
     def disconnect(self):
-        if self.device is not None and self.connecting is None:
+        if self.device is not None and self.connecting is None and self.radio_pending is None:
             self.last_result = '切断中…'
             self.backend.submit('disconnect', ['device', 'disconnect', self.device])
             self.render()
 
     def enable(self):
-        self.backend.submit('enable', ['radio', 'wifi', 'on'])
+        self.set_radio(True)
+
+    def disable(self):
+        self.set_radio(False)
+
+    def set_radio(self, enabled):
+        if self.connecting is not None or self.radio_pending is not None:
+            return
+        self.radio_pending = enabled
+        self.last_result = 'Wi-Fiを切り替えています…'
+        if not self.backend.submit('enable' if enabled else 'disable',
+                                   ['radio', 'wifi', 'on' if enabled else 'off']):
+            self.radio_pending = None
+            self.last_result = 'Wi-Fiの切り替えを開始できませんでした'
+        self.render()
 
     def finished(self, kind, success, text):
         if self.closed:
             return
-        if kind == 'status':
+        if kind == 'radio':
+            self.radio_enabled = {'enabled': True, 'disabled': False}.get(text.strip()) if success else None
+            if self.radio_enabled is False:
+                self.device = None
+                self.networks = []
+                self.scan_state = 'idle'
+        elif kind in ('enable', 'disable'):
+            self.radio_pending = None
+            self.radio_enabled = None
+            self.device = None
+            self.status = '接続状況を確認中…'
+            self.last_result = ('Wi-Fiを切り替えました' if success else
+                                'Wi-Fiを切り替えられませんでした（権限を確認）')
+            self.refresh()
+        elif kind == 'status':
             self.status, self.device = wifi_status(text) if success else ('接続状況を取得できませんでした', None)
+            if self.radio_enabled is False:
+                self.device = None
         elif kind == 'scan':
             self.networks = network_rows(text) if success else []
             self.scan_state = 'done' if success else 'failed'
@@ -145,7 +180,7 @@ class WifiController(QObject):
             if self.dialog is not None:
                 self.dialog.reject()
             self.connecting = None
-            labels = {'connect': '接続しました', 'disconnect': '切断しました', 'enable': 'Wi-Fiをオンにしました'}
+            labels = {'connect': '接続しました', 'disconnect': '切断しました'}
             self.last_result = labels.get(kind, '完了しました') if success else '接続できませんでした（パスワード・権限を確認）'
             self.refresh()
         self.render()
@@ -163,12 +198,18 @@ class WifiController(QObject):
     def render(self):
         if self.closed:
             return
+        idle = self.connecting is None and self.radio_pending is None
+        ready = self.backend.supported and idle
+        off = self.radio_enabled is False
+        status = 'Wi-Fiはオフです（同期・送信は接続後）' if off else self.status
         for item in self.menus:
-            item['status'].setText(display_name(self.status).replace('&', '&&'))
+            item['status'].setText(display_name(status).replace('&', '&&'))
             item['result'].setText(display_name(self.last_result).replace('&', '&&'))
             item['result'].setVisible(bool(self.last_result))
-            item['disconnect'].setEnabled(self.device is not None and self.connecting is None)
-            item['on'].setEnabled(self.backend.supported and self.connecting is None)
+            item['disconnect'].setEnabled(idle and not off and self.device is not None)
+            item['on'].setEnabled(ready)
+            item['off'].setEnabled(ready and not off)
+            item['networks'].setEnabled(ready and not off)
             hidden = item['hidden']
             hidden.blockSignals(True)
             hidden.setChecked(self.hidden)

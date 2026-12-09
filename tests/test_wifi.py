@@ -89,6 +89,15 @@ class WifiTests(unittest.TestCase):
         self.assertEqual(wifi_status('wlan0:wifi:disconnected:--'), ('未接続', None))
         self.assertEqual(wifi_status('wlan0:wifi:connecting (prepare):Home'), ('接続中…', None))
 
+    def test_radio_query_returns_state_but_mutation_discards_transcript(self):
+        self.backend.submit('radio', ['--terse', 'radio', 'wifi'])
+        self.backend.process.receive('disabled\n')
+        self.backend.process.complete()
+        self.backend.submit('enable', ['radio', 'wifi', 'on'])
+        self.backend.process.receive('private')
+        self.backend.process.complete()
+        self.assertEqual(self.results, [('radio', True, 'disabled\n'), ('enable', True, '')])
+
     def test_queries_are_serialized_and_utf8_can_span_output_chunks(self):
         self.backend.submit('status', ['device', 'status'])
         first = self.backend.process

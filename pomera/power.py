@@ -172,9 +172,10 @@ class IdleSleepController(QObject):
         self._busy = False
         self._closed = False
         self.timer = QTimer(self)
+        self._sleeping = False
         self.timer.setInterval(1000)
-        self.timer.timeout.connect(self.poll)
-        self.timer.start()
+        self.timer.timeout.connect(self._timer_tick)
+        self._sync_timer()
         QApplication.instance().installEventFilter(self)
 
     @property
@@ -190,6 +191,31 @@ class IdleSleepController(QObject):
         self.window.settings.setValue(self.SETTING, str(minutes))
         self.window.settings.sync()
         self.record_activity()
+        self._sync_timer()
+
+    def _sync_timer(self):
+        self._last_tick = self.clock()
+        if self.minutes and self.supported and not self._sleeping and not self._closed:
+            self.timer.start()
+        else:
+            self.timer.stop()
+
+    def system_sleep_changed(self, sleeping):
+        # A timer that expired while frozen can run before the resume slot.
+        self._sleeping = sleeping
+        self.record_activity()
+        self._sync_timer()
+
+    def _timer_tick(self):
+        now = self.clock()
+        gap = now - self._last_tick
+        self._last_tick = now
+        # Some devices advance the monotonic clock even across suspend.
+        # Don't infer inactivity from a long gap with no Qt event processing.
+        if gap > 10 or gap < 0:
+            self.record_activity()
+            return
+        self.poll()
 
     def record_activity(self):
         self.last_activity = self.clock()
@@ -212,7 +238,11 @@ class IdleSleepController(QObject):
         if watched is self.window and kind in (QEvent.WindowActivate, QEvent.WindowDeactivate):
             self.record_activity()
         elif kind in self.INPUT_EVENTS and self._owns(watched):
-            self.record_activity()
+            if self._sleeping and kind in (QEvent.KeyPress, QEvent.MouseButtonPress, QEvent.TouchBegin):
+                # Recover if the matching logind resume signal was lost.
+                self.system_sleep_changed(False)
+            else:
+                self.record_activity()
         return False
 
     def _blocked(self):
@@ -227,7 +257,7 @@ class IdleSleepController(QObject):
             or getattr(view, "_keyboard_move_group", None)) for view in views)
 
     def poll(self):
-        if self._closed or self._busy or not self.minutes or not self.supported:
+        if self._closed or self._sleeping or self._busy or not self.minutes or not self.supported:
             return
         if self._blocked():
             # Returning from another app, a dialog or IME starts a new idle period.
@@ -240,7 +270,7 @@ class IdleSleepController(QObject):
         return self._request()
 
     def _request(self):
-        if self._closed or self._busy:
+        if self._closed or self._sleeping or self._busy:
             return False
         self._attempted = True
         if not self.supported:

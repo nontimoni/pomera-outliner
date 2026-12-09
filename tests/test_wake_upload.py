@@ -138,6 +138,28 @@ class UploadTests(unittest.TestCase):
             up.send(CONFIG,NAME,CONTENT,Denied())
         self.assertIsNone(up.NoRedirect().redirect_request(None,None,302,'',{},'https://other.test'))
 
+    def test_no_empty_upload_or_repeated_status_write_and_backoff_is_respected(self):
+        self.connect()
+        recorder = wake.Recorder(self.root, automatic=True)
+        self.addCleanup(recorder.close)
+        with patch.object(up, 'write_json', wraps=up.write_json) as write:
+            for _ in range(3):
+                self.assertFalse(recorder.queue_closed())
+            write.assert_not_called()
+        self.incident()
+        self.assertTrue(recorder.queue_closed())
+        up.set_enabled(False, self.root)
+        self.assertFalse(recorder.queue_closed())
+        self.assertEqual(len(up.queued(self.root)), 1)
+        up.set_enabled(True, self.root)
+        up.write_json(self.root / 'sharing-status.json', {'next_retry': 200})
+        with patch.object(up.time, 'time', return_value=190):
+            self.assertFalse(recorder.queue_closed())
+        with patch.object(up.time, 'time', return_value=200):
+            self.assertTrue(recorder.queue_closed())
+        self.assertTrue(up.retry_due({'next_retry': 99999}, 100))
+        self.assertTrue(up.retry_due({'next_retry': 'unknown'}, 100))
+
     def test_recorder_never_queues_live_bundle_and_recovers_closed_files(self):
         self.connect()
         with patch.object(wake,'elapsed_clock',return_value=100) as clock:

@@ -1,0 +1,77 @@
+diff --git a/arch/arm/boot/dts/rockchip/rk3128-pomera-dm200.dts b/arch/arm/boot/dts/rockchip/rk3128-pomera-dm200.dts
+index 8843ecd4..f42c8ef3 100644
+--- a/arch/arm/boot/dts/rockchip/rk3128-pomera-dm200.dts
++++ b/arch/arm/boot/dts/rockchip/rk3128-pomera-dm200.dts
+@@ -8,6 +8,7 @@
+ 
+ / {
+ 	model = "King Jim Pomera DM200";
++	kingjim,ram-standby-test;
+ 	compatible = "kingjim,pomera-dm200", "rockchip,rk3128";
+ 
+ 	aliases {
+@@ -598,3 +599,9 @@ &usb_otg {
+ &vop {
+ 	status = "okay";
+ };
++
++/* The disposable test kernel must never mount or drive either storage device. */
++&sdmmc { status = "disabled"; };
++&emmc { status = "disabled"; };
++&sdio { status = "disabled"; };
++&uart0 { status = "disabled"; };
+diff --git a/arch/arm/mach-rockchip/pm.c b/arch/arm/mach-rockchip/pm.c
+index b05e9ca3..52cccbe0 100644
+--- a/arch/arm/mach-rockchip/pm.c
++++ b/arch/arm/mach-rockchip/pm.c
+@@ -300,6 +300,33 @@ static const struct of_device_id rockchip_pmu_of_device_ids[] __initconst = {
+ 	{ /* sentinel */ },
+ };
+ 
++/*
++ * DM200 RAM-only experiment.  Retain the CPU, DDR and PMIC settings.
++ * Let the PM core quiesce the other CPUs and suspend syscore devices,
++ * including timekeeping, before waiting for the first wake interrupt.
++ * Never advertise PM_SUSPEND_MEM based on a bare WFI.
++ */
++static int dm200_trial_valid(suspend_state_t state)
++{
++	return state == PM_SUSPEND_STANDBY;
++}
++
++static int dm200_trial_enter(suspend_state_t state)
++{
++	if (!dm200_trial_valid(state))
++		return -EINVAL;
++	if (num_online_cpus() != 1)
++		return -EBUSY;
++
++	cpu_do_idle();
++	return 0;
++}
++
++static const struct platform_suspend_ops dm200_trial_ops = {
++	.valid = dm200_trial_valid,
++	.enter = dm200_trial_enter,
++};
++
+ void __init rockchip_suspend_init(void)
+ {
+ 	const struct rockchip_pm_data *pm_data;
+@@ -307,9 +334,14 @@ void __init rockchip_suspend_init(void)
+ 	struct device_node *np;
+ 	int ret;
+ 
+-	/* RK3128 currently uses s2idle; it has no platform suspend ops. */
+-	if (of_machine_is_compatible("rockchip,rk3128"))
++	/* All ordinary RK3128 builds and DTBs retain the original path. */
++	if (of_machine_is_compatible("rockchip,rk3128")) {
++		if (!IS_ENABLED(CONFIG_MMC) &&
++		    of_machine_is_compatible("kingjim,pomera-dm200") &&
++		    of_property_read_bool(of_root, "kingjim,ram-standby-test"))
++			suspend_set_ops(&dm200_trial_ops);
+ 		return;
++	}
+ 
+ 	np = of_find_matching_node_and_match(NULL, rockchip_pmu_of_device_ids,
+ 					     &match);

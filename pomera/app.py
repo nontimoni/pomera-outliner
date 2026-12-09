@@ -989,11 +989,16 @@ class MainWindow(QMainWindow):
             from .wake_service import enabled, supported
             self.wake_recording_action = linux_menu.addAction('復帰の自動記録')
             self.wake_recording_action.setCheckable(True)
-            self.wake_recording_action.setEnabled(supported())
-            self.wake_recording_action.setChecked(supported() and enabled())
+            wake_supported = supported()
+            self.wake_recording_action.setEnabled(wake_supported)
+            self.wake_recording_action.setChecked(wake_supported and enabled())
             self.wake_recording_action.toggled.connect(self.set_wake_recording)
-            marker_action = linux_menu.addAction('復帰の症状を記録（Ctrl＋Alt＋M）', self.mark_wake_problem)
-            marker_action.setEnabled(supported())
+            marker_action = linux_menu.addAction('復帰の症状を記録', self.mark_wake_problem)
+            marker_action.setEnabled(wake_supported)
+            # When the editor owns the X11 keyboard grab the recorder's passive
+            # grab cannot take this chord. Route it through the menu action here.
+            marker_action.setShortcut(QKeySequence('Ctrl+Alt+M'))
+            marker_action.setAutoRepeat(False)
             linux_menu.addAction('復帰の診断記録を開く', self.open_wake_records)
             linux_menu.addAction('診断ログの共有設定', self.configure_wake_sharing)
         linux_menu.addSeparator()
@@ -1080,6 +1085,24 @@ class MainWindow(QMainWindow):
             request_marker()
         except (OSError, SetupError) as error:
             QMessageBox.warning(self, '症状を記録できません', str(error))
+            return
+        # The desktop notifier may be unavailable or hidden under fullscreen.
+        # This only confirms a local request, not a completed upload.
+        if not hasattr(self, 'wake_request_notice'):
+            notice = self.wake_request_notice = QLabel('復帰の記録を依頼しました（約30秒間）', self)
+            notice.setAttribute(Qt.WA_TransparentForMouseEvents)
+            self.wake_notice_timer = QTimer(notice)
+            self.wake_notice_timer.setSingleShot(True)
+            self.wake_notice_timer.timeout.connect(notice.hide)
+        notice = self.wake_request_notice
+        colors = self.colors
+        notice.setStyleSheet(f"background: {colors['active']}; color: {colors['text']}; "
+                             f"border: 1px solid {colors['accent']}; padding: 6px 12px;")
+        notice.adjustSize()
+        notice.move(max(0, (self.width() - notice.width()) // 2), 10)
+        notice.show()
+        notice.raise_()
+        self.wake_notice_timer.start(3500)
 
     def open_wake_records(self):
         from PyQt5.QtCore import QUrl

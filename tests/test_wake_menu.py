@@ -1,14 +1,15 @@
 """Recorder controls must not start a host recorder during GUI tests."""
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
-from PyQt5.QtCore import QEvent
+from PyQt5.QtCore import QEvent, Qt
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QAction, QApplication, QDialog, QLineEdit
 from pomera.app import MainWindow
 from pomera.model import Outline
 from pomera.storage import AtomicStore
@@ -18,6 +19,71 @@ class WakeMenuTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux diagnostic shortcut')
+    def test_editor_routes_shortcut_to_marker_without_inserting_text(self):
+        with tempfile.TemporaryDirectory() as root, \
+             patch('pomera.wake_service.supported', return_value=True), \
+             patch('pomera.wake_service.enabled', return_value=True), \
+             patch('pomera.wake_service.ensure_running', return_value=True), \
+             patch('pomera.wake_service.request_marker') as marker:
+            outline = Outline()
+            item = outline.selected_id
+            outline.set_text(item, '本文の例')
+            outline.set_note(item, 'ノートの例')
+            store = AtomicStore(Path(root) / 'document.json')
+            store.save(outline)
+            window = MainWindow(outline, store)
+            try:
+                window.showFullScreen()
+                window.activateWindow()
+                self.app.processEvents()
+                action = next(a for a in window.findChildren(QAction)
+                              if a.text().startswith('復帰の症状を記録'))
+                self.assertFalse(action.autoRepeat())
+                for mode in ('vertical', 'horizontal'):
+                    window.set_writing_mode(mode)
+                    for field in ('text', 'note'):
+                        with self.subTest(mode=mode, field=field):
+                            window.view.begin_edit(item, field, cursor=1)
+                            editor = (window.view.title_edit if field == 'text'
+                                      else window.view.note_edit)
+                            editor.setFocus()
+                            self.app.processEvents()
+                            marker.reset_mock()
+                            QTest.keyClick(editor, Qt.Key_M, Qt.ControlModifier | Qt.AltModifier)
+                            self.app.processEvents()
+                            marker.assert_called_once_with()
+                            self.assertEqual(outline.nodes[item].text, '本文の例')
+                            self.assertEqual(outline.nodes[item].note, 'ノートの例')
+                            self.assertTrue(editor.hasFocus())
+                            self.assertTrue(window.wake_request_notice.isVisible())
+                            self.assertTrue(window.wake_notice_timer.isActive())
+                marker.reset_mock()
+                dialog = QDialog(window)
+                field = QLineEdit(dialog)
+                dialog.setModal(True)
+                dialog.show()
+                dialog.activateWindow()
+                field.setFocus()
+                self.app.processEvents()
+                QTest.keyClick(field, Qt.Key_M, Qt.ControlModifier | Qt.AltModifier)
+                marker.assert_not_called()
+                dialog.close()
+                action.trigger()
+                marker.assert_called_once_with()
+                self.assertIn('依頼しました', window.wake_request_notice.text())
+                window.wake_notice_timer.timeout.emit()
+                self.assertFalse(window.wake_request_notice.isVisible())
+                with patch('pomera.app.QMessageBox.warning') as warning:
+                    marker.side_effect = OSError('test')
+                    action.trigger()
+                    warning.assert_called_once()
+                    self.assertFalse(window.wake_request_notice.isVisible())
+            finally:
+                window.close()
+                window.deleteLater()
+                self.app.sendPostedEvents(None, QEvent.DeferredDelete)
 
     def test_automatic_start_toggle_and_marker_leave_manuscript_intact(self):
         with tempfile.TemporaryDirectory() as root, \

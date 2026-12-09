@@ -1,12 +1,13 @@
 import os
 os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
 import json
+import sys
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch, Mock
 from PyQt5.QtCore import QEvent
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QWidget
 from pomera.wake_sharing import SharingDialog
 from pomera import wake_upload as up
 from tests.test_wake_upload import CONFIG, NAME, CONTENT
@@ -34,9 +35,9 @@ class SharingDialogTests(unittest.TestCase):
                 dialog.enabled.setChecked(False)
                 self.assertFalse(up.load_config(root)['enabled'])
                 self.assertEqual(len(up.queued(root)),1)
-                with patch('pomera.wake_sharing.QDesktopServices.openUrl') as open_url:
+                with patch.object(dialog.browser, 'open', return_value=True) as open_url:
                     dialog.open_receiver()
-                    self.assertEqual(open_url.call_args.args[0].toString(),CONFIG['site_url'])
+                    self.assertEqual(open_url.call_args.args[0],CONFIG['site_url'])
             finally:
                 dialog.close();dialog.deleteLater();self.app.sendPostedEvents(None,QEvent.DeferredDelete)
 
@@ -60,7 +61,7 @@ class SharingDialogTests(unittest.TestCase):
             dialog = SharingDialog(root=root)
             try:
                 with patch('pomera.wake_sharing.ConnectionSession', return_value=session), \
-                     patch('pomera.wake_sharing.QDesktopServices.openUrl', return_value=True) as browser:
+                     patch.object(dialog.browser, 'open', return_value=True) as browser:
                     dialog.connect_browser()
                     browser.assert_called_once()
                     self.assertFalse(dialog.connect_button.isEnabled())
@@ -91,7 +92,7 @@ class SharingDialogTests(unittest.TestCase):
                     session=Mock(url='https://fixture.test/connect', expired=False)
                     session.take_result.return_value=None
                     with patch('pomera.wake_sharing.ConnectionSession', return_value=session), \
-                         patch('pomera.wake_sharing.QDesktopServices.openUrl', return_value=launched):
+                         patch.object(dialog.browser, 'open', return_value=launched):
                         dialog.connect_browser()
                         if launched:
                             session.expired=True
@@ -102,7 +103,7 @@ class SharingDialogTests(unittest.TestCase):
                         self.assertEqual(up.load_config(root),CONFIG)
                 session=Mock(url='https://fixture.test/connect')
                 with patch('pomera.wake_sharing.ConnectionSession',return_value=session), \
-                     patch('pomera.wake_sharing.QDesktopServices.openUrl',return_value=True):
+                     patch.object(dialog.browser, 'open', return_value=True):
                     dialog.connect_browser()
                     dialog.reject()
                     session.close.assert_called_once()
@@ -124,5 +125,69 @@ class SharingDialogTests(unittest.TestCase):
                 self.assertIsNone(up.load_config(root))
             finally:
                 dialog.close();dialog.deleteLater();self.app.sendPostedEvents(None,QEvent.DeferredDelete)
+
+    def test_missing_browser_closes_listener_and_offers_explicit_setup(self):
+        with tempfile.TemporaryDirectory() as root:
+            parent = QWidget()
+            parent.desktop_controller = Mock()
+            parent._launch_linux_terminal = Mock(return_value=True)
+            dialog = SharingDialog(parent, root=root)
+            session = ConnectionSession(site_url=CONFIG['site_url'])
+            try:
+                with patch('pomera.wake_sharing.ConnectionSession', return_value=session), \
+                     patch('pomera.browser_launch.installed_browsers', return_value=[]):
+                    dialog.connect_browser()
+                session.thread.join(2)
+                self.assertFalse(session.thread.is_alive())
+                self.assertIsNone(dialog.connection)
+                self.assertFalse(dialog.connection_timer.isActive())
+                self.assertTrue(dialog.connect_button.isEnabled())
+                self.assertFalse(dialog.prepare_browser_button.isHidden())
+                self.assertNotIn('接続待ち', dialog.connection_status.text())
+                parent._launch_linux_terminal.assert_not_called()
+                parent.desktop_controller.release.assert_called_once()
+                parent.desktop_controller.set_active.assert_called_once_with(True)
+                dialog.prepare_browser_button.click()
+                args, directory = parent._launch_linux_terminal.call_args.args
+                self.assertEqual(args, ['--disable-server', '--hold', '--execute',
+                                        sys.executable, '-m', 'pomera.browser_setup'])
+                self.assertTrue((Path(directory)/'pomera/browser_setup.py').is_file())
+                self.assertIsNone(up.load_config(root))
+            finally:
+                session.close()
+                dialog.close(); parent.deleteLater()
+                self.app.sendPostedEvents(None,QEvent.DeferredDelete)
+
+    def test_async_browser_failure_clears_wait_and_preserves_saved_connection(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root); up.write_json(root/'sharing.json', CONFIG)
+            dialog = SharingDialog(root=root)
+            session = Mock(url='https://fixture.test/connect')
+            try:
+                with patch('pomera.wake_sharing.ConnectionSession', return_value=session), \
+                     patch.object(dialog.browser, 'open', return_value=True):
+                    dialog.connect_browser()
+                self.assertFalse(dialog.connect_button.isEnabled())
+                dialog.browser.failed.emit('browser_failed')
+                session.close.assert_called_once()
+                self.assertIsNone(dialog.connection)
+                self.assertFalse(dialog.connection_timer.isActive())
+                self.assertTrue(dialog.connect_button.isEnabled())
+                self.assertIn('起動できません', dialog.connection_status.text())
+                self.assertEqual(up.load_config(root), CONFIG)
+            finally:
+                dialog.close();dialog.deleteLater();self.app.sendPostedEvents(None,QEvent.DeferredDelete)
+
+    def test_failed_setup_terminal_does_not_claim_browser_is_ready(self):
+        with tempfile.TemporaryDirectory() as root:
+            parent = QWidget()
+            parent._launch_linux_terminal = Mock(return_value=False)
+            dialog = SharingDialog(parent, root=root)
+            try:
+                dialog.prepare_browser()
+                self.assertIn('端末を開けません', dialog.connection_status.text())
+                self.assertIsNone(up.load_config(root))
+            finally:
+                dialog.close();parent.deleteLater();self.app.sendPostedEvents(None,QEvent.DeferredDelete)
 
 if __name__=='__main__':unittest.main()

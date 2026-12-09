@@ -1,11 +1,13 @@
 """Browser-assisted connection and status; network work stays outside Qt's GUI."""
 from datetime import datetime
-from PyQt5.QtCore import QTimer, QUrl
-from PyQt5.QtGui import QDesktopServices
+from pathlib import Path
+import sys
+from PyQt5.QtCore import QTimer
 from PyQt5.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QFileDialog,
                             QLabel, QMessageBox, QPushButton, QVBoxLayout)
 from . import wake_upload as sharing
 from .wake_connect import ConnectionSession
+from .browser_launch import BrowserLauncher
 from .wake_service import ensure_running, enabled as recording_enabled
 
 
@@ -23,9 +25,10 @@ ERRORS = {
 class SharingDialog(QDialog):
     def __init__(self, parent=None, root=None):
         super().__init__(parent)
-        from pathlib import Path
         self.root = Path(root) if root is not None else sharing.directory()
         self.connection = None
+        self.browser = BrowserLauncher(self)
+        self.browser.failed.connect(self.browser_failed)
         self.setWindowTitle('診断ログの共有設定')
         self.resize(560, 460)
         layout = QVBoxLayout(self)
@@ -40,6 +43,10 @@ class SharingDialog(QDialog):
         self.connection_status = QLabel()
         self.connection_status.setWordWrap(True)
         layout.addWidget(self.connection_status)
+        self.prepare_browser_button = QPushButton('ブラウザーを準備する')
+        self.prepare_browser_button.clicked.connect(self.prepare_browser)
+        self.prepare_browser_button.hide()
+        layout.addWidget(self.prepare_browser_button)
         button = QPushButton('接続ファイルを読み込む…')
         button.clicked.connect(self.choose_file)
         layout.addWidget(button)
@@ -121,25 +128,50 @@ class SharingDialog(QDialog):
         desktop = self._desktop()
         if desktop is not None:
             desktop.release()
-        if not QDesktopServices.openUrl(QUrl(self.connection.url)):
-            self.stop_connection()
-            if desktop is not None:
-                desktop.set_active(True)
-            self.connection_status.setText('ブラウザーを開けませんでした。接続ファイルの読み込みも利用できます。')
+        self.prepare_browser_button.hide()
+        if not self.browser.open(self.connection.url):
+            self.browser_failed(self.browser.error)
             return
         self.connect_button.setEnabled(False)
-        self.connection_status.setText('ブラウザーで本人確認中です。この画面は開いたままにしてください。')
+        self.connection_status.setText('接続待ちです。開いたブラウザーでログインしてください。\nこの設定画面は開いたままにしてください。')
         self.connection_timer.start()
         self.lower()
         if parent is not None:
             parent.lower()
 
     def stop_connection(self, *_):
+        self.browser.cancel()
         self.connection_timer.stop()
         if self.connection is not None:
             self.connection.close()
             self.connection = None
         self.connect_button.setEnabled(True)
+
+    def browser_failed(self, error):
+        self.stop_connection()
+        if error == 'browser_missing':
+            self.connection_status.setText('対応ブラウザーが見つかりません。「ブラウザーを準備する」を押してください。')
+            self.prepare_browser_button.show()
+        else:
+            self.connection_status.setText('ブラウザーを起動できませんでした。接続を中止しました。「接続する」で再試行できます。')
+        self.raise_()
+        self.activateWindow()
+        desktop = self._desktop()
+        if desktop is not None:
+            desktop.set_active(True)
+
+    def prepare_browser(self):
+        self.stop_connection()
+        parent = self.parentWidget()
+        launch = getattr(parent, '_launch_linux_terminal', None)
+        directory = str(Path(__file__).resolve().parent.parent)
+        if launch is None or not launch(
+                ['--disable-server', '--hold', '--execute', sys.executable,
+                 '-m', 'pomera.browser_setup'], directory):
+            self.connection_status.setText('準備用の端末を開けませんでした。Linuxメニューから端末を開いてください。')
+            return
+        self.connection_status.setText('端末でブラウザーを準備します。完了後に「接続する」を押してください。')
+        self.lower()
 
     def check_connection(self):
         session = self.connection
@@ -195,6 +227,14 @@ class SharingDialog(QDialog):
         try:
             config = sharing.load_config(self.root)
             if config:
-                QDesktopServices.openUrl(QUrl(config['site_url']))
+                desktop = self._desktop()
+                if desktop is not None:
+                    desktop.release()
+                if not self.browser.open(config['site_url']):
+                    self.browser_failed(self.browser.error)
+                    return
+                self.lower()
+                if self.parentWidget() is not None:
+                    self.parentWidget().lower()
         except (OSError, sharing.SharingError):
             self.refresh()

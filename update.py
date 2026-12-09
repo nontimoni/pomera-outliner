@@ -9,6 +9,7 @@ import ast
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
+from http.client import HTTPException, IncompleteRead
 import io
 import json
 import os
@@ -16,6 +17,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import socket
+import ssl
 import stat
 import sys
 import tempfile
@@ -32,6 +34,7 @@ MAX_DOWNLOAD = 32 * 1024 * 1024
 MAX_UNPACKED = 64 * 1024 * 1024
 MAX_FILE = 8 * 1024 * 1024
 MAX_ENTRIES = 4096
+DOWNLOAD_ATTEMPTS = 3
 STATE_FILE = ".github-update.json"
 REQUIRED_FILES = {
     "launch.sh", "update.py", "update.sh", "requirements.txt",
@@ -71,21 +74,57 @@ class _GitHubRedirects(HTTPRedirectHandler):
 
 def read_remote(url, limit=MAX_DOWNLOAD):
     _check_url(url)
+    started = time.monotonic()
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        try:
+            return _read_remote_once(url, limit, started)
+        except HTTPError as error:
+            error.close()
+            if error.code not in (408, 500, 502, 503, 504):
+                raise
+            failure = error
+        except (HTTPException, URLError, OSError) as error:
+            # A certificate failure is not fixed by downloading again. Keep
+            # normal TLS validation, including when urllib wraps the error.
+            if isinstance(getattr(error, "reason", error), ssl.SSLCertVerificationError):
+                raise UpdateError("GitHubの証明書を確認できません。端末の日時と接続を確認してください。") from error
+            failure = error
+        if attempt == DOWNLOAD_ATTEMPTS:
+            raise UpdateError("GitHubから更新データを受信できませんでした（3回試行）。"
+                              "接続を確認して、もう一度更新してください。アプリは変更していません。") from failure
+        if time.monotonic() - started >= 180:
+            raise UpdateError("ダウンロードが時間切れになりました。再実行してください。") from failure
+        print(f"通信に失敗しました。更新データを最初から取り直します（{attempt + 1}/{DOWNLOAD_ATTEMPTS}）。", flush=True)
+        time.sleep(attempt)
+
+
+def _read_remote_once(url, limit, started):
+    """Discard a failed response completely; never join bytes across retries."""
     request = Request(url, headers={"User-Agent": "Pomera-Outliner-Updater",
                                    "Accept": "application/vnd.github+json"})
-    started = time.monotonic()
     with build_opener(_GitHubRedirects()).open(request, timeout=20) as response:
         _check_url(response.geturl())
+        length = response.getheader("Content-Length")
+        expected = None
+        # Chunked framing takes precedence over Content-Length.
+        if length is not None and response.getheader("Transfer-Encoding", "").lower() != "chunked":
+            if not length.isascii() or not length.isdecimal():
+                raise UpdateError("更新データのサイズ情報が不正です。")
+            expected = int(length)
+            if expected > limit:
+                raise UpdateError("更新ファイルが容量の上限を超えています。")
         result = bytearray()
         while True:
+            if time.monotonic() - started > 180:
+                raise UpdateError("ダウンロードが時間切れになりました。再実行してください。")
             chunk = response.read(min(65536, limit + 1 - len(result)))
             if not chunk:
+                if expected is not None and len(result) != expected:
+                    raise IncompleteRead(b"", max(0, expected - len(result)))
                 return bytes(result)
             result.extend(chunk)
             if len(result) > limit:
                 raise UpdateError("更新ファイルが容量の上限を超えています。")
-            if time.monotonic() - started > 180:
-                raise UpdateError("ダウンロードが時間切れになりました。再実行してください。")
 
 
 def latest_commit():

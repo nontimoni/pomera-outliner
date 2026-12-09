@@ -117,8 +117,15 @@ class SharingDialog(QDialog):
         return getattr(self.parentWidget(), 'desktop_controller', None)
 
     def connect_phone(self):
-        from .phone_ui import PhoneDialog
         self.stop_connection()
+        try:
+            from .phone_ui import PhoneDialog
+        except ImportError:
+            # Exceptions escaping a Qt clicked slot can terminate the whole
+            # editor. An incomplete install must leave manuscripts usable.
+            self.connection_status.setText('スマホ接続に必要なファイルが不足しています。\n'
+                '「ファイル → 更新して再起動」で更新し直してください。本文の編集は続けられます。')
+            return
         dialog = PhoneDialog(self, root=self.root)
         dialog.exec_()
         if dialog.connected:

@@ -1,4 +1,5 @@
 import os
+import builtins
 os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
 from pathlib import Path
 import tempfile
@@ -39,6 +40,24 @@ class PhoneDialogTests(unittest.TestCase):
                     phone.assert_called_once_with(dialog,root=Path(root))
                     phone.return_value.exec_.assert_called_once()
                     browser.assert_not_called()
+            finally:self.dispose(dialog)
+
+    def test_missing_qr_module_does_not_escape_qt_clicked_slot(self):
+        original_import=builtins.__import__
+        def missing(name,*args,**kwargs):
+            if name=='phone_ui':
+                raise ModuleNotFoundError("No module named 'pomera._qrcodegen'")
+            return original_import(name,*args,**kwargs)
+        with tempfile.TemporaryDirectory() as root:
+            sharing.save_connection(CONFIG,root)
+            dialog=SharingDialog(root=root)
+            try:
+                dialog.show()
+                with patch('builtins.__import__',side_effect=missing):
+                    dialog.connect_button.click()
+                self.assertTrue(dialog.isVisible())
+                self.assertIn('必要なファイルが不足',dialog.connection_status.text())
+                self.assertEqual(sharing.load_config(root),CONFIG)
             finally:self.dispose(dialog)
 
     def test_qr_fits_low_resolution_and_escape_closes_listener(self):

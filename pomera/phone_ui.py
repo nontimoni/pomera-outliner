@@ -5,7 +5,7 @@ from PyQt5.QtGui import QColor, QPainter
 from PyQt5.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QHBoxLayout,
                             QLabel, QPushButton, QVBoxLayout, QWidget)
 from .phone_connect import PhoneSession
-from .vendor.qrcodegen import QrCode
+from ._qrcodegen import QrCode
 from . import wake_upload as sharing
 from .wake_service import ensure_running
 

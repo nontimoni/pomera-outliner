@@ -32,14 +32,17 @@ class SharingDialog(QDialog):
         self.setWindowTitle('診断ログの共有設定')
         self.resize(560, 460)
         layout = QVBoxLayout(self)
-        description = QLabel('「接続する」でブラウザーを開き、必要なら本人のアカウントでログインします。\n'
-                             'ファイルのダウンロード・選択は不要です。\n'
+        description = QLabel('スマホでQRコードを読み、本人のアカウントでログインします。\n'
+                             '同じWi-Fiに接続してください。ポメラのブラウザーは不要です。\n'
                              '原稿・入力した文字は送信しません。')
         description.setWordWrap(True)
         layout.addWidget(description)
-        self.connect_button = QPushButton('接続する')
-        self.connect_button.clicked.connect(self.connect_browser)
+        self.connect_button = QPushButton('スマホで接続する（QRコード）')
+        self.connect_button.clicked.connect(self.connect_phone)
         layout.addWidget(self.connect_button)
+        self.browser_button = QPushButton('この端末のブラウザーで接続する（従来の方法）')
+        self.browser_button.clicked.connect(self.connect_browser)
+        layout.addWidget(self.browser_button)
         self.connection_status = QLabel()
         self.connection_status.setWordWrap(True)
         layout.addWidget(self.connection_status)
@@ -92,7 +95,7 @@ class SharingDialog(QDialog):
             self.open_site.setEnabled(config is not None)
             self.destination.setText('送信先：' + config['site_url'] if config else '未接続です。')
             if not config:
-                self.status.setText('「接続する」で初回の設定をすると、残っている記録も自動送信します。')
+                self.status.setText('「スマホで接続する」で初回設定すると、残っている記録も自動送信します。')
                 return
             last = status.get('last_success')
             try:
@@ -112,6 +115,15 @@ class SharingDialog(QDialog):
 
     def _desktop(self):
         return getattr(self.parentWidget(), 'desktop_controller', None)
+
+    def connect_phone(self):
+        from .phone_ui import PhoneDialog
+        self.stop_connection()
+        dialog = PhoneDialog(self, root=self.root)
+        dialog.exec_()
+        if dialog.connected:
+            self.connection_status.setText('接続しました。残っている記録を自動送信します。')
+        self.refresh()
 
     def connect_browser(self):
         if self.connection is not None:
@@ -133,6 +145,7 @@ class SharingDialog(QDialog):
             self.browser_failed(self.browser.error)
             return
         self.connect_button.setEnabled(False)
+        self.browser_button.setEnabled(False)
         self.connection_status.setText('接続待ちです。開いたブラウザーでログインしてください。\nこの設定画面は開いたままにしてください。')
         self.connection_timer.start()
         self.lower()
@@ -146,6 +159,7 @@ class SharingDialog(QDialog):
             self.connection.close()
             self.connection = None
         self.connect_button.setEnabled(True)
+        self.browser_button.setEnabled(True)
 
     def browser_failed(self, error):
         self.stop_connection()

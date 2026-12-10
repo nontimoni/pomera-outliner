@@ -148,6 +148,29 @@ class SystemControlsGuiTests(unittest.TestCase):
         self.assertTrue(self.window.isVisible())
         self.launch.assert_called_once_with("/usr/bin/xfce4-terminal", ["--disable-server", "--window"], str(self.window.workspace.directory))
 
+    def test_sleep_trial_menu_saves_then_starts_isolated_helper(self):
+        self.window.view.title_edit.insert("追記")
+        self.window.timer.stop()
+        menu = next(a.menu() for a in self.window.command_menu.actions() if a.text() == "Linux")
+        action, = [a for a in menu.actions() if a.text() == "スリープ試験版を準備…"]
+        self.launch.assert_not_called()
+        menu.setActiveAction(action)
+        QTest.keyClick(menu, Qt.Key_Return)
+        self.assertIn("追記", self.store.load().nodes[self.window.outline.selected_id].text)
+        root = Path(__file__).resolve().parents[1]
+        self.launch.assert_called_once_with(
+            "/usr/bin/xfce4-terminal",
+            ["--disable-server", "--window", "--execute", sys.executable,
+             "-I", "-u", str(root / "pomera/dm200_trial.py")], str(root))
+        self.assertIn(("release",), self.desktop.calls)
+        self.assertTrue(self.window.isVisible())
+
+    def test_sleep_trial_stops_if_saving_any_tab_fails(self):
+        with patch.object(self.window, "_save_open_tabs", return_value=False):
+            self.assertFalse(self.window.prepare_sleep_trial())
+        self.launch.assert_not_called()
+        self.assertFalse(self.desktop.calls)
+
     def test_terminal_failure_stays_in_editor_and_reacquires_guard(self):
         self.launch.return_value = (False, 0)
         self.assertFalse(self.window.open_linux_terminal())
@@ -211,6 +234,7 @@ class SystemControlsGuiTests(unittest.TestCase):
             self.window = MainWindow(self.store.load(), self.store)
         self.assertFalse(self.window.linux_terminal_action.isVisible())
         self.assertFalse(self.window.linux_desktop_action.isVisible())
+        self.assertNotIn("Linux", [a.text() for a in self.window.command_menu.actions()])
         self.assertTrue(all(not a.isEnabled() for a in self.window.brightness_actions))
 
     def test_keyboard_control_failure_is_nonmodal_and_clears_on_recovery(self):

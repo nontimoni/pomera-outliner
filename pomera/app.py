@@ -986,6 +986,8 @@ class MainWindow(QMainWindow):
             from .wifi_ui import WifiController
             self.wifi_controller = WifiController(self)
             self.wifi_controller.attach(linux_menu.addMenu('Wi-Fi'))
+            # Temporary DM200 trial. No network or SD access until explicitly selected.
+            linux_menu.addAction('スリープ試験版を準備…', self.prepare_sleep_trial)
             from .wake_service import enabled, supported
             self.wake_recording_action = linux_menu.addAction('復帰の自動記録')
             self.wake_recording_action.setCheckable(True)
@@ -1180,6 +1182,17 @@ class MainWindow(QMainWindow):
 
     def open_linux_terminal(self):
         return self._launch_linux_terminal(["--disable-server", "--window"], str(self.workspace.directory))
+
+    def prepare_sleep_trial(self):
+        helper = Path(__file__).resolve().with_name("dm200_trial.py")
+        if not helper.is_file():
+            QMessageBox.warning(self, "試験版を準備できません", "「ファイル → 更新して再起動」を実行してください。")
+            return False
+        if not self._save_open_tabs():
+            return False
+        return self._launch_linux_terminal(
+            ["--disable-server", "--window", "--execute", sys.executable, "-I", "-u", str(helper)],
+            str(helper.parent.parent))
 
     def configure_quiet_boot(self, action):
         directory = str(Path(__file__).resolve().parent.parent)

@@ -541,10 +541,11 @@ def run_monitor(args):
             self.last_upload = time.monotonic()
             try:
                 if __package__:
-                    from .suspend_trace import collect, TraceError
+                    from .suspend_trace import collect, report_collection_status, TraceError
                 else:
-                    from suspend_trace import collect, TraceError
+                    from suspend_trace import collect, report_collection_status, TraceError
                 failures = collect(recorder.path.parent)
+                report_collection_status(recorder.path.parent, failures)
                 if failures:
                     self.note('suspend_trace_unavailable', failed_results=failures)
             except (OSError, ValueError, KeyError, RuntimeError, TraceError) as error:

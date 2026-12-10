@@ -488,14 +488,15 @@ def collect(root):
         import wake_upload as sharing
     root = sharing.private_dir(root)
     errors = 0
-    for path in sorted(DATA.glob('*t[0-2].json'))[:30]:
+    for path in result_paths(root):
         match = RESULT.fullmatch(path.name)
-        if match is None or path.lstat().st_uid != os.getuid():
-            continue
         dest = root / ('incident-' + path.stem + '.jsonl')
         if dest.exists() or sharing.is_preserved(dest):
             continue
         try:
+            info = path.lstat()
+            if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode):
+                raise TraceError('invalid_result_owner_or_type')
             report = read_json(path)
             if (not isinstance(report, dict) or report.get('event') != 'suspend_trace' or
                     report.get('protocol') != 1 or report.get('session') != match[1] or
@@ -508,9 +509,91 @@ def collect(root):
                           utc=stamp, incident=dest.name)
             raw = ''.join(json.dumps(row, allow_nan=False) + '\n' for row in (marker, report)).encode()
             atomic(dest, raw)
+        except FileNotFoundError:
+            continue  # This attempt has not produced a result yet.
         except (OSError, ValueError, TypeError, KeyError, TraceError):
             errors += 1
     return errors
+
+
+def current_session(root):
+    try:
+        session = read_json(Path(root) / 'power-study-active.json', 512)
+    except FileNotFoundError:
+        return None
+    if not isinstance(session, str) or not SESSION.fullmatch(session):
+        raise TraceError('invalid_session')
+    return session
+
+
+def result_paths(root):
+    # DATA is root-owned 0711: we can open a known filename but cannot list it.
+    # Never use glob on DATA: pathlib silently treats EACCES as an empty list.
+    # The active ID covers a first attempt before any battery report exists;
+    # local study histories also recover results from previous sessions.
+    sessions = set()
+    for path in Path(root).glob('power-study-*.json'):
+        session = path.name[len('power-study-'):-len('.json')]
+        if SESSION.fullmatch(session):
+            sessions.add(session)
+    session = current_session(root)
+    if session:
+        sessions.add(session)
+    return [DATA / f'{session}t{index}.json'
+            for session in sorted(sessions) for index in range(LIMIT)]
+
+
+def report_collection_status(root, failures=0):
+    """Publish readiness once per state/version/session, without a sleep test."""
+    if __package__:
+        from . import __version__, wake_upload as sharing
+    else:
+        from __init__ import __version__
+        import wake_upload as sharing
+    root = sharing.private_dir(root)
+    session = current_session(root)
+    prepared = (INSTALLED.is_file() and not INSTALLED.is_symlink() and
+                HOOK.is_file() and not HOOK.is_symlink() and os.access(HOOK, os.X_OK))
+    imported = 0
+    if session:
+        imported = sum((root / f'incident-{session}t{i}.jsonl').is_file() or
+                       sharing.is_preserved(root / f'incident-{session}t{i}.jsonl')
+                       for i in range(LIMIT))
+    state = ('import_failed' if failures else 'results_imported' if imported else
+             'not_prepared' if not prepared else 'inactive' if not session else 'waiting_for_resume')
+    stamp = datetime.now(timezone.utc).isoformat(timespec='milliseconds')
+    status = dict(event='suspend_trace_status', protocol=1, utc=stamp,
+                  app_version=__version__, session=session, state=state,
+                  helper_present=prepared, imported_results=imported, import_failures=failures)
+    write_json(root / 'suspend-trace-status.json', status)
+    # Four possible phases per active session/version. Repeated polling and
+    # restarts reuse the same immutable incident, including after it was sent.
+    if session:
+        dest = root / f'incident-{session}d{__version__.replace(".", "")}-{state}.jsonl'
+        if not dest.exists() and not sharing.is_preserved(dest):
+            marker = dict(event='observation_marker', source='automatic_suspend_trace_status',
+                          utc=stamp, incident=dest.name)
+            raw = ''.join(json.dumps(row, allow_nan=False) + '\n' for row in (marker, status)).encode()
+            atomic(dest, raw)
+
+
+def collection_status_text(root):
+    """A small cached status for the sharing dialog; no tracing or network."""
+    try:
+        status = read_json(Path(root) / 'suspend-trace-status.json', 4096)
+        state = status.get('state')
+        labels = {
+            'not_prepared': '休止記録：未準備。「Linux → 休止中の記録を準備…」を実行してください。',
+            'waiting_for_resume': '休止記録：次の休止・復帰待ち（時間経過だけでは作成されません）。',
+            'inactive': '休止記録：電池の自動測定が停止中です。',
+            'import_failed': '休止記録：取り込みに失敗しています。自動で再試行します。',
+            'results_imported': '休止記録：{}件を取り込み済み。'.format(status.get('imported_results', 0)),
+        }
+        return labels.get(state, '休止記録：状態を確認できません。')
+    except FileNotFoundError:
+        return '休止記録：収集プロセスからの状態確認待ちです。'
+    except (OSError, ValueError, TypeError, AttributeError, TraceError):
+        return '休止記録：状態を確認できません。'
 
 
 def main():

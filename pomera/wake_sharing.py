@@ -9,6 +9,7 @@ from . import wake_upload as sharing
 from .wake_connect import ConnectionSession
 from .browser_launch import BrowserLauncher
 from .wake_service import ensure_running, enabled as recording_enabled
+from .suspend_trace import collection_status_text
 
 
 ERRORS = {
@@ -103,6 +104,7 @@ class SharingDialog(QDialog):
             except (TypeError, ValueError):
                 last = '確認できません'
             text = '送信待ち：{}件\n最終送信：{}'.format(len(sharing.queued(self.root)), last)
+            text += '\n' + collection_status_text(self.root)
             if queue_error:
                 text += '\n' + ERRORS.get(queue_error, '送信できません。記録を保持して再試行します。')
             if not recording_enabled():

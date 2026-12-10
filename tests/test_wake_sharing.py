@@ -18,6 +18,25 @@ class SharingDialogTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls): cls.app=QApplication.instance() or QApplication([])
 
+    def test_collection_status_is_separate_from_an_empty_upload_queue(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            up.save_connection(CONFIG, root)
+            dialog = SharingDialog(root=root)
+            try:
+                for state, label in [('not_prepared', '未準備'),
+                                     ('waiting_for_resume', '次の休止・復帰待ち'),
+                                     ('import_failed', '取り込みに失敗'),
+                                     ('results_imported', '2件を取り込み済み')]:
+                    up.write_json(root / 'suspend-trace-status.json',
+                                  dict(state=state, imported_results=2))
+                    dialog.refresh()
+                    self.assertIn('送信待ち：0件', dialog.status.text())
+                    self.assertIn(label, dialog.status.text())
+            finally:
+                dialog.close(); dialog.deleteLater()
+                self.app.sendPostedEvents(None, QEvent.DeferredDelete)
+
     def test_import_pause_status_and_destination_without_gui_network(self):
         with tempfile.TemporaryDirectory() as root, patch('pomera.wake_sharing.ensure_running') as start:
             root=Path(root); source=root/'download.json'; source.write_text(json.dumps(CONFIG))

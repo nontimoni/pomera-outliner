@@ -278,6 +278,110 @@ class HookTests(unittest.TestCase):
         st.collect(self.logs)
         self.assertEqual(len(list(self.logs.glob('incident-*.jsonl'))), 1)
 
+    @unittest.skipIf(os.geteuid() == 0, 'requires an unprivileged reader')
+    def test_import_from_search_only_directory_recovers_existing_result(self):
+        self.mock_capture()
+        st.run_hook('pre', 'suspend')
+        st.run_hook('post', 'suspend')
+        result = self.results()[0]
+        original = result.read_bytes()
+        # Root owns the real 0711 directory. For this unprivileged fixture,
+        # remove owner read/write too, leaving the same effective search access.
+        self.data.chmod(0o111)
+        try:
+            with self.assertRaises(PermissionError):
+                list(self.data.iterdir())
+            self.assertEqual(st.collect(self.logs), 0)
+            incidents = list(self.logs.glob('incident-*.jsonl'))
+            self.assertEqual(len(incidents), 1)
+            self.assertEqual(result.read_bytes(), original)
+            st.collect(self.logs)
+            self.assertEqual(len(list(self.logs.glob('incident-*.jsonl'))), 1)
+        finally:
+            self.data.chmod(0o700)
+
+    def test_previous_study_result_is_recovered_after_session_change(self):
+        self.mock_capture()
+        st.run_hook('pre', 'suspend')
+        st.run_hook('post', 'suspend')
+        st.write_json(self.logs / f'power-study-{SESSION}.json', [])
+        st.write_json(self.logs / ps.SESSION, '20300102-010203-112233445566')
+        self.assertEqual(st.collect(self.logs), 0)
+        self.assertTrue((self.logs / f'incident-{SESSION}t0.jsonl').is_file())
+        (self.logs / ps.SESSION).unlink()
+        self.assertEqual(len(st.result_paths(self.logs)), 3)
+
+    @unittest.skipIf(os.geteuid() == 0, 'requires an unprivileged reader')
+    def test_unreadable_result_is_an_error_not_an_empty_success(self):
+        self.mock_capture()
+        st.run_hook('pre', 'suspend')
+        st.run_hook('post', 'suspend')
+        result = self.results()[0]
+        result.chmod(0)
+        try:
+            self.assertEqual(st.collect(self.logs), 1)
+        finally:
+            result.chmod(0o600)
+        self.assertEqual(st.collect(self.logs), 0)
+        self.assertEqual(len(list(self.logs.glob('incident-*.jsonl'))), 1)
+
+    def test_missing_results_are_pending_and_symlinks_are_rejected(self):
+        self.assertEqual(st.collect(self.logs), 0)
+        (self.data / f'{SESSION}t0.json').symlink_to(self.data / 'config.json')
+        self.assertEqual(st.collect(self.logs), 1)
+        self.assertFalse(list(self.logs.glob('incident-*.jsonl')))
+
+    def test_readiness_is_reported_without_waiting_for_suspend_and_deduplicated(self):
+        installed, hook = self.base / 'helper', self.base / 'hook'
+        config = {'format':'pomera-diagnostics-v1', 'site_url':'https://test.invalid',
+                  'site_token':'placeholder-0000000000', 'upload_token':'7'*64}
+        up.save_connection(config, self.logs)
+        with patch.multiple(st, INSTALLED=installed, HOOK=hook):
+            st.report_collection_status(self.logs)
+            self.assertIn('未準備', st.collection_status_text(self.logs))
+            installed.write_text('synthetic helper')
+            hook.write_text('synthetic hook')
+            hook.chmod(0o700)
+            for _ in range(3):
+                st.report_collection_status(self.logs)
+            self.assertIn('次の休止・復帰待ち', st.collection_status_text(self.logs))
+            st.report_collection_status(self.logs, 1)
+            self.assertIn('取り込みに失敗', st.collection_status_text(self.logs))
+            incidents = list(self.logs.glob('incident-*.jsonl'))
+            self.assertEqual(len(incidents), 3)
+            for path in incidents:
+                self.assertTrue(up.NAME.fullmatch(path.name))
+                marker, status = [json.loads(s) for s in path.read_text().splitlines()]
+                self.assertEqual(marker['source'], 'automatic_suspend_trace_status')
+                self.assertEqual(status['event'], 'suspend_trace_status')
+                self.assertNotIn(str(self.home), path.read_text())
+                self.assertNotIn(config['site_token'], path.read_text())
+                up.enqueue(path)
+                receipt = up.private_dir(self.logs / 'sent') / (path.name + '.json')
+                up.write_json(receipt, {})
+                (self.logs / 'outbox' / path.name).unlink()
+                path.unlink()
+            st.report_collection_status(self.logs)
+            st.report_collection_status(self.logs, 1)
+            self.assertFalse(list(self.logs.glob('incident-*.jsonl')))
+            (self.logs / ps.SESSION).unlink()
+            st.report_collection_status(self.logs)
+            self.assertIn('停止中', st.collection_status_text(self.logs))
+            self.assertFalse(list(self.logs.glob('incident-*.jsonl')))
+
+    def test_readiness_includes_recovered_results_without_replacing_measurement(self):
+        self.mock_capture()
+        st.run_hook('pre', 'suspend')
+        st.run_hook('post', 'suspend')
+        st.collect(self.logs)
+        measurement = self.logs / f'incident-{SESSION}t0.jsonl'
+        original = measurement.read_bytes()
+        st.report_collection_status(self.logs)
+        self.assertIn('1件を取り込み済み', st.collection_status_text(self.logs))
+        self.assertEqual(measurement.read_bytes(), original)
+        marker, status = [json.loads(s) for s in next(self.logs.glob(f'incident-{SESSION}d*.jsonl')).read_text().splitlines()]
+        self.assertEqual(status['imported_results'], 1)
+
     def test_bad_result_does_not_block_other_finalized_results(self):
         self.mock_capture()
         for _ in range(2):
@@ -411,6 +515,22 @@ class SetupTests(unittest.TestCase):
                      ['-I', str(Path(st.__file__).resolve()), '--help']):
             result = subprocess.run([st.sys.executable, *args], capture_output=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr.decode())
+
+    def test_detached_recorder_can_import_status_helper_without_package(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            st.write_json(Path(tmp) / ps.SESSION, SESSION)
+            code = ('import sys; from pathlib import Path; '
+                    'sys.path.insert(0, sys.argv[1]); import suspend_trace as st; '
+                    'st.INSTALLED=Path(sys.argv[2])/"absent-helper"; '
+                    'st.HOOK=Path(sys.argv[2])/"absent-hook"; '
+                    'st.report_collection_status(Path(sys.argv[2]))')
+            result = subprocess.run([st.sys.executable, '-I', '-c', code,
+                                     str(Path(st.__file__).parent), tmp],
+                                    capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            report = st.read_json(Path(tmp) / 'suspend-trace-status.json')
+            self.assertEqual(report['state'], 'not_prepared')
+            self.assertEqual(report['session'], SESSION)
 
 
 if __name__ == '__main__':

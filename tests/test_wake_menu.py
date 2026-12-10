@@ -20,6 +20,40 @@ class WakeMenuTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux suspend tracing')
+    def test_trace_preparation_saves_and_launches_one_helper_then_refreshes_state(self):
+        from pomera.power_study import set_active
+        with tempfile.TemporaryDirectory() as root, \
+             patch('pomera.wake_service.log_directory', return_value=Path(root)), \
+             patch('pomera.wake_service.supported', return_value=True), \
+             patch('pomera.wake_service.ensure_running', return_value=True):
+            outline = Outline()
+            store = AtomicStore(Path(root) / 'document.json')
+            store.save(outline)
+            window = MainWindow(outline, store)
+            try:
+                action = next(a for a in window.findChildren(QAction)
+                              if a.text() == '休止中の記録を準備…')
+                with patch.object(window, '_save_open_tabs', return_value=True) as save, \
+                     patch.object(window, '_launch_linux_terminal', return_value=True) as launch:
+                    action.trigger()
+                    save.assert_called_once_with()
+                    arguments, directory = launch.call_args.args
+                    self.assertEqual(arguments[-3:], ['-m', 'pomera.suspend_trace', '--setup'])
+                    self.assertTrue((Path(directory) / 'pomera/suspend_trace.py').is_file())
+                    launch.reset_mock()
+                    save.return_value = False
+                    action.trigger()
+                    launch.assert_not_called()
+                self.assertFalse(window.power_study_action.isChecked())
+                set_active(root, True)  # external setup process enabled the study
+                window.command_menu.aboutToShow.emit()
+                self.assertTrue(window.power_study_action.isChecked())
+            finally:
+                window.close()
+                window.deleteLater()
+                self.app.sendPostedEvents(None, QEvent.DeferredDelete)
+
     @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux diagnostic shortcut')
     def test_editor_routes_shortcut_to_marker_without_inserting_text(self):
         with tempfile.TemporaryDirectory() as root, \

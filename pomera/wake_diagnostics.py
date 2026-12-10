@@ -539,6 +539,16 @@ def run_monitor(args):
             if self.stopped or self.upload_process is not None:
                 return
             self.last_upload = time.monotonic()
+            try:
+                if __package__:
+                    from .suspend_trace import collect, TraceError
+                else:
+                    from suspend_trace import collect, TraceError
+                failures = collect(recorder.path.parent)
+                if failures:
+                    self.note('suspend_trace_unavailable', failed_results=failures)
+            except (OSError, ValueError, KeyError, RuntimeError, TraceError) as error:
+                self.note('suspend_trace_unavailable', error=type(error).__name__)
             if not recorder.queue_closed():
                 return
             process = QProcess(self)
@@ -604,6 +614,8 @@ def run_monitor(args):
             if not sleeping:
                 QTimer.singleShot(1000, lambda: self.take_snapshot("resume+1s"))
                 QTimer.singleShot(3000, lambda: self.take_snapshot("resume+3s"))
+                if automatic:
+                    QTimer.singleShot(3000, self.start_upload)
 
         @pyqtSlot(str, "QVariantMap", "QStringList")
         def lid_changed(self, interface, changed, invalidated):

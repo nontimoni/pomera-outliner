@@ -1005,6 +1005,9 @@ class MainWindow(QMainWindow):
             except (OSError, ValueError, RuntimeError):
                 pass
             self.power_study_action.triggered.connect(self.set_power_study)
+            linux_menu.aboutToShow.connect(self.refresh_power_study)
+            trace_action = linux_menu.addAction('休止中の記録を準備…', self.prepare_suspend_trace)
+            trace_action.setEnabled(wake_supported)
             marker_action = linux_menu.addAction('復帰の症状を記録', self.mark_wake_problem)
             marker_action.setEnabled(wake_supported)
             # When the editor owns the X11 keyboard grab the recorder's passive
@@ -1021,6 +1024,8 @@ class MainWindow(QMainWindow):
             action.setVisible(linux)
         self._create_command_menu((file_menu, edit_menu, view_menu, linux_menu) if linux
                                   else (file_menu, edit_menu, view_menu))
+        if linux:
+            self.command_menu.aboutToShow.connect(self.refresh_power_study)
         # Menu-only shortcuts are disabled when the menu bar is hidden.
         # Associate them with the window too, so saving and tab navigation
         # remain available in the writing-only fullscreen view.
@@ -1131,6 +1136,14 @@ class MainWindow(QMainWindow):
             self.power_study_action.setChecked(not checked)
             QMessageBox.warning(self, '電池の自動測定', str(error))
 
+    def refresh_power_study(self):
+        from .power_study import session_id
+        from .wake_service import log_directory
+        try:
+            self.power_study_action.setChecked(bool(session_id(log_directory())))
+        except (OSError, ValueError, RuntimeError):
+            pass
+
     def open_wake_records(self):
         from PyQt5.QtCore import QUrl
         from PyQt5.QtGui import QDesktopServices
@@ -1216,6 +1229,14 @@ class MainWindow(QMainWindow):
         return self._launch_linux_terminal(
             ["--disable-server", "--window", "--execute", sys.executable, "-I", "-u", str(helper)],
             str(helper.parent.parent))
+
+    def prepare_suspend_trace(self):
+        if not self._save_open_tabs():
+            return False
+        directory = Path(__file__).resolve().parent.parent
+        return self._launch_linux_terminal(
+            ['--disable-server', '--window', '--execute', sys.executable,
+             '-m', 'pomera.suspend_trace', '--setup'], str(directory))
 
     def configure_quiet_boot(self, action):
         directory = str(Path(__file__).resolve().parent.parent)

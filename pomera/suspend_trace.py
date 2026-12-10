@@ -1,0 +1,552 @@
+#!/usr/bin/python3 -I
+"""Bounded DM200 suspend tracing. The installed copy uses only the stdlib.
+
+Root owns the system-sleep hook and the trace instances. The desktop recorder
+imports the numeric summaries after resume using its existing private outbox.
+"""
+import argparse
+from bisect import bisect_right
+from collections import Counter
+from datetime import datetime, timezone
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import pwd
+import re
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+
+SIGNATURE = b'#!/usr/bin/python3 -I\n"""Bounded DM200 suspend tracing.'
+INSTALLED = Path('/usr/local/lib/pomera-outliner/suspend_trace.py')
+HOOK = Path('/usr/lib/systemd/system-sleep/pomera-suspend-trace')
+DATA = Path('/var/lib/pomera-suspend-trace')
+MODEL = Path('/sys/firmware/devicetree/base/model')
+TRACE_ROOTS = (Path('/sys/kernel/tracing'), Path('/sys/kernel/debug/tracing'))
+SESSION = re.compile(r'[0-9]{8}-[0-9]{6}-[0-9a-f]{12}\Z')
+RESULT = re.compile(r'([0-9]{8}-[0-9]{6}-[0-9a-f]{12})t([0-2])\.json\Z')
+LIMIT = 3
+MAX_RESULT = 256 * 1024
+MAX_TRACE = 4 * 1024 * 1024
+EVENTS = {'phases': ('power/suspend_resume',),
+          'activity': ('power/cpu_idle', 'irq/irq_handler_entry', 'irq/irq_handler_exit')}
+PHASES = {'suspend_enter', 'suspend_exit', 'suspend_prepare', 'suspend', 'resume',
+          'machine_suspend', 'timekeeping_freeze', 'dpm_prepare', 'dpm_suspend',
+          'dpm_suspend_late', 'dpm_suspend_noirq', 'dpm_resume_noirq',
+          'dpm_resume_early', 'dpm_resume', 'dpm_complete', 'freeze_processes',
+          'thaw_processes', 'syscore_suspend', 'syscore_resume', 'CPU_OFF', 'CPU_ON'}
+LINE = re.compile(r'\[(\d+)\]\s+\S+\s+(\d+\.\d+):\s+'
+                  r'(suspend_resume|cpu_idle|irq_handler_entry|irq_handler_exit):\s+(.*)')
+PHASE = re.compile(r'(\w+)\[(-?\d+)\]\s+(begin|end)\Z')
+
+
+class TraceError(Exception):
+    pass
+
+
+def read_json(path, limit=MAX_RESULT):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise TraceError('invalid_file')
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise TraceError('file_too_large')
+    return json.loads(raw)
+
+
+def atomic(path, data, mode=0o600, uid=None):
+    fd, temporary = tempfile.mkstemp(prefix='.trace-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            os.fchmod(stream.fileno(), mode)
+            if uid is not None:
+                os.fchown(stream.fileno(), uid, -1)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def write_json(path, value, uid=None):
+    raw = json.dumps(value, allow_nan=False).encode() + b'\n'
+    if len(raw) > MAX_RESULT:
+        raise TraceError('result_too_large')
+    atomic(path, raw, uid=uid)
+
+
+def value(path):
+    try:
+        return path.read_text()[:1024].strip()
+    except OSError as error:
+        return {'errno': error.errno}
+
+
+def endpoint():
+    return {'utc': datetime.now(timezone.utc).isoformat(timespec='milliseconds'),
+            'boottime': time.clock_gettime(time.CLOCK_BOOTTIME),
+            'monotonic': time.monotonic(),
+            'boot_id': value(Path('/proc/sys/kernel/random/boot_id')),
+            'success': value(Path('/sys/power/suspend_stats/success')),
+            'mem_sleep': value(Path('/sys/power/mem_sleep')),
+            'wakeup_irq': value(Path('/sys/power/pm_wakeup_irq'))}
+
+
+def trace_root():
+    for path in TRACE_ROOTS:
+        if (path / 'instances').is_dir():
+            return path
+    # Some distributions expose tracefs without mounting it. This is a runtime
+    # mount, performed only by the explicitly installed root helper.
+    if TRACE_ROOTS[0].is_dir():
+        subprocess.run(['/usr/bin/mount', '-t', 'tracefs', 'tracefs', str(TRACE_ROOTS[0])],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=3, check=False)
+        if (TRACE_ROOTS[0] / 'instances').is_dir():
+            return TRACE_ROOTS[0]
+    raise TraceError('tracefs_unavailable')
+
+
+def instance(root, kind):
+    return root / 'instances' / ('pomera_suspend_' + kind)
+
+
+def cleanup(root):
+    """Disable events as well as tracing, including after a partial setup."""
+    errors = []
+    for kind in EVENTS:
+        path = instance(root, kind)
+        if not path.exists():
+            continue
+        for name in ('tracing_on', 'events/enable'):
+            try:
+                (path / name).write_text('0')
+            except OSError:
+                errors.append(kind + '_disable_failed')
+        try:
+            path.rmdir()  # tracefs removes the instance's virtual files
+        except OSError:
+            errors.append(kind + '_remove_failed')
+    return errors
+
+
+def arm(root):
+    # The phase buffer is separate so a busy IRQ cannot erase sleep boundaries.
+    result = {'enabled': [], 'missing': [], 'clock': None}
+    for kind, events in EVENTS.items():
+        path = instance(root, kind)
+        path.mkdir()
+        (path / 'tracing_on').write_text('0')
+        (path / 'events/enable').write_text('0')
+        if (path / 'current_tracer').exists():
+            (path / 'current_tracer').write_text('nop')
+        (path / 'buffer_size_kb').write_text('64' if kind == 'phases' else '256')
+        clocks = (path / 'trace_clock').read_text().replace('[', '').replace(']', '').split()
+        if result['clock'] is None:
+            result['clock'] = 'boot' if 'boot' in clocks else 'global'
+        if result['clock'] not in clocks:
+            raise TraceError('shared_trace_clock_unavailable')
+        (path / 'trace_clock').write_text(result['clock'])
+        for option, setting in (('context-info', '1'), ('irq-info', '1'), ('latency-format', '0'),
+                                ('overwrite', '1'), ('record-cmd', '0')):
+            control = path / 'options' / option
+            if control.exists():
+                control.write_text(setting)
+        for event in events:
+            control = path / 'events' / event / 'enable'
+            if control.exists():
+                control.write_text('1')
+                result['enabled'].append(event)
+            else:
+                result['missing'].append(event)
+        (path / 'trace').write_text('')
+    if 'power/suspend_resume' not in result['enabled']:
+        raise TraceError('suspend_tracepoint_unavailable')
+    for kind in EVENTS:
+        (instance(root, kind) / 'tracing_on').write_text('1')
+    return result
+
+
+def read_trace(path):
+    with (path / 'trace').open('r', errors='replace') as stream:
+        raw = stream.read(MAX_TRACE + 1)
+    stats = {}
+    for file in sorted((path / 'per_cpu').glob('cpu[0-9]*/stats'))[:64]:
+        counters = {}
+        for line in file.read_text()[:4096].splitlines():
+            name, _, number = line.partition(':')
+            if name in ('entries', 'overrun', 'commit overrun', 'dropped events') and number.strip().isdigit():
+                counters[name] = int(number)
+        stats[file.parent.name] = counters
+    return raw[:MAX_TRACE], {'truncated': len(raw) > MAX_TRACE, 'per_cpu': stats}
+
+
+def records(raw):
+    for line in raw.splitlines():
+        if line.startswith('#') or not line.strip():
+            continue
+        match = LINE.search(line)
+        if match:
+            cpu, stamp, event, payload = match.groups()
+            parsed = float(stamp)
+            yield (int(cpu), parsed, event, payload) if math.isfinite(parsed) else None
+        else:
+            yield None
+
+
+def lost(quality):
+    stats = quality['per_cpu']
+    return (quality['truncated'] or not stats or
+            any('overrun' not in row or any(row.get(key, 0) > 0 for key in
+                ('overrun', 'commit overrun', 'dropped events')) for row in stats.values()))
+
+
+def summarize(phases_raw, activity_raw, phase_quality, activity_quality, capabilities):
+    phases, windows, issues = [], [], set()
+    opened = None
+    for row in records(phases_raw):
+        if row is None:
+            issues.add('unparsed_phase')
+            continue
+        cpu, stamp, event, payload = row
+        match = PHASE.fullmatch(payload) if event == 'suspend_resume' else None
+        if not match:
+            issues.add('unparsed_phase')
+            continue
+        action, val, edge = match.groups()
+        if action in PHASES and len(phases) < 512:
+            phases.append(dict(time=stamp, cpu=cpu, action=action, value=int(val), edge=edge))
+        elif len(phases) >= 512:
+            issues.add('phase_limit')
+        if action == 'machine_suspend':
+            if edge == 'begin':
+                if opened is not None:
+                    issues.add('nested_boundary')
+                opened = stamp
+            elif opened is None or stamp < opened:
+                issues.add('unmatched_boundary')
+            else:
+                if len(windows) < 512:
+                    windows.append((opened, stamp))
+                else:
+                    issues.add('window_limit')
+                opened = None
+    if opened is not None:
+        issues.add('unmatched_boundary')
+    if not windows:
+        issues.add('machine_suspend_not_observed')
+    if lost(phase_quality):
+        issues.add('phase_data_loss')
+    if lost(activity_quality):
+        issues.add('activity_data_loss')
+    if capabilities['missing']:
+        issues.add('tracepoints_missing')
+    starts = [start for start, end in windows]
+    if starts != sorted(starts):
+        issues.add('unordered_boundaries')
+        windows = []
+        starts = []
+    counts = Counter()
+    ranges = {}
+    first = last = None
+    outside = 0
+    for row in records(activity_raw):
+        if row is None:
+            issues.add('unparsed_activity')
+            continue
+        cpu, stamp, event, payload = row
+        index = bisect_right(starts, stamp) - 1
+        if index < 0 or not windows[index][0] < stamp < windows[index][1]:
+            outside += 1
+            continue
+        field = re.search(r'\b(state|irq)=(-?\d+)\b', payload)
+        if field is None or (event == 'cpu_idle') != (field[1] == 'state'):
+            issues.add('unparsed_activity')
+            continue
+        key = (event, cpu, int(field[2]))
+        if key not in counts and len(counts) >= 1024:
+            issues.add('counter_limit')
+            continue
+        counts[key] += 1
+        if key in ranges:
+            ranges[key] = (min(ranges[key][0], stamp), max(ranges[key][1], stamp))
+        else:
+            ranges[key] = (stamp, stamp)
+        first = stamp if first is None else min(first, stamp)
+        last = stamp if last is None else max(last, stamp)
+    return {'phases': phases, 'machine_windows': windows[:512],
+            'counts_inside_machine_suspend': [dict(event=e, cpu=c, value=v, count=n,
+                first_time=ranges[(e, c, v)][0], last_time=ranges[(e, c, v)][1])
+                for (e, c, v), n in sorted(counts.items())],
+            'first_activity_time': first, 'last_activity_time': last,
+            'outside_events': outside, 'issues': sorted(set(issues)),
+            'phase_quality': phase_quality, 'activity_quality': activity_quality}
+
+
+def result_file(pending):
+    return DATA / (pending['session'] + 't' + str(pending['index']) + '.json')
+
+
+def finish(pending, after, status, **fields):
+    report = {**pending, 'after': after, 'status': status, **fields,
+              'event': 'suspend_trace', 'protocol': 1}
+    # Paths, usernames and the numeric UID are only for local administration.
+    uid = report.pop('uid')
+    write_json(result_file(pending), report, uid=uid)
+    (DATA / 'pending.json').unlink(missing_ok=True)
+
+
+def pre(uid):
+    home = Path(pwd.getpwuid(uid).pw_dir)
+    logs = home / 'pomera-wake-logs'
+    if (logs / 'disabled').exists():
+        return
+    try:
+        session = read_json(logs / 'power-study-active.json', 512)
+    except FileNotFoundError:
+        return
+    if not isinstance(session, str) or not SESSION.fullmatch(session):
+        raise TraceError('invalid_session')
+    try:
+        state = read_json(DATA / 'state.json')
+    except FileNotFoundError:
+        state = {}
+    index = state.get('next', 0) if state.get('session') == session else 0
+    existing = [int(path.stem[-1]) + 1 for path in DATA.glob(session + 't[0-2].json')]
+    index = max([index, *existing])
+    if index >= LIMIT:
+        return
+    # Keep unimported results across restarts. Refuse unlimited disk growth.
+    if len(list(DATA.glob('*t[0-2].json'))) >= 30:
+        raise TraceError('result_storage_full')
+    pending = {'session': session, 'index': index, 'uid': uid,
+               'before': endpoint(), 'kernel': os.uname().release}
+    write_json(DATA / 'pending.json', pending)
+    write_json(DATA / 'state.json', {'session': session, 'next': index + 1})
+    try:
+        root = trace_root()
+        if cleanup(root):
+            raise TraceError('old_instance_cleanup_failed')
+        pending['capabilities'] = arm(root)
+        write_json(DATA / 'pending.json', pending)
+    except (OSError, TraceError, subprocess.SubprocessError) as error:
+        errors = []
+        for candidate in TRACE_ROOTS:
+            errors.extend(cleanup(candidate))
+        finish(pending, endpoint(), 'unavailable', reason=error_code(error),
+               cleanup_errors=sorted(set(errors)))
+
+
+def post():
+    try:
+        pending = read_json(DATA / 'pending.json')
+    except FileNotFoundError:
+        for root in TRACE_ROOTS:
+            cleanup(root)
+        return
+    after = endpoint()
+    if result_file(pending).exists():
+        (DATA / 'pending.json').unlink()
+        for root in TRACE_ROOTS:
+            cleanup(root)
+        return
+    result = {}
+    try:
+        if pending['before']['boot_id'] != after['boot_id']:
+            raise TraceError('boot_changed')
+        root = trace_root()
+        for kind in EVENTS:
+            (instance(root, kind) / 'tracing_on').write_text('0')
+        phases, pq = read_trace(instance(root, 'phases'))
+        activity, aq = read_trace(instance(root, 'activity'))
+        summary = summarize(phases, activity, pq, aq, pending['capabilities'])
+        if pending['capabilities']['clock'] == 'boot':
+            start, end = pending['before']['boottime'], after['boottime']
+            stamps = [p['time'] for p in summary['phases']]
+            stamps.extend(t for t in (summary['first_activity_time'], summary['last_activity_time'])
+                          if t is not None)
+            if end < start or any(not start - 1 <= stamp <= end + 1 for stamp in stamps):
+                summary['issues'].append('trace_clock_outside_endpoints')
+        result = dict(status='collected', summary=summary)
+    except (OSError, KeyError, TraceError, subprocess.SubprocessError) as error:
+        result = dict(status='unavailable', reason=error_code(error))
+    finally:
+        errors = []
+        for root in TRACE_ROOTS:
+            errors.extend(cleanup(root))
+    finish(pending, after, **result, cleanup_errors=sorted(set(errors)))
+
+
+def error_code(error):
+    return str(error) if isinstance(error, TraceError) else type(error).__name__
+
+
+def run_hook(stage, action):
+    if action != 'suspend':
+        return
+    # systemd serializes sleep jobs. The lock also excludes installer activity.
+    with (DATA / 'lock').open('a') as guard:
+        os.fchmod(guard.fileno(), 0o600)
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if stage == 'pre':
+            # An interrupted previous cycle has no attributable post endpoint.
+            if (DATA / 'pending.json').exists():
+                pending = read_json(DATA / 'pending.json')
+                for root in TRACE_ROOTS:
+                    cleanup(root)
+                try:
+                    state = read_json(DATA / 'state.json')
+                except FileNotFoundError:
+                    state = {}
+                if state.get('session') != pending['session'] or state.get('next', 0) <= pending['index']:
+                    write_json(DATA / 'state.json', {'session': pending['session'],
+                                                     'next': pending['index'] + 1})
+                if result_file(pending).exists():
+                    (DATA / 'pending.json').unlink()
+                else:
+                    finish(pending, endpoint(), 'unavailable', reason='previous_cycle_incomplete')
+            pre(read_json(DATA / 'config.json')['uid'])
+        elif stage == 'post':
+            post()
+
+
+def root_dir(path, mode):
+    path.mkdir(parents=True, exist_ok=True, mode=mode)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise TraceError('unsafe_install_directory')
+    path.chmod(mode)
+
+
+def install(uid):
+    if os.geteuid() != 0 or uid <= 0:
+        raise TraceError('invalid_install_user')
+    pwd.getpwuid(uid)
+    if MODEL.read_bytes().rstrip(b'\0') != b'King Jim Pomera DM200':
+        raise TraceError('unsupported_device')
+    for path in (Path('/usr/bin/python3'), Path('/usr/bin/timeout')):
+        if not path.is_file():
+            raise TraceError('system_program_missing')
+    root_dir(DATA, 0o711)
+    root_dir(INSTALLED.parent, 0o755)
+    root_dir(HOOK.parent, 0o755)
+    with (DATA / 'lock').open('a') as guard:
+        os.fchmod(guard.fileno(), 0o600)
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if (DATA / 'pending.json').exists():
+            raise TraceError('measurement_in_progress')
+        if (DATA / 'config.json').exists() and read_json(DATA / 'config.json')['uid'] != uid:
+            raise TraceError('installed_for_another_user')
+        if INSTALLED.is_symlink() or (INSTALLED.exists() and not INSTALLED.read_bytes().startswith(SIGNATURE)):
+            raise TraceError('existing_helper')
+        hook = ('#!/bin/sh\n# Managed by Pomera suspend trace\n'
+                'exec /usr/bin/timeout --signal=TERM --kill-after=2s 15s '
+                '/usr/bin/python3 -I ' + str(INSTALLED) + ' --hook "$1" "$2"\n').encode()
+        if HOOK.is_symlink() or (HOOK.exists() and b'# Managed by Pomera suspend trace\n' not in HOOK.read_bytes()):
+            raise TraceError('existing_hook')
+        source = Path(__file__).read_bytes()
+        atomic(INSTALLED, source, 0o755)
+        write_json(DATA / 'config.json', {'uid': uid})
+        atomic(HOOK, hook, 0o755)
+
+
+def setup():
+    if os.geteuid() == 0:
+        raise TraceError('通常ユーザーのアウトライナーから実行してください。')
+    if __package__:
+        from . import power_study, wake_service
+    else:
+        import power_study, wake_service
+    if not wake_service.supported() or not wake_service.enabled():
+        raise TraceError('DM200で「復帰の自動記録」をオンにしてください。')
+    print('休止中のCPU・割り込み記録を準備します。管理者パスワードを入力してください。', flush=True)
+    result = subprocess.run(['/usr/bin/sudo', '/usr/bin/python3', '-I', str(Path(__file__).resolve()),
+                             '--install', str(os.getuid())])
+    if result.returncode:
+        raise TraceError('準備を完了できませんでした。再度メニューから実行できます。')
+    power_study.set_active(wake_service.log_directory(), True)
+    if not wake_service.ensure_running():
+        raise TraceError('記録プロセスを起動できませんでした。アウトライナーを開き直してください。')
+    print('準備完了。次の休止から最大3回、自動で記録・送信します。', flush=True)
+    time.sleep(2)
+
+
+def collect(root):
+    """Copy finalized, bounded results into the existing user-owned outbox."""
+    if __package__:
+        from . import wake_upload as sharing
+    else:
+        import wake_upload as sharing
+    root = sharing.private_dir(root)
+    errors = 0
+    for path in sorted(DATA.glob('*t[0-2].json'))[:30]:
+        match = RESULT.fullmatch(path.name)
+        if match is None or path.lstat().st_uid != os.getuid():
+            continue
+        dest = root / ('incident-' + path.stem + '.jsonl')
+        if dest.exists() or sharing.is_preserved(dest):
+            continue
+        try:
+            report = read_json(path)
+            if (not isinstance(report, dict) or report.get('event') != 'suspend_trace' or
+                    report.get('protocol') != 1 or report.get('session') != match[1] or
+                    report.get('index') != int(match[2]) or
+                    not isinstance(report.get('after'), dict)):
+                raise TraceError('invalid_result')
+            stamp = report['after']['utc']
+            datetime.fromisoformat(stamp)
+            marker = dict(event='observation_marker', source='automatic_suspend_trace',
+                          utc=stamp, incident=dest.name)
+            raw = ''.join(json.dumps(row, allow_nan=False) + '\n' for row in (marker, report)).encode()
+            atomic(dest, raw)
+        except (OSError, ValueError, TypeError, KeyError, TraceError):
+            errors += 1
+    return errors
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument('--setup', action='store_true')
+    group.add_argument('--install', type=int)
+    group.add_argument('--hook', nargs=2)
+    args = parser.parse_args()
+    try:
+        if args.setup:
+            setup()
+        elif args.install is not None:
+            install(args.install)
+        else:
+            if os.geteuid() != 0:
+                raise TraceError('root_required')
+            def timeout(*_):
+                raise TraceError('hook_timeout')
+            signal.signal(signal.SIGTERM, timeout)
+            signal.signal(signal.SIGALRM, timeout)
+            signal.alarm(12)
+            try:
+                run_hook(*args.hook)
+            finally:
+                signal.alarm(0)
+    except (OSError, ValueError, KeyError, TraceError, subprocess.SubprocessError) as error:
+        if args.hook:
+            for root in TRACE_ROOTS:
+                cleanup(root)
+        print('休止記録の準備・取得に失敗しました（' + error_code(error) + '）。', file=sys.stderr)
+        if args.setup:
+            input('Enterでアウトライナーに戻ります。')
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

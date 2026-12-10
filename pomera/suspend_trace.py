@@ -28,6 +28,9 @@ INSTALLED = Path('/usr/local/lib/pomera-outliner/suspend_trace.py')
 HOOK = Path('/usr/lib/systemd/system-sleep/pomera-suspend-trace')
 DATA = Path('/var/lib/pomera-suspend-trace')
 MODEL = Path('/sys/firmware/devicetree/base/model')
+POWER = Path('/sys/class/power_supply')
+RFKILL = Path('/sys/class/rfkill')
+IRQ_ROOT = Path('/sys/kernel/irq')
 TRACE_ROOTS = (Path('/sys/kernel/tracing'), Path('/sys/kernel/debug/tracing'))
 SESSION = re.compile(r'[0-9]{8}-[0-9]{6}-[0-9a-f]{12}\Z')
 RESULT = re.compile(r'([0-9]{8}-[0-9]{6}-[0-9a-f]{12})t([0-2])\.json\Z')
@@ -92,13 +95,81 @@ def value(path):
 
 
 def endpoint():
-    return {'utc': datetime.now(timezone.utc).isoformat(timespec='milliseconds'),
+    point = {'utc': datetime.now(timezone.utc).isoformat(timespec='milliseconds'),
             'boottime': time.clock_gettime(time.CLOCK_BOOTTIME),
             'monotonic': time.monotonic(),
             'boot_id': value(Path('/proc/sys/kernel/random/boot_id')),
             'success': value(Path('/sys/power/suspend_stats/success')),
             'mem_sleep': value(Path('/sys/power/mem_sleep')),
             'wakeup_irq': value(Path('/sys/power/pm_wakeup_irq'))}
+    point['power_supply'] = {
+        name: {field: value(POWER / name / field) for field in fields}
+        for name, fields in {
+            'BATTERY': ('charge_now', 'status', 'present', 'voltage_now'),
+            'AC': ('online',), 'USB': ('online',)}.items()}
+    point['wlan_blocks'] = [
+        {'soft': value(path / 'soft'), 'hard': value(path / 'hard')}
+        for path in sorted(RFKILL.glob('rfkill*'))[:64]
+        if value(path / 'type') == 'wlan']
+    point['capture_finished'] = {
+        'utc': datetime.now(timezone.utc).isoformat(timespec='milliseconds'),
+        'boottime': time.clock_gettime(time.CLOCK_BOOTTIME),
+        'monotonic': time.monotonic()}
+    return point
+
+
+def irq_sources(summary):
+    """Read kernel handler labels for observed IRQs; never send raw trace names."""
+    numbers = sorted({row['value'] for row in summary['counts_inside_machine_suspend']
+                      if row['event'] == 'irq_handler_entry' and 0 <= row['value'] <= 1048576})
+    result = []
+    for number in numbers[:128]:
+        actions = value(IRQ_ROOT / str(number) / 'actions')
+        # Kernel handler labels only: no process names, paths, network names,
+        # hardware serials or /proc/interrupts dump. Unknown formats stay unknown.
+        if isinstance(actions, str) and not re.fullmatch(r'[A-Za-z0-9_.,:+ -]{1,128}', actions):
+            actions = {'unavailable': 'unsupported_label'}
+        result.append({'irq': number, 'actions': actions})
+    return result
+
+
+def paired_nonidle(raw, windows, issues):
+    """Sum only complete exit->entry pairs wholly inside a machine window.
+
+    This is a partial software-state duration, NOT CPU runtime or a duty cycle.
+    Missing data invalidates all durations, never yields a deceptively low sum.
+    """
+    if issues:
+        return {'valid': False, 'reason': 'trace_quality', 'per_cpu': []}
+    opened, totals, counts, previous = {}, Counter(), Counter(), {}
+    for row in records(raw):
+        if row is None:
+            return {'valid': False, 'reason': 'unparsed_activity', 'per_cpu': []}
+        cpu, stamp, event, payload = row
+        if event != 'cpu_idle':
+            continue
+        match = re.search(r'\bstate=(-?\d+)\b', payload)
+        if not match:
+            return {'valid': False, 'reason': 'invalid_idle_state', 'per_cpu': []}
+        for index, (start, end) in enumerate(windows):
+            if not start < stamp < end:
+                continue
+            key = (cpu, index)
+            if stamp < previous.get(key, stamp):
+                return {'valid': False, 'reason': 'unordered_idle', 'per_cpu': []}
+            previous[key] = stamp
+            if int(match[1]) in (-1, 4294967295):
+                if key in opened:
+                    return {'valid': False, 'reason': 'unmatched_idle', 'per_cpu': []}
+                opened[key] = stamp
+            elif int(match[1]) >= 0:
+                if key in opened:
+                    totals[cpu] += stamp - opened.pop(key)
+                    counts[cpu] += 1
+    return {'valid': True, 'scope': 'complete_pairs_only_not_cpu_runtime',
+            'unclosed_exits': len(opened),
+            'per_cpu': [{'cpu': cpu, 'seconds': totals[cpu], 'pairs': count}
+                        for cpu, count in sorted(counts.items())]}
 
 
 def trace_root():
@@ -298,7 +369,7 @@ def result_file(pending):
 
 def finish(pending, after, status, **fields):
     report = {**pending, 'after': after, 'status': status, **fields,
-              'event': 'suspend_trace', 'protocol': 1}
+              'event': 'suspend_trace', 'protocol': 1, 'detail_protocol': 1}
     # Paths, usernames and the numeric UID are only for local administration.
     uid = report.pop('uid')
     write_json(result_file(pending), report, uid=uid)
@@ -376,7 +447,8 @@ def post():
                           if t is not None)
             if end < start or any(not start - 1 <= stamp <= end + 1 for stamp in stamps):
                 summary['issues'].append('trace_clock_outside_endpoints')
-        result = dict(status='collected', summary=summary)
+        summary['paired_nonidle'] = paired_nonidle(activity, summary['machine_windows'], summary['issues'])
+        result = dict(status='collected', summary=summary, irq_sources=irq_sources(summary))
     except (OSError, KeyError, TraceError, subprocess.SubprocessError) as error:
         result = dict(status='unavailable', reason=error_code(error))
     finally:
@@ -468,12 +540,26 @@ def setup():
         import power_study, wake_service
     if not wake_service.supported() or not wake_service.enabled():
         raise TraceError('DM200で「復帰の自動記録」をオンにしてください。')
+    marker = wake_service.log_directory() / 'suspend-detail-generation.json'
+    try:
+        upgrade = read_json(marker) != 1
+    except FileNotFoundError:
+        upgrade = True
     print('休止中のCPU・割り込み記録を準備します。管理者パスワードを入力してください。', flush=True)
     result = subprocess.run(['/usr/bin/sudo', '/usr/bin/python3', '-I', str(Path(__file__).resolve()),
                              '--install', str(os.getuid())])
     if result.returncode:
         raise TraceError('準備を完了できませんでした。再度メニューから実行できます。')
+    if upgrade:
+        # Preserve the old ID even when no battery interval was produced yet.
+        old = power_study.session_id(wake_service.log_directory())
+        if old:
+            history = wake_service.log_directory() / f'power-study-{old}.json'
+            if not history.exists():
+                write_json(history, [])
+        power_study.set_active(wake_service.log_directory(), False)
     power_study.set_active(wake_service.log_directory(), True)
+    write_json(marker, 1)
     if not wake_service.ensure_running():
         raise TraceError('記録プロセスを起動できませんでした。アウトライナーを開き直してください。')
     print('準備完了。次の休止から最大3回、自動で記録・送信します。', flush=True)
@@ -554,19 +640,27 @@ def report_collection_status(root, failures=0):
     session = current_session(root)
     prepared = (INSTALLED.is_file() and not INSTALLED.is_symlink() and
                 HOOK.is_file() and not HOOK.is_symlink() and os.access(HOOK, os.X_OK))
+    detail_ready = False
+    if prepared:
+        try:
+            with INSTALLED.open('rb') as stream:
+                detail_ready = b"'detail_protocol': 1" in stream.read(65536)
+        except OSError:
+            pass
     imported = 0
     if session:
         imported = sum((root / f'incident-{session}t{i}.jsonl').is_file() or
                        sharing.is_preserved(root / f'incident-{session}t{i}.jsonl')
                        for i in range(LIMIT))
-    state = ('import_failed' if failures else 'results_imported' if imported else
+    state = ('import_failed' if failures else
+             'helper_update_required' if prepared and not detail_ready else 'results_imported' if imported else
              'not_prepared' if not prepared else 'inactive' if not session else 'waiting_for_resume')
     stamp = datetime.now(timezone.utc).isoformat(timespec='milliseconds')
     status = dict(event='suspend_trace_status', protocol=1, utc=stamp,
                   app_version=__version__, session=session, state=state,
-                  helper_present=prepared, imported_results=imported, import_failures=failures)
+                  helper_present=prepared, helper_detail_protocol=1 if detail_ready else None, imported_results=imported, import_failures=failures)
     write_json(root / 'suspend-trace-status.json', status)
-    # Four possible phases per active session/version. Repeated polling and
+    # Finite states per active session/version. Repeated polling and
     # restarts reuse the same immutable incident, including after it was sent.
     if session:
         dest = root / f'incident-{session}d{__version__.replace(".", "")}-{state}.jsonl'
@@ -583,6 +677,7 @@ def collection_status_text(root):
         status = read_json(Path(root) / 'suspend-trace-status.json', 4096)
         state = status.get('state')
         labels = {
+            'helper_update_required': '休止記録：更新が必要です。「Linux → 休止中の記録を準備…」を一度実行してください。',
             'not_prepared': '休止記録：未準備。「Linux → 休止中の記録を準備…」を実行してください。',
             'waiting_for_resume': '休止記録：次の休止・復帰待ち（時間経過だけでは作成されません）。',
             'inactive': '休止記録：電池の自動測定が停止中です。',

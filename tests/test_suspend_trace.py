@@ -103,6 +103,66 @@ class TraceParsingTests(unittest.TestCase):
         self.assertEqual(list(st.records(malformed)), [None])
 
 
+class DetailTests(unittest.TestCase):
+    def test_power_endpoints_read_only_fixed_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, data in {'BATTERY/charge_now': '2000000', 'BATTERY/status': 'Discharging',
+                               'BATTERY/present': '1', 'AC/online': '0', 'USB/online': '0',
+                               'rfkill0/type': 'wlan', 'rfkill0/soft': '0',
+                               'rfkill0/hard': '0', 'BATTERY/serial_number': 'DO-NOT-SEND'}.items():
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(data)
+            with patch.multiple(st, POWER=root, RFKILL=root):
+                point = st.endpoint()
+            self.assertEqual(point['power_supply']['BATTERY']['charge_now'], '2000000')
+            self.assertEqual(point['power_supply']['AC']['online'], '0')
+            self.assertEqual(point['wlan_blocks'], [{'soft':'0', 'hard':'0'}])
+            self.assertIn('errno', point['power_supply']['BATTERY']['voltage_now'])
+            self.assertNotIn('DO-NOT-SEND', json.dumps(point))
+            self.assertGreaterEqual(point['capture_finished']['boottime'], point['boottime'])
+
+    def test_only_observed_irq_labels_and_missing_labels(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/'25').mkdir()
+            (root/'25/actions').write_text('arch_timer')
+            (root/'19').mkdir()
+            (root/'19/actions').write_text('/private/path')
+            summary = {'counts_inside_machine_suspend': [
+                {'event':'irq_handler_entry', 'value':n} for n in (25, 19, 18, 25)]}
+            with patch.object(st, 'IRQ_ROOT', root):
+                sources = st.irq_sources(summary)
+            self.assertEqual(len(sources), 3)
+            self.assertEqual(sources[-1], {'irq':25, 'actions':'arch_timer'})
+            self.assertIn('errno', sources[0]['actions'])
+            self.assertNotIn('/private/path', json.dumps(sources))
+
+    def test_complete_pairs_are_clipped_by_exclusion_not_filled(self):
+        raw = (line(9, 'cpu_idle', 'state=-1') + line(11, 'cpu_idle', 'state=1') +
+               line(20, 'cpu_idle', 'state=-1') + line(22, 'cpu_idle', 'state=1') +
+               line(30, 'cpu_idle', 'state=4294967295', cpu=1) +
+               line(33, 'cpu_idle', 'state=1', cpu=1) +
+               line(999, 'cpu_idle', 'state=-1') + line(1001, 'cpu_idle', 'state=1'))
+        result = st.paired_nonidle(raw, [(10, 1000)], [])
+        self.assertTrue(result['valid'])
+        self.assertEqual(result['per_cpu'], [{'cpu':0, 'seconds':2, 'pairs':1},
+                                            {'cpu':1, 'seconds':3, 'pairs':1}])
+        self.assertEqual(result['unclosed_exits'], 1)
+        for issues in (['activity_data_loss'], ['phase_data_loss'], ['trace_clock_outside_endpoints']):
+            bad = st.paired_nonidle(raw, [(10, 1000)], issues)
+            self.assertFalse(bad['valid'])
+            self.assertFalse(bad['per_cpu'])
+
+    def test_idle_pairs_never_cross_windows_or_hide_bad_order(self):
+        raw = line(30, 'cpu_idle', 'state=-1') + line(1050, 'cpu_idle', 'state=1')
+        self.assertEqual(st.paired_nonidle(raw, [(10,1000), (1040,1100)], [])['per_cpu'], [])
+        for raw in (line(30,'cpu_idle','state=-1') + line(31,'cpu_idle','state=-1'),
+                    line(30,'cpu_idle','state=-1') + line(29,'cpu_idle','state=1')):
+            self.assertFalse(st.paired_nonidle(raw, [(10,1000)], [])['valid'])
+
+
 class HookTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -166,6 +226,9 @@ class HookTests(unittest.TestCase):
         self.assertFalse(list((self.trace / 'instances').iterdir()))
         report = st.read_json(self.results()[0])
         self.assertEqual(report['status'], 'collected')
+        self.assertEqual(report['detail_protocol'], 1)
+        self.assertIn('irq_sources', report)
+        self.assertIn('paired_nonidle', report['summary'])
         self.assertEqual(report['session'], SESSION)
         self.assertEqual(report['before']['boot_id'], 'synthetic-boot')
         self.assertFalse(report['summary']['issues'])
@@ -339,7 +402,7 @@ class HookTests(unittest.TestCase):
         with patch.multiple(st, INSTALLED=installed, HOOK=hook):
             st.report_collection_status(self.logs)
             self.assertIn('未準備', st.collection_status_text(self.logs))
-            installed.write_text('synthetic helper')
+            installed.write_text("synthetic helper 'detail_protocol': 1")
             hook.write_text('synthetic hook')
             hook.chmod(0o700)
             for _ in range(3):
@@ -368,6 +431,18 @@ class HookTests(unittest.TestCase):
             st.report_collection_status(self.logs)
             self.assertIn('停止中', st.collection_status_text(self.logs))
             self.assertFalse(list(self.logs.glob('incident-*.jsonl')))
+
+    def test_old_root_helper_requests_one_time_upgrade(self):
+        installed, hook = self.base / 'helper', self.base / 'hook'
+        installed.write_text('previous helper')
+        hook.write_text('synthetic hook')
+        hook.chmod(0o700)
+        with patch.multiple(st, INSTALLED=installed, HOOK=hook):
+            st.report_collection_status(self.logs)
+        status = st.read_json(self.logs / 'suspend-trace-status.json')
+        self.assertEqual(status['state'], 'helper_update_required')
+        self.assertIsNone(status['helper_detail_protocol'])
+        self.assertIn('更新が必要', st.collection_status_text(self.logs))
 
     def test_readiness_includes_recovered_results_without_replacing_measurement(self):
         self.mock_capture()
@@ -509,6 +584,29 @@ class SetupTests(unittest.TestCase):
             st.setup()
             self.assertEqual(session, ps.session_id(tmp))
             self.assertEqual(run.call_count, 2)
+
+    def test_detail_upgrade_rotates_capped_session_once_and_preserves_old_results(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch('pomera.wake_service.supported', return_value=True), \
+             patch('pomera.wake_service.enabled', return_value=True), \
+             patch('pomera.wake_service.ensure_running', return_value=True), \
+             patch('pomera.wake_service.log_directory', return_value=Path(tmp)), \
+             patch.object(st.os, 'geteuid', return_value=1000), \
+             patch.object(st.subprocess, 'run') as command, \
+             patch.object(st.time, 'sleep'), patch('sys.stdout', new_callable=io.StringIO):
+            st.write_json(Path(tmp) / ps.SESSION, SESSION)
+            command.return_value = subprocess.CompletedProcess([], 1)
+            with self.assertRaises(st.TraceError):
+                st.setup()
+            self.assertEqual(ps.session_id(tmp), SESSION)
+            command.return_value = subprocess.CompletedProcess([], 0)
+            st.setup()
+            new = ps.session_id(tmp)
+            self.assertNotEqual(new, SESSION)
+            self.assertTrue((Path(tmp) / f'power-study-{SESSION}.json').exists())
+            self.assertTrue(any(SESSION in p.name for p in st.result_paths(tmp)))
+            st.setup()
+            self.assertEqual(ps.session_id(tmp), new)
 
     def test_module_and_isolated_installed_copy_can_parse_arguments(self):
         for args in (['-m', 'pomera.suspend_trace', '--help'],

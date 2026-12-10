@@ -477,6 +477,11 @@ def run_monitor(args):
     app = QCoreApplication([sys.argv[0]])
     automatic = getattr(args, 'automatic', False)
     recorder = Recorder(args.output_dir, automatic=automatic)
+    if __package__:
+        from .power_study import Study
+    else:
+        from power_study import Study
+    study = Study(recorder.path.parent)
 
     class Monitor(QObject):
         def __init__(self):
@@ -573,6 +578,11 @@ def run_monitor(args):
         @pyqtSlot(bool)
         def sleep_changed(self, sleeping):
             now = elapsed_clock()
+            if automatic:
+                try:
+                    study.notice(sleeping, now)
+                except (OSError, ValueError, RuntimeError) as error:
+                    self.note('power_study_unavailable', error=type(error).__name__)
             details = {}
             if sleeping:
                 self.sleep_notice = now
@@ -771,6 +781,11 @@ def run_monitor(args):
                 try:
                     value = json.loads(self.buffer)
                     self.note("snapshot", reason=reason, state=value)
+                    if automatic:
+                        try:
+                            study.observe(value)
+                        except (OSError, ValueError, RuntimeError) as error:
+                            self.note('power_study_unavailable', error=type(error).__name__)
                     lid = value.get('upower_lid_closed')
                     if automatic and lid != {'skipped': True}:
                         self.lid_query.observe(lid, time.monotonic())

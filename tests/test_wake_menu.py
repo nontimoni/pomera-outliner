@@ -85,6 +85,28 @@ class WakeMenuTests(unittest.TestCase):
                 window.deleteLater()
                 self.app.sendPostedEvents(None, QEvent.DeferredDelete)
 
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux battery study')
+    def test_study_menu_starts_and_stops_across_editor_sessions(self):
+        from pomera.power_study import session_id
+        with tempfile.TemporaryDirectory() as root, \
+             patch('pomera.wake_service.log_directory', return_value=Path(root)), \
+             patch('pomera.wake_service.supported', return_value=True), \
+             patch('pomera.wake_service.ensure_running', return_value=True):
+            outline = Outline()
+            store = AtomicStore(Path(root) / 'document.json')
+            store.save(outline)
+            for initial in (False, True):
+                window = MainWindow(outline, store)
+                try:
+                    action = window.power_study_action
+                    self.assertEqual(action.isChecked(), initial)
+                    action.trigger()
+                    self.assertEqual(bool(session_id(root)), not initial)
+                finally:
+                    window.close()
+                    window.deleteLater()
+                    self.app.sendPostedEvents(None, QEvent.DeferredDelete)
+
     def test_automatic_start_toggle_and_marker_leave_manuscript_intact(self):
         with tempfile.TemporaryDirectory() as root, \
              patch('pomera.wake_service.supported', return_value=True), \

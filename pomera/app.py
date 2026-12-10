@@ -995,6 +995,16 @@ class MainWindow(QMainWindow):
             self.wake_recording_action.setEnabled(wake_supported)
             self.wake_recording_action.setChecked(wake_supported and enabled())
             self.wake_recording_action.toggled.connect(self.set_wake_recording)
+            from .power_study import session_id
+            from .wake_service import log_directory
+            self.power_study_action = linux_menu.addAction('電池の自動測定')
+            self.power_study_action.setCheckable(True)
+            self.power_study_action.setEnabled(wake_supported)
+            try:
+                self.power_study_action.setChecked(wake_supported and bool(session_id(log_directory())))
+            except (OSError, ValueError, RuntimeError):
+                pass
+            self.power_study_action.triggered.connect(self.set_power_study)
             marker_action = linux_menu.addAction('復帰の症状を記録', self.mark_wake_problem)
             marker_action.setEnabled(wake_supported)
             # When the editor owns the X11 keyboard grab the recorder's passive
@@ -1107,6 +1117,19 @@ class MainWindow(QMainWindow):
         notice.show()
         notice.raise_()
         self.wake_notice_timer.start(3500)
+
+    def set_power_study(self, checked):
+        from .power_study import set_active
+        from .wake_service import enabled, ensure_running, log_directory
+        try:
+            if checked and not enabled():
+                raise ValueError('「Linux → 復帰の自動記録」をオンにしてから開始してください。')
+            if checked and not ensure_running():
+                raise ValueError('復帰の自動記録を起動できませんでした。')
+            set_active(log_directory(), checked)
+        except (OSError, ValueError, RuntimeError) as error:
+            self.power_study_action.setChecked(not checked)
+            QMessageBox.warning(self, '電池の自動測定', str(error))
 
     def open_wake_records(self):
         from PyQt5.QtCore import QUrl

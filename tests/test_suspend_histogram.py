@@ -122,7 +122,7 @@ class SyntheticTracefs(unittest.TestCase):
                 for event,field in {st.BOUNDARY:'start',**st.HIST_EVENTS}.items():
                     p=path/'events'/event;p.mkdir(parents=True,exist_ok=True)
                     (p/'format').write_text('field:int '+field+';\nfield:const char * action;')
-                    (p/'enable').write_text('0');(p/'trigger').write_text('')
+                    (p/'enable').write_text('0');(p/'trigger').write_text('# Available triggers:\n# hist enable_hist disable_hist\n')
         self.addCleanup(patch.stopall)
         patch.object(Path,'mkdir',create).start()
         def write(path,command):
@@ -142,10 +142,59 @@ class SyntheticTracefs(unittest.TestCase):
         def remove(path):
             if path.parent==self.root/'instances':
                 for trig in path.glob('events/*/*/trigger'):
-                    self.assertFalse(trig.read_text().strip())
+                    self.assertFalse([x for x in trig.read_text().splitlines() if x and not x.startswith('#')])
                 shutil.rmtree(path)
             else:rmdir(path)
         patch.object(Path,'rmdir',remove).start()
+
+    def test_preflight_validates_without_recording_or_sleep_attempt(self):
+        data=self.root/'data';data.mkdir()
+        with patch.object(st,'DATA',data), patch.object(st,'TRACE_ROOTS',(self.root,)):
+            original=Path.write_text
+            def write(path, text, *args, **kwargs):
+                if path.name=='tracing_on':
+                    self.assertNotEqual(text,'1')
+                return original(path,text,*args,**kwargs)
+            with patch.object(Path,'write_text',write):
+                report=st.preflight(__import__('os').getuid())
+            self.assertEqual(report['status'],'ready')
+            self.assertEqual(st.read_preflight(), report)
+            self.assertFalse((data/'state.json').exists())
+            self.assertFalse(list(data.glob('*t[0-2].json')))
+        self.assertFalse(list((self.root/'instances').iterdir()))
+        self.assertEqual((self.root/'tracing_on').read_text(),'1')
+
+    def test_missing_hist_support_is_explicit_and_no_trigger_is_written(self):
+        original=Path.read_text
+        def read(path,*args,**kwargs):
+            if path.name=='trigger' and path.parent.name=='suspend_resume':
+                return '# Available triggers:\n# traceon traceoff\n'
+            return original(path,*args,**kwargs)
+        data=self.root/'data';data.mkdir()
+        with patch.object(st,'DATA',data), patch.object(st,'TRACE_ROOTS',(self.root,)), \
+             patch.object(Path,'read_text',read):
+            report=st.preflight(__import__('os').getuid())
+        self.assertEqual(report['reason'],'histogram_commands_unavailable')
+        self.assertEqual(report['failure']['commands'],dict(hist=False,enable_hist=False,disable_hist=False))
+        self.assertIsNone(report['failure']['errno'])
+        self.assertEqual(self.commands,[])
+        self.assertFalse(list((self.root/'instances').iterdir()))
+
+    def test_supported_commands_but_rejected_configuration_keeps_errno(self):
+        original=st.trigger_write
+        def fail(path,command):
+            if command.startswith('hist:'):
+                with st.diagnostic('trigger_hist',st.trace_target(path)):
+                    raise OSError(22,'private text')
+            return original(path,command)
+        data=self.root/'data';data.mkdir()
+        with patch.object(st,'DATA',data), patch.object(st,'TRACE_ROOTS',(self.root,)), \
+             patch.object(st,'trigger_write',side_effect=fail):
+            report=st.preflight(__import__('os').getuid())
+        self.assertEqual(report['failure']['errno'],22)
+        self.assertEqual(report['status'],'unavailable')
+        self.assertNotIn('private text',json.dumps(report))
+        self.assertFalse(list((self.root/'instances').iterdir()))
 
     def test_arm_disables_raw_stream_and_cleanup_removes_triggers(self):
         caps=st.arm(self.root)

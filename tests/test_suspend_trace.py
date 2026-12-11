@@ -284,6 +284,27 @@ class HookTests(unittest.TestCase):
         for p in imported:
             self.assertEqual(json.loads(p.read_text().splitlines()[1])['failure']['errno'],22)
 
+    def test_failed_preflight_is_sent_without_consuming_sleep_attempts(self):
+        report=dict(protocol=1,generation=st.SETUP_GENERATION,kernel=os.uname().release,
+                    status='unavailable',reason='histogram_commands_unavailable',
+                    failure=dict(protocol=1,stage='prepare',operation='check_commands',
+                                 target='activity/events/power/suspend_resume/trigger',errno=None))
+        st.write_json(self.data/'preflight.json',report)
+        with patch.object(st,'arm') as arm:
+            for _ in range(5):
+                st.pre(self.uid)
+            arm.assert_not_called()
+        self.assertFalse(self.results())
+        self.assertFalse((self.data/'state.json').exists())
+        st.report_collection_status(self.logs)
+        status=st.read_json(self.logs/'suspend-trace-status.json')
+        self.assertEqual(status['state'],'preflight_failed')
+        self.assertEqual(status['preflight'],report)
+        self.assertIn('準備に失敗',st.collection_status_text(self.logs))
+        self.assertEqual(len(list(self.logs.glob('incident-*preflight_failed.jsonl'))),1)
+        st.report_collection_status(self.logs)
+        self.assertEqual(len(list(self.logs.glob('incident-*preflight_failed.jsonl'))),1)
+
     def test_stop_session_and_disabled_recorder_skip_all_tracing(self):
         with patch.object(st, 'trace_root') as root:
             (self.logs / 'disabled').touch()
@@ -425,7 +446,7 @@ class HookTests(unittest.TestCase):
         with patch.multiple(st, INSTALLED=installed, HOOK=hook):
             st.report_collection_status(self.logs)
             self.assertIn('未準備', st.collection_status_text(self.logs))
-            installed.write_text("synthetic helper DIAGNOSTIC_PROTOCOL = 1")
+            installed.write_text("synthetic helper PREFLIGHT_PROTOCOL = 1")
             hook.write_text('synthetic hook')
             hook.chmod(0o700)
             for _ in range(3):
@@ -530,6 +551,7 @@ class SetupTests(unittest.TestCase):
             with patch.multiple(st, MODEL=model, INSTALLED=installed, HOOK=hook, DATA=data), \
                  patch.object(st.os, 'geteuid', return_value=0), \
                  patch.object(st, 'root_dir', side_effect=make), \
+                 patch.object(st, 'preflight'), \
                  patch.object(st.pwd, 'getpwuid', return_value=SimpleNamespace()):
                 st.install(1000)
                 self.assertEqual(installed.read_bytes(), Path(st.__file__).read_bytes())
@@ -582,7 +604,7 @@ class SetupTests(unittest.TestCase):
              patch.object(st.subprocess, 'run') as command, \
              patch.object(st.time, 'sleep'), patch('sys.stdout', new_callable=io.StringIO):
             st.write_json(Path(tmp) / ps.SESSION, SESSION)
-            st.write_json(Path(tmp) / 'suspend-detail-generation.json', 2)
+            st.write_json(Path(tmp) / 'suspend-detail-generation.json', 3)
             command.return_value = subprocess.CompletedProcess([], 1)
             with self.assertRaises(st.TraceError):
                 st.setup()

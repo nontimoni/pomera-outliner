@@ -40,7 +40,8 @@ MAX_RESULT = 256 * 1024
 MAX_TRACE = 4 * 1024 * 1024
 AGGREGATION_PROTOCOL = 1
 DIAGNOSTIC_PROTOCOL = 1
-SETUP_GENERATION = 3
+SETUP_GENERATION = 4
+PREFLIGHT_PROTOCOL = 1
 HIST_SIZE = 512
 HIST_EVENTS = {
     'irq/irq_handler_entry': 'irq',
@@ -314,7 +315,24 @@ def require_fields(path, fields):
             raise TraceError('histogram_field_unavailable')
 
 
-def arm(root):
+def require_histogram_commands(path):
+    raw = trace_io(path, 'read_text')
+    lines = raw.splitlines()
+    for i, line in enumerate(lines):
+        if line.strip() == '# Available triggers:' and i + 1 < len(lines):
+            available = set(lines[i + 1].lstrip('#').split())
+            commands = {name: name in available
+                        for name in ('hist', 'enable_hist', 'disable_hist')}
+            if not all(commands.values()):
+                error = TraceError('histogram_commands_unavailable')
+                error.trace_diagnostic = {'operation': 'check_commands',
+                                          'target': trace_target(path), 'commands': commands}
+                raise error
+            return commands
+    raise TraceError('histogram_commands_unknown')
+
+
+def arm(root, enable=True):
     """Bounded kernel aggregation; never enable the per-event activity stream."""
     result = {'enabled': [], 'missing': [], 'clock': 'boot',
               'mode': 'histogram', 'aggregation_protocol': AGGREGATION_PROTOCOL}
@@ -343,6 +361,7 @@ def arm(root):
     activity = instance(root, 'activity') / 'events'
     boundary = activity / BOUNDARY
     require_fields(boundary, ('action', 'start'))
+    result['commands'] = require_histogram_commands(boundary / 'trigger')
     # Independent gate counters detect absent/multiple/incomplete boundaries.
     trigger_write(boundary / 'trigger',
                   'hist:keys=start:size=128 if action == "machine_suspend"')
@@ -363,8 +382,9 @@ def arm(root):
         for action in ('enable_hist', 'disable_hist'):
             if f'{action}:{event.replace("/", ":")}' not in controls:
                 raise TraceError('histogram_gate_unavailable')
-    for kind in EVENTS:
-        trace_io(instance(root, kind) / 'tracing_on', 'write_text', '1')
+    if enable:
+        for kind in EVENTS:
+            trace_io(instance(root, kind) / 'tracing_on', 'write_text', '1')
     return result
 
 
@@ -595,6 +615,9 @@ def finish(pending, after, status, **fields):
 
 
 def pre(uid):
+    check = read_preflight()
+    if check and check.get('status') != 'ready':
+        return  # Reported by the desktop; do not consume three sleep attempts.
     home = Path(pwd.getpwuid(uid).pw_dir)
     logs = home / 'pomera-wake-logs'
     if (logs / 'disabled').exists():
@@ -740,6 +763,50 @@ def root_dir(path, mode):
     path.chmod(mode)
 
 
+def preflight(uid):
+    """Validate configuration without suspending or enabling trace recording."""
+    report = {'protocol': PREFLIGHT_PROTOCOL, 'generation': SETUP_GENERATION,
+              'kernel': os.uname().release, 'utc': datetime.now(timezone.utc).isoformat(),
+              'status': 'unavailable'}
+    def timeout(*_):
+        raise TraceError('preflight_timeout')
+    old_handler = signal.signal(signal.SIGALRM, timeout)
+    signal.alarm(12)
+    try:
+        with diagnostic('preflight'):
+            root = trace_root()
+            if cleanup(root):
+                raise TraceError('old_instance_cleanup_failed')
+            report['capabilities'] = arm(root, enable=False)
+            report['status'] = 'ready'
+    except (OSError, TraceError, subprocess.SubprocessError) as error:
+        report.update(reason=error_code(error), failure=failure_details(error, 'prepare'))
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old_handler)
+        errors = []
+        for root in TRACE_ROOTS:
+            errors.extend(cleanup(root))
+        report['cleanup_errors'] = sorted(set(errors))
+        if errors:
+            report['status'] = 'unavailable'
+            report.setdefault('reason', 'preflight_cleanup_failed')
+    write_json(DATA / 'preflight.json', report, uid=uid)
+    return report
+
+
+def read_preflight():
+    try:
+        result = read_json(DATA / 'preflight.json')
+    except FileNotFoundError:
+        return None
+    if (not isinstance(result, dict) or result.get('protocol') != PREFLIGHT_PROTOCOL or
+            result.get('generation') != SETUP_GENERATION or
+            result.get('kernel') != os.uname().release):
+        return None
+    return result
+
+
 def install(uid):
     if os.geteuid() != 0 or uid <= 0:
         raise TraceError('invalid_install_user')
@@ -770,6 +837,7 @@ def install(uid):
         atomic(INSTALLED, source, 0o755)
         write_json(DATA / 'config.json', {'uid': uid})
         atomic(HOOK, hook, 0o755)
+        preflight(uid)
 
 
 def setup():
@@ -803,7 +871,12 @@ def setup():
     write_json(marker, SETUP_GENERATION)
     if not wake_service.ensure_running():
         raise TraceError('記録プロセスを起動できませんでした。アウトライナーを開き直してください。')
-    print('準備完了。次の休止から最大3回、自動で記録・送信します。', flush=True)
+    report_collection_status(wake_service.log_directory())
+    check = read_preflight()
+    if check and check.get('status') == 'ready':
+        print('準備・機能確認完了。次の休止から最大3回、自動で記録・送信します。', flush=True)
+    else:
+        print('集計機能の確認に通りませんでした。診断結果を自動送信します。休止テストは不要です。', flush=True)
     time.sleep(2)
 
 
@@ -885,7 +958,7 @@ def report_collection_status(root, failures=0):
     if prepared:
         try:
             with INSTALLED.open('rb') as stream:
-                detail_ready = b"DIAGNOSTIC_PROTOCOL = 1" in stream.read(65536)
+                detail_ready = b"PREFLIGHT_PROTOCOL = 1" in stream.read(65536)
         except OSError:
             pass
     imported = 0
@@ -893,13 +966,17 @@ def report_collection_status(root, failures=0):
         imported = sum((root / f'incident-{session}t{i}.jsonl').is_file() or
                        sharing.is_preserved(root / f'incident-{session}t{i}.jsonl')
                        for i in range(LIMIT))
-    state = ('import_failed' if failures else
+    check = read_preflight()
+    state = ('preflight_failed' if check and check.get('status') != 'ready' else
+             'import_failed' if failures else
              'helper_update_required' if prepared and not detail_ready else 'results_imported' if imported else
              'not_prepared' if not prepared else 'inactive' if not session else 'waiting_for_resume')
     stamp = datetime.now(timezone.utc).isoformat(timespec='milliseconds')
     status = dict(event='suspend_trace_status', protocol=1, utc=stamp,
                   app_version=__version__, session=session, state=state,
                   helper_present=prepared, helper_diagnostic_protocol=1 if detail_ready else None, helper_detail_protocol=2 if detail_ready else None, imported_results=imported, import_failures=failures)
+    if check:
+        status['preflight'] = check
     write_json(root / 'suspend-trace-status.json', status)
     # Finite states per active session/version. Repeated polling and
     # restarts reuse the same immutable incident, including after it was sent.
@@ -918,6 +995,7 @@ def collection_status_text(root):
         status = read_json(Path(root) / 'suspend-trace-status.json', 4096)
         state = status.get('state')
         labels = {
+            'preflight_failed': '休止記録：集計機能の準備に失敗。診断結果を自動送信します。',
             'helper_update_required': '休止記録：更新が必要です。「Linux → 休止中の記録を準備…」を一度実行してください。',
             'not_prepared': '休止記録：未準備。「Linux → 休止中の記録を準備…」を実行してください。',
             'waiting_for_resume': '休止記録：次の休止・復帰待ち（時間経過だけでは作成されません）。',

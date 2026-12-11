@@ -74,6 +74,38 @@ class HistogramTests(unittest.TestCase):
             self.assertFalse(st.collect_histograms(root,summary)['valid'])
 
 
+class FailureDiagnostics(unittest.TestCase):
+    def test_trigger_error_keeps_errno_and_fixed_control_only(self):
+        target=Path('/private/instances/pomera_suspend_activity/events/power/suspend_resume/trigger')
+        with patch.object(Path, 'open', side_effect=OSError(22, 'secret token', '/private/manuscript')):
+            try:
+                st.trigger_write(target, 'hist:keys=start')
+            except OSError as error:
+                info=st.failure_details(error, 'prepare')
+        self.assertEqual(info['errno'],22)
+        self.assertEqual(info['operation'],'trigger_hist')
+        self.assertEqual(info['target'],'activity/events/power/suspend_resume/trigger')
+        self.assertNotIn('private',json.dumps(info))
+        self.assertNotIn('secret',json.dumps(info))
+        self.assertNotIn('manuscript',json.dumps(info))
+
+    def test_inner_operation_survives_outer_arm_context(self):
+        with patch.object(Path, 'write_text', side_effect=PermissionError(13, 'secret')):
+            try:
+                with st.diagnostic('arm'):
+                    st.trace_io(Path('/instances/pomera_suspend_phases/trace_clock'),'write_text','boot')
+            except OSError as error:
+                info=st.failure_details(error,'prepare')
+        self.assertEqual(info['operation'],'write_text')
+        self.assertEqual(info['target'],'phases/trace_clock')
+        self.assertEqual(info['errno'],13)
+
+    def test_unrecognized_path_and_missing_errno_are_not_invented(self):
+        self.assertEqual(st.trace_target(Path('/private/user-document')), 'tracefs')
+        self.assertEqual(st.trace_target(Path('/instances/pomera_suspend_activity/private-secret')), 'tracefs')
+        self.assertIsNone(st.failure_details(OSError('secret'), 'prepare')['errno'])
+
+
 class SyntheticTracefs(unittest.TestCase):
     def setUp(self):
         temp=tempfile.TemporaryDirectory();self.addCleanup(temp.cleanup)

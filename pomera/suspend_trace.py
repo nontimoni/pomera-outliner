@@ -7,6 +7,7 @@ imports the numeric summaries after resume using its existing private outbox.
 import argparse
 from bisect import bisect_right
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
 import json
@@ -38,6 +39,8 @@ LIMIT = 3
 MAX_RESULT = 256 * 1024
 MAX_TRACE = 4 * 1024 * 1024
 AGGREGATION_PROTOCOL = 1
+DIAGNOSTIC_PROTOCOL = 1
+SETUP_GENERATION = 3
 HIST_SIZE = 512
 HIST_EVENTS = {
     'irq/irq_handler_entry': 'irq',
@@ -60,6 +63,50 @@ PHASE = re.compile(r'(\w+)\[(-?\d+)\]\s+(begin|end)\Z')
 
 class TraceError(Exception):
     pass
+
+
+@contextmanager
+def diagnostic(operation, target='helper'):
+    """Attach only code-owned labels, never exception messages or filenames."""
+    try:
+        yield
+    except (OSError, TraceError, subprocess.SubprocessError) as error:
+        if not hasattr(error, 'trace_diagnostic'):
+            error.trace_diagnostic = {'operation': operation, 'target': target}
+        raise
+
+
+def trace_target(path):
+    # Only fixed controls in our private instances may leave this process.
+    parts = Path(path).parts
+    for kind in EVENTS:
+        name = 'pomera_suspend_' + kind
+        if name not in parts:
+            continue
+        tail = '/'.join(parts[parts.index(name) + 1:])
+        controls = {'', 'tracing_on', 'events/enable', 'current_tracer',
+                    'buffer_size_kb', 'trace_clock', 'trace'}
+        controls.update('options/' + x for x in
+                        ('context-info', 'irq-info', 'latency-format', 'overwrite', 'record-cmd'))
+        controls.update('events/' + event + '/' + control
+                        for event in (BOUNDARY, *HIST_EVENTS)
+                        for control in ('format', 'enable', 'trigger', 'hist'))
+        if tail in controls:
+            return kind + ('/' + tail if tail else '')
+    return 'tracefs'
+
+
+def trace_io(path, operation, *args):
+    with diagnostic(operation, trace_target(path)):
+        return getattr(path, operation)(*args)
+
+
+def failure_details(error, stage):
+    info = {'protocol': DIAGNOSTIC_PROTOCOL, 'stage': stage,
+            'operation': 'unknown', 'target': 'helper',
+            'errno': error.errno if isinstance(error, OSError) else None}
+    info.update(getattr(error, 'trace_diagnostic', {}))
+    return info
 
 
 def read_json(path, limit=MAX_RESULT):
@@ -234,8 +281,12 @@ def cleanup(root):
 
 def trigger_write(path, command):
     # One command per write; append preserves existing triggers in tracefs.
-    with path.open('a') as stream:
-        stream.write(command + '\n')
+    action = command.lstrip('!').split(':', 1)[0]
+    if action not in ('hist', 'enable_hist', 'disable_hist'):
+        action = 'unknown'
+    with diagnostic('trigger_' + action, trace_target(path)):
+        with path.open('a') as stream:
+            stream.write(command + '\n')
 
 
 def clear_triggers(path):
@@ -257,7 +308,7 @@ def hist_command(field, paused=True):
 
 
 def require_fields(path, fields):
-    fmt = (path / 'format').read_text()
+    fmt = trace_io(path / 'format', 'read_text')
     for field in fields:
         if not re.search(r'\b' + re.escape(field) + r'(?:\[[^]]*\])?;', fmt):
             raise TraceError('histogram_field_unavailable')
@@ -269,25 +320,25 @@ def arm(root):
               'mode': 'histogram', 'aggregation_protocol': AGGREGATION_PROTOCOL}
     for kind in EVENTS:
         path = instance(root, kind)
-        path.mkdir()
-        (path / 'tracing_on').write_text('0')
-        (path / 'events/enable').write_text('0')
+        trace_io(path, 'mkdir')
+        trace_io(path / 'tracing_on', 'write_text', '0')
+        trace_io(path / 'events/enable', 'write_text', '0')
         if (path / 'current_tracer').exists():
-            (path / 'current_tracer').write_text('nop')
-        (path / 'buffer_size_kb').write_text('64')
-        clocks = (path / 'trace_clock').read_text().replace('[', '').replace(']', '').split()
+            trace_io(path / 'current_tracer', 'write_text', 'nop')
+        trace_io(path / 'buffer_size_kb', 'write_text', '64')
+        clocks = trace_io(path / 'trace_clock', 'read_text').replace('[', '').replace(']', '').split()
         if 'boot' not in clocks:
             raise TraceError('shared_trace_clock_unavailable')
-        (path / 'trace_clock').write_text('boot')
+        trace_io(path / 'trace_clock', 'write_text', 'boot')
         for option, setting in (('context-info', '1'), ('irq-info', '1'), ('latency-format', '0'),
                                 ('overwrite', '1'), ('record-cmd', '0')):
             control = path / 'options' / option
             if control.exists():
-                control.write_text(setting)
-        (path / 'trace').write_text('')
+                trace_io(control, 'write_text', setting)
+        trace_io(path / 'trace', 'write_text', '')
     phase = instance(root, 'phases') / 'events' / BOUNDARY
     require_fields(phase, ('action', 'start'))
-    (phase / 'enable').write_text('1')
+    trace_io(phase / 'enable', 'write_text', '1')
     result['enabled'].append(BOUNDARY)
     activity = instance(root, 'activity') / 'events'
     boundary = activity / BOUNDARY
@@ -299,7 +350,7 @@ def arm(root):
         target = activity / event
         require_fields(target, (field,))
         trigger_write(target / 'trigger', hist_command(field))
-        initial = parse_hist((target / 'hist').read_text(), field)
+        initial = parse_hist(trace_io(target / 'hist', 'read_text'), field)
         if not initial['valid'] or initial['hits'] or not initial['paused']:
             raise TraceError('histogram_initial_state_invalid')
         system, name = event.split('/')
@@ -307,13 +358,13 @@ def arm(root):
             trigger_write(boundary / 'trigger',
                           f'{action}:{system}:{name} if action == "machine_suspend" && start == {edge}')
         result['enabled'].append(event)
-    controls = (boundary / 'trigger').read_text()
+    controls = trace_io(boundary / 'trigger', 'read_text')
     for event in HIST_EVENTS:
         for action in ('enable_hist', 'disable_hist'):
             if f'{action}:{event.replace("/", ":")}' not in controls:
                 raise TraceError('histogram_gate_unavailable')
     for kind in EVENTS:
-        (instance(root, kind) / 'tracing_on').write_text('1')
+        trace_io(instance(root, kind) / 'tracing_on', 'write_text', '1')
     return result
 
 
@@ -535,7 +586,8 @@ def result_file(pending):
 
 def finish(pending, after, status, **fields):
     report = {**pending, 'after': after, 'status': status, **fields,
-              'event': 'suspend_trace', 'protocol': 1, 'detail_protocol': 2}
+              'event': 'suspend_trace', 'protocol': 1, 'detail_protocol': 2,
+              'diagnostic_protocol': DIAGNOSTIC_PROTOCOL}
     # Paths, usernames and the numeric UID are only for local administration.
     uid = report.pop('uid')
     write_json(result_file(pending), report, uid=uid)
@@ -570,17 +622,19 @@ def pre(uid):
     write_json(DATA / 'pending.json', pending)
     write_json(DATA / 'state.json', {'session': session, 'next': index + 1})
     try:
-        root = trace_root()
+        with diagnostic('locate_tracefs'):
+            root = trace_root()
         if cleanup(root):
             raise TraceError('old_instance_cleanup_failed')
-        pending['capabilities'] = arm(root)
+        with diagnostic('arm'):
+            pending['capabilities'] = arm(root)
         write_json(DATA / 'pending.json', pending)
     except (OSError, TraceError, subprocess.SubprocessError) as error:
         errors = []
         for candidate in TRACE_ROOTS:
             errors.extend(cleanup(candidate))
         finish(pending, endpoint(), 'unavailable', reason=error_code(error),
-               cleanup_errors=sorted(set(errors)))
+               failure=failure_details(error, 'prepare'), cleanup_errors=sorted(set(errors)))
 
 
 def post():
@@ -636,7 +690,8 @@ def post():
             summary['paired_nonidle'] = paired_nonidle(activity, summary['machine_windows'], summary['issues'])
         result = dict(status='collected', summary=summary, irq_sources=irq_sources(summary))
     except (OSError, KeyError, TraceError, subprocess.SubprocessError) as error:
-        result = dict(status='unavailable', reason=error_code(error))
+        result = dict(status='unavailable', reason=error_code(error),
+                      failure=failure_details(error, 'collect'))
     finally:
         errors = []
         for root in TRACE_ROOTS:
@@ -728,7 +783,7 @@ def setup():
         raise TraceError('DM200で「復帰の自動記録」をオンにしてください。')
     marker = wake_service.log_directory() / 'suspend-detail-generation.json'
     try:
-        upgrade = read_json(marker) != 2
+        upgrade = read_json(marker) != SETUP_GENERATION
     except FileNotFoundError:
         upgrade = True
     print('休止中のタイマー・割り込み集計を準備します。管理者パスワードを入力してください。', flush=True)
@@ -745,7 +800,7 @@ def setup():
                 write_json(history, [])
         power_study.set_active(wake_service.log_directory(), False)
     power_study.set_active(wake_service.log_directory(), True)
-    write_json(marker, 2)
+    write_json(marker, SETUP_GENERATION)
     if not wake_service.ensure_running():
         raise TraceError('記録プロセスを起動できませんでした。アウトライナーを開き直してください。')
     print('準備完了。次の休止から最大3回、自動で記録・送信します。', flush=True)
@@ -830,7 +885,7 @@ def report_collection_status(root, failures=0):
     if prepared:
         try:
             with INSTALLED.open('rb') as stream:
-                detail_ready = b"AGGREGATION_PROTOCOL = 1" in stream.read(65536)
+                detail_ready = b"DIAGNOSTIC_PROTOCOL = 1" in stream.read(65536)
         except OSError:
             pass
     imported = 0
@@ -844,7 +899,7 @@ def report_collection_status(root, failures=0):
     stamp = datetime.now(timezone.utc).isoformat(timespec='milliseconds')
     status = dict(event='suspend_trace_status', protocol=1, utc=stamp,
                   app_version=__version__, session=session, state=state,
-                  helper_present=prepared, helper_detail_protocol=2 if detail_ready else None, imported_results=imported, import_failures=failures)
+                  helper_present=prepared, helper_diagnostic_protocol=1 if detail_ready else None, helper_detail_protocol=2 if detail_ready else None, imported_results=imported, import_failures=failures)
     write_json(root / 'suspend-trace-status.json', status)
     # Finite states per active session/version. Repeated polling and
     # restarts reuse the same immutable incident, including after it was sent.

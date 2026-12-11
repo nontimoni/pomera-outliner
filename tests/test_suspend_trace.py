@@ -261,6 +261,29 @@ class HookTests(unittest.TestCase):
         self.assertEqual(st.read_json(self.results()[0])['reason'], 'tracefs_unavailable')
         self.assertFalse((self.data / 'pending.json').exists())
 
+    def test_pre_failure_diagnostics_survive_private_import_and_cap(self):
+        def fail(root):
+            with st.diagnostic('write_text', 'phases/trace_clock'):
+                raise OSError(22, 'private message', '/private/document')
+        with patch.object(st, 'arm', side_effect=fail):
+            for _ in range(5):
+                st.run_hook('pre', 'suspend')
+                st.run_hook('post', 'suspend')
+        self.assertEqual(len(self.results()), 3)
+        st.collect(self.logs)
+        for p in self.results():
+            report=st.read_json(p)
+            self.assertEqual(report['failure']['errno'],22)
+            self.assertEqual(report['failure']['stage'],'prepare')
+            self.assertEqual(report['diagnostic_protocol'],1)
+            self.assertEqual(report['status'],'unavailable')
+            self.assertNotIn('private message',p.read_text())
+            self.assertNotIn('/private/document',p.read_text())
+        imported=list(self.logs.glob('incident-*t*.jsonl'))
+        self.assertEqual(len(imported),3)
+        for p in imported:
+            self.assertEqual(json.loads(p.read_text().splitlines()[1])['failure']['errno'],22)
+
     def test_stop_session_and_disabled_recorder_skip_all_tracing(self):
         with patch.object(st, 'trace_root') as root:
             (self.logs / 'disabled').touch()
@@ -402,7 +425,7 @@ class HookTests(unittest.TestCase):
         with patch.multiple(st, INSTALLED=installed, HOOK=hook):
             st.report_collection_status(self.logs)
             self.assertIn('未準備', st.collection_status_text(self.logs))
-            installed.write_text("synthetic helper AGGREGATION_PROTOCOL = 1")
+            installed.write_text("synthetic helper DIAGNOSTIC_PROTOCOL = 1")
             hook.write_text('synthetic hook')
             hook.chmod(0o700)
             for _ in range(3):
@@ -559,7 +582,7 @@ class SetupTests(unittest.TestCase):
              patch.object(st.subprocess, 'run') as command, \
              patch.object(st.time, 'sleep'), patch('sys.stdout', new_callable=io.StringIO):
             st.write_json(Path(tmp) / ps.SESSION, SESSION)
-            st.write_json(Path(tmp) / 'suspend-detail-generation.json', 1)
+            st.write_json(Path(tmp) / 'suspend-detail-generation.json', 2)
             command.return_value = subprocess.CompletedProcess([], 1)
             with self.assertRaises(st.TraceError):
                 st.setup()

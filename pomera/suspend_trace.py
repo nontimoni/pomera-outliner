@@ -37,6 +37,15 @@ RESULT = re.compile(r'([0-9]{8}-[0-9]{6}-[0-9a-f]{12})t([0-2])\.json\Z')
 LIMIT = 3
 MAX_RESULT = 256 * 1024
 MAX_TRACE = 4 * 1024 * 1024
+AGGREGATION_PROTOCOL = 1
+HIST_SIZE = 512
+HIST_EVENTS = {
+    'irq/irq_handler_entry': 'irq',
+    'power/cpu_idle': 'state',
+    'timer/timer_expire_entry': 'function',
+    'timer/hrtimer_expire_entry': 'function',
+}
+BOUNDARY = 'power/suspend_resume'
 EVENTS = {'phases': ('power/suspend_resume',),
           'activity': ('power/cpu_idle', 'irq/irq_handler_entry', 'irq/irq_handler_exit')}
 PHASES = {'suspend_enter', 'suspend_exit', 'suspend_prepare', 'suspend', 'resume',
@@ -198,6 +207,19 @@ def cleanup(root):
         path = instance(root, kind)
         if not path.exists():
             continue
+        # Remove boundary triggers first: they hold references to target hists.
+        if kind == 'activity':
+            try:
+                (path / 'tracing_on').write_text('0')
+            except OSError:
+                errors.append('activity_disable_failed')
+            for event in (BOUNDARY, *HIST_EVENTS):
+                trigger = path / 'events' / event / 'trigger'
+                if trigger.exists():
+                    try:
+                        clear_triggers(trigger)
+                    except OSError:
+                        errors.append('hist_cleanup_failed')
         for name in ('tracing_on', 'events/enable'):
             try:
                 (path / name).write_text('0')
@@ -210,41 +232,185 @@ def cleanup(root):
     return errors
 
 
+def trigger_write(path, command):
+    # One command per write; append preserves existing triggers in tracefs.
+    with path.open('a') as stream:
+        stream.write(command + '\n')
+
+
+def clear_triggers(path):
+    # Only fixed commands belonging to our private instance are removed.
+    if path.parent.name == 'suspend_resume':
+        for event in HIST_EVENTS:
+            system, name = event.split('/')
+            for action in ('enable_hist', 'disable_hist'):
+                command = f'{action}:{system}:{name}'
+                if command in path.read_text():
+                    trigger_write(path, '!' + command)
+    if 'hist:' in path.read_text():
+        trigger_write(path, '!hist')
+
+
+def hist_command(field, paused=True):
+    key = field + '.sym' if field == 'function' else field
+    return f'hist:keys=common_cpu,{key}:size={HIST_SIZE}' + (':pause' if paused else '')
+
+
+def require_fields(path, fields):
+    fmt = (path / 'format').read_text()
+    for field in fields:
+        if not re.search(r'\b' + re.escape(field) + r'(?:\[[^]]*\])?;', fmt):
+            raise TraceError('histogram_field_unavailable')
+
+
 def arm(root):
-    # The phase buffer is separate so a busy IRQ cannot erase sleep boundaries.
-    result = {'enabled': [], 'missing': [], 'clock': None}
-    for kind, events in EVENTS.items():
+    """Bounded kernel aggregation; never enable the per-event activity stream."""
+    result = {'enabled': [], 'missing': [], 'clock': 'boot',
+              'mode': 'histogram', 'aggregation_protocol': AGGREGATION_PROTOCOL}
+    for kind in EVENTS:
         path = instance(root, kind)
         path.mkdir()
         (path / 'tracing_on').write_text('0')
         (path / 'events/enable').write_text('0')
         if (path / 'current_tracer').exists():
             (path / 'current_tracer').write_text('nop')
-        (path / 'buffer_size_kb').write_text('64' if kind == 'phases' else '256')
+        (path / 'buffer_size_kb').write_text('64')
         clocks = (path / 'trace_clock').read_text().replace('[', '').replace(']', '').split()
-        if result['clock'] is None:
-            result['clock'] = 'boot' if 'boot' in clocks else 'global'
-        if result['clock'] not in clocks:
+        if 'boot' not in clocks:
             raise TraceError('shared_trace_clock_unavailable')
-        (path / 'trace_clock').write_text(result['clock'])
+        (path / 'trace_clock').write_text('boot')
         for option, setting in (('context-info', '1'), ('irq-info', '1'), ('latency-format', '0'),
                                 ('overwrite', '1'), ('record-cmd', '0')):
             control = path / 'options' / option
             if control.exists():
                 control.write_text(setting)
-        for event in events:
-            control = path / 'events' / event / 'enable'
-            if control.exists():
-                control.write_text('1')
-                result['enabled'].append(event)
-            else:
-                result['missing'].append(event)
         (path / 'trace').write_text('')
-    if 'power/suspend_resume' not in result['enabled']:
-        raise TraceError('suspend_tracepoint_unavailable')
+    phase = instance(root, 'phases') / 'events' / BOUNDARY
+    require_fields(phase, ('action', 'start'))
+    (phase / 'enable').write_text('1')
+    result['enabled'].append(BOUNDARY)
+    activity = instance(root, 'activity') / 'events'
+    boundary = activity / BOUNDARY
+    require_fields(boundary, ('action', 'start'))
+    # Independent gate counters detect absent/multiple/incomplete boundaries.
+    trigger_write(boundary / 'trigger',
+                  'hist:keys=start:size=128 if action == "machine_suspend"')
+    for event, field in HIST_EVENTS.items():
+        target = activity / event
+        require_fields(target, (field,))
+        trigger_write(target / 'trigger', hist_command(field))
+        initial = parse_hist((target / 'hist').read_text(), field)
+        if not initial['valid'] or initial['hits'] or not initial['paused']:
+            raise TraceError('histogram_initial_state_invalid')
+        system, name = event.split('/')
+        for action, edge in (('enable_hist', 1), ('disable_hist', 0)):
+            trigger_write(boundary / 'trigger',
+                          f'{action}:{system}:{name} if action == "machine_suspend" && start == {edge}')
+        result['enabled'].append(event)
+    controls = (boundary / 'trigger').read_text()
+    for event in HIST_EVENTS:
+        for action in ('enable_hist', 'disable_hist'):
+            if f'{action}:{event.replace("/", ":")}' not in controls:
+                raise TraceError('histogram_gate_unavailable')
     for kind in EVENTS:
         (instance(root, kind) / 'tracing_on').write_text('1')
     return result
+
+
+def parse_hist(raw, field, boundary=False):
+    """Allowlist histogram fields; no PID, comm, address, stack or raw dump leaves host."""
+    issues, rows, seen = [], [], set()
+    headers = [line for line in raw.splitlines() if line.startswith('# trigger info:')]
+    paused = len(headers) == 1 and '[paused]' in headers[0]
+    if len(headers) != 1:
+        issues.append('histogram_header')
+    totals = {}
+    for key in ('Hits', 'Entries', 'Dropped'):
+        matches = re.findall(r'^\s*' + key + r':\s*(\d+)\s*$', raw, re.M)
+        if len(matches) != 1:
+            issues.append('histogram_totals')
+        else:
+            totals[key] = int(matches[0])
+    for line in raw.splitlines():
+        if not line.lstrip().startswith('{'):
+            if line.strip() and not (line.startswith('#') or line.strip() == 'Totals:' or
+                                    re.fullmatch(r'\s*(Hits|Entries|Dropped):\s*\d+\s*', line)):
+                issues.append('histogram_format')
+            continue
+        match = re.fullmatch(r'\s*\{([^}]+)\}\s*hitcount:\s*(\d+)\s*', line)
+        if not match:
+            issues.append('histogram_format')
+            continue
+        fields = {}
+        for pair in match[1].split(','):
+            key, sep, val = pair.strip().partition(':')
+            if not sep or key in fields:
+                issues.append('histogram_format')
+            fields[key] = val.strip()
+        expected = {field} if boundary else {'common_cpu', field}
+        if set(fields) != expected:
+            issues.append('histogram_fields')
+            continue
+        try:
+            cpu = None if boundary else int(fields['common_cpu'])
+            if cpu is not None and not 0 <= cpu < 64:
+                raise ValueError()
+            val = fields[field]
+            if field == 'function':
+                # Linux .sym prints [address] symbol; strip the address locally.
+                val = re.sub(r'^\[[0-9a-fA-F]+\]\s+', '', val)
+                if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.]{0,127}', val):
+                    raise ValueError()
+            else:
+                val = int(val)
+                if not -1 <= val <= 4294967295:
+                    raise ValueError()
+            key = (cpu, val)
+            if key in seen:
+                raise ValueError()
+            seen.add(key)
+            row = {field: val, 'count': int(match[2])}
+            if cpu is not None:
+                row['cpu'] = cpu
+            rows.append(row)
+        except ValueError:
+            issues.append('histogram_key_unavailable')
+    if len(rows) > HIST_SIZE or totals.get('Entries') != len(rows):
+        issues.append('histogram_entries')
+    if totals.get('Dropped', -1) != 0:
+        issues.append('histogram_dropped')
+    if totals.get('Hits') != sum(row['count'] for row in rows):
+        issues.append('histogram_hits')
+    return {'valid': not issues, 'issues': sorted(set(issues)), 'paused': paused,
+            'hits': totals.get('Hits'), 'entries': totals.get('Entries'),
+            'dropped': totals.get('Dropped'), 'rows': rows if not issues else []}
+
+
+def read_hist(path, field, boundary=False):
+    with path.open() as stream:
+        raw = stream.read(MAX_RESULT + 1)
+    if len(raw) > MAX_RESULT:
+        raise TraceError('histogram_read_limit')
+    return parse_hist(raw, field, boundary)
+
+
+def collect_histograms(root, summary):
+    events = instance(root, 'activity') / 'events'
+    gate = read_hist(events / BOUNDARY / 'hist', 'start', True)
+    tables, issues = {}, list(summary['issues'])
+    windows = len(summary['machine_windows'])
+    gates = {row['start']: row['count'] for row in gate['rows']}
+    if not gate['valid'] or gates != {0: windows, 1: windows} or not windows:
+        issues.append('histogram_boundary_mismatch')
+    for event, field in HIST_EVENTS.items():
+        table = read_hist(events / event / 'hist', field)
+        tables[event] = table
+        if not table['valid'] or not table['paused']:
+            issues.append('histogram_invalid:' + event)
+    # Counts only, not an idle-duration estimate. Gating itself has no event timestamps.
+    return {'protocol': AGGREGATION_PROTOCOL, 'valid': not issues,
+            'scope': 'kernel_machine_suspend_gates', 'issues': sorted(set(issues)),
+            'boundary': gate, 'tables': tables}
 
 
 def read_trace(path):
@@ -369,7 +535,7 @@ def result_file(pending):
 
 def finish(pending, after, status, **fields):
     report = {**pending, 'after': after, 'status': status, **fields,
-              'event': 'suspend_trace', 'protocol': 1, 'detail_protocol': 1}
+              'event': 'suspend_trace', 'protocol': 1, 'detail_protocol': 2}
     # Paths, usernames and the numeric UID are only for local administration.
     uid = report.pop('uid')
     write_json(result_file(pending), report, uid=uid)
@@ -438,7 +604,13 @@ def post():
         for kind in EVENTS:
             (instance(root, kind) / 'tracing_on').write_text('0')
         phases, pq = read_trace(instance(root, 'phases'))
-        activity, aq = read_trace(instance(root, 'activity'))
+        histogram = pending['capabilities'].get('mode') == 'histogram'
+        if histogram:
+            # Even soft-disabled events use tracefs plumbing: retain its loss counters.
+            _, aq = read_trace(instance(root, 'activity'))
+            activity = ''
+        else:
+            activity, aq = read_trace(instance(root, 'activity'))
         summary = summarize(phases, activity, pq, aq, pending['capabilities'])
         if pending['capabilities']['clock'] == 'boot':
             start, end = pending['before']['boottime'], after['boottime']
@@ -447,7 +619,21 @@ def post():
                           if t is not None)
             if end < start or any(not start - 1 <= stamp <= end + 1 for stamp in stamps):
                 summary['issues'].append('trace_clock_outside_endpoints')
-        summary['paired_nonidle'] = paired_nonidle(activity, summary['machine_windows'], summary['issues'])
+        if histogram:
+            aggregate = collect_histograms(root, summary)
+            summary['aggregation'] = aggregate
+            summary['activity_quality'].update(mode='histogram', raw_events_recorded=False)
+            summary['paired_nonidle'] = {'valid': False, 'reason': 'not_measured', 'per_cpu': []}
+            summary['issues'] = aggregate['issues']
+            summary['counts_inside_machine_suspend'] = []
+            for event, table in aggregate['tables'].items():
+                field = HIST_EVENTS[event]
+                if field != 'function' and aggregate['valid']:
+                    summary['counts_inside_machine_suspend'].extend(
+                        dict(event=event.split('/')[1], cpu=row['cpu'], value=row[field], count=row['count'])
+                        for row in table['rows'])
+        else:
+            summary['paired_nonidle'] = paired_nonidle(activity, summary['machine_windows'], summary['issues'])
         result = dict(status='collected', summary=summary, irq_sources=irq_sources(summary))
     except (OSError, KeyError, TraceError, subprocess.SubprocessError) as error:
         result = dict(status='unavailable', reason=error_code(error))
@@ -542,10 +728,10 @@ def setup():
         raise TraceError('DM200で「復帰の自動記録」をオンにしてください。')
     marker = wake_service.log_directory() / 'suspend-detail-generation.json'
     try:
-        upgrade = read_json(marker) != 1
+        upgrade = read_json(marker) != 2
     except FileNotFoundError:
         upgrade = True
-    print('休止中のCPU・割り込み記録を準備します。管理者パスワードを入力してください。', flush=True)
+    print('休止中のタイマー・割り込み集計を準備します。管理者パスワードを入力してください。', flush=True)
     result = subprocess.run(['/usr/bin/sudo', '/usr/bin/python3', '-I', str(Path(__file__).resolve()),
                              '--install', str(os.getuid())])
     if result.returncode:
@@ -559,7 +745,7 @@ def setup():
                 write_json(history, [])
         power_study.set_active(wake_service.log_directory(), False)
     power_study.set_active(wake_service.log_directory(), True)
-    write_json(marker, 1)
+    write_json(marker, 2)
     if not wake_service.ensure_running():
         raise TraceError('記録プロセスを起動できませんでした。アウトライナーを開き直してください。')
     print('準備完了。次の休止から最大3回、自動で記録・送信します。', flush=True)
@@ -644,7 +830,7 @@ def report_collection_status(root, failures=0):
     if prepared:
         try:
             with INSTALLED.open('rb') as stream:
-                detail_ready = b"'detail_protocol': 1" in stream.read(65536)
+                detail_ready = b"AGGREGATION_PROTOCOL = 1" in stream.read(65536)
         except OSError:
             pass
     imported = 0
@@ -658,7 +844,7 @@ def report_collection_status(root, failures=0):
     stamp = datetime.now(timezone.utc).isoformat(timespec='milliseconds')
     status = dict(event='suspend_trace_status', protocol=1, utc=stamp,
                   app_version=__version__, session=session, state=state,
-                  helper_present=prepared, helper_detail_protocol=1 if detail_ready else None, imported_results=imported, import_failures=failures)
+                  helper_present=prepared, helper_detail_protocol=2 if detail_ready else None, imported_results=imported, import_failures=failures)
     write_json(root / 'suspend-trace-status.json', status)
     # Finite states per active session/version. Repeated polling and
     # restarts reuse the same immutable incident, including after it was sent.

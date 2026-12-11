@@ -1,0 +1,166 @@
+"""Synthetic kernel histograms; never enable tracing or suspend this host."""
+import json
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+from unittest.mock import patch
+from pomera import suspend_trace as st
+
+
+def histogram(field='irq', rows=((0,25,5),), paused=True, dropped=0):
+    keys = field if field == 'start' else 'common_cpu,' + field
+    body = []
+    for cpu, val, count in rows:
+        key = f'{field}: {val}' if field == 'start' else f'common_cpu: {cpu}, {field}: {val}'
+        body.append('{ ' + key + ' } hitcount: ' + str(count))
+    return ('# event histogram\n# trigger info: hist:keys=' + keys +
+            (' [paused]\n' if paused else ' [active]\n') + '\n'.join(body) +
+            f'\nTotals:\n    Hits: {sum(x[2] for x in rows)}\n    Entries: {len(rows)}\n    Dropped: {dropped}\n')
+
+
+class HistogramTests(unittest.TestCase):
+    def test_billions_of_hits_do_not_grow_rows(self):
+        data = st.parse_hist(histogram(rows=((0,25,10**10),)), 'irq')
+        self.assertTrue(data['valid'])
+        self.assertEqual(data['hits'], 10**10)
+        self.assertEqual(len(data['rows']), 1)
+
+    def test_no_hits_is_valid_only_with_explicit_totals(self):
+        self.assertTrue(st.parse_hist(histogram(rows=()), 'irq')['valid'])
+        for raw in ('', histogram(rows=()).replace('Dropped: 0','Dropped: ?')):
+            self.assertFalse(st.parse_hist(raw, 'irq')['valid'])
+
+    def test_drop_format_total_mismatch_and_unknown_fields_reject_rows(self):
+        raw = histogram()
+        for bad in (histogram(dropped=1), raw.replace('Hits: 5', 'Hits: 6'),
+                    raw.replace('Entries: 1', 'Entries: 0'), raw+'unexpected\n',
+                    raw.replace('common_cpu:', 'common_pid:'), raw+raw,
+                    histogram(rows=((0,25,5),(0,25,5))), histogram(rows=((99,25,5),))):
+            result = st.parse_hist(bad, 'irq')
+            self.assertFalse(result['valid'], bad)
+            self.assertEqual(result['rows'], [])
+
+    def test_only_kernel_callback_symbols_leave_parser(self):
+        good = st.parse_hist(histogram('function', ((0,'[ffffffff12345678] tick_sched_timer',9),)), 'function')
+        self.assertTrue(good['valid'])
+        self.assertNotIn('ffffffff12345678', json.dumps(good))
+        for label in ('0xffffffff12345678','/private/path','(null)','name with spaces'):
+            result = st.parse_hist(histogram('function', ((0,label,9),)), 'function')
+            self.assertFalse(result['valid'])
+            self.assertNotIn(label, json.dumps(result))
+
+    def test_read_is_bounded(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(st,'MAX_RESULT',10):
+            p=Path(tmp)/'hist'; p.write_text('x'*11)
+            with self.assertRaisesRegex(st.TraceError,'read_limit'):
+                st.read_hist(p,'irq')
+
+    def test_gate_counts_pause_and_phase_loss_are_independent_checks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); events=st.instance(root,'activity')/'events'
+            for event,field in {st.BOUNDARY:'start',**st.HIST_EVENTS}.items():
+                p=events/event/'hist';p.parent.mkdir(parents=True,exist_ok=True)
+                p.write_text(histogram(field, ((0,0,1),(0,1,1)) if field=='start' else (), paused=field!='start'))
+            summary={'machine_windows':[(10,1000)],'issues':[]}
+            self.assertTrue(st.collect_histograms(root,summary)['valid'])
+            target=events/'irq/irq_handler_entry/hist'
+            for raw in (histogram(paused=False),histogram(dropped=1)):
+                target.write_text(raw)
+                self.assertFalse(st.collect_histograms(root,summary)['valid'])
+            target.write_text(histogram())
+            self.assertFalse(st.collect_histograms(root,dict(summary,issues=['phase_data_loss']))['valid'])
+            (events/st.BOUNDARY/'hist').write_text(histogram('start',((0,1,1),)))
+            self.assertFalse(st.collect_histograms(root,summary)['valid'])
+
+
+class SyntheticTracefs(unittest.TestCase):
+    def setUp(self):
+        temp=tempfile.TemporaryDirectory();self.addCleanup(temp.cleanup)
+        self.root=Path(temp.name);(self.root/'instances').mkdir()
+        (self.root/'tracing_on').write_text('1')
+        self.commands=[]
+        mkdir=Path.mkdir
+        def create(path,*args,**kwargs):
+            fresh=not path.exists();mkdir(path,*args,**kwargs)
+            if fresh and path.parent==self.root/'instances':
+                for name,data in {'tracing_on':'0','events/enable':'0','buffer_size_kb':'0',
+                                  'trace':'','trace_clock':'[local] boot global'}.items():
+                    p=path/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(data)
+                for event,field in {st.BOUNDARY:'start',**st.HIST_EVENTS}.items():
+                    p=path/'events'/event;p.mkdir(parents=True,exist_ok=True)
+                    (p/'format').write_text('field:int '+field+';\nfield:const char * action;')
+                    (p/'enable').write_text('0');(p/'trigger').write_text('')
+        self.addCleanup(patch.stopall)
+        patch.object(Path,'mkdir',create).start()
+        def write(path,command):
+            self.commands.append((str(path),command))
+            if command.startswith('!'):
+                # emulate removal; boundary gates must go before target histograms
+                lines=path.read_text().splitlines()
+                prefix=command[1:]
+                path.write_text('\n'.join(x for x in lines if not x.startswith(prefix)))
+                return
+            with path.open('a') as f:f.write(command+'\n')
+            if command.startswith('hist:'):
+                field=next(f for e,f in {st.BOUNDARY:'start',**st.HIST_EVENTS}.items() if str(path.parent).endswith(e))
+                (path.parent/'hist').write_text(histogram(field,(),paused=':pause' in command))
+        patch.object(st,'trigger_write',side_effect=write).start()
+        rmdir=Path.rmdir
+        def remove(path):
+            if path.parent==self.root/'instances':
+                for trig in path.glob('events/*/*/trigger'):
+                    self.assertFalse(trig.read_text().strip())
+                shutil.rmtree(path)
+            else:rmdir(path)
+        patch.object(Path,'rmdir',remove).start()
+
+    def test_arm_disables_raw_stream_and_cleanup_removes_triggers(self):
+        caps=st.arm(self.root)
+        self.assertEqual(caps['mode'],'histogram')
+        self.assertEqual(set(caps['enabled']),{st.BOUNDARY,*st.HIST_EVENTS})
+        for event in st.HIST_EVENTS:
+            path=st.instance(self.root,'activity')/'events'/event
+            self.assertEqual((path/'enable').read_text(),'0')
+        commands=[c for _,c in self.commands]
+        self.assertEqual(len([c for c in commands if c.startswith('enable_hist:')]),4)
+        self.assertTrue(all('machine_suspend' in c and 'start == 1' in c for c in commands if c.startswith('enable_hist:')))
+        self.assertFalse(st.cleanup(self.root))
+        self.assertEqual((self.root/'tracing_on').read_text(),'1')
+        self.assertFalse(list((self.root/'instances').iterdir()))
+
+    def test_partial_failure_cleans_existing_triggers(self):
+        original=st.require_fields
+        def fail(path,fields):
+            if path.name=='hrtimer_expire_entry':raise st.TraceError('histogram_field_unavailable')
+            return original(path,fields)
+        with patch.object(st,'require_fields',side_effect=fail):
+            with self.assertRaises(st.TraceError):st.arm(self.root)
+        self.assertFalse(st.cleanup(self.root))
+        self.assertFalse(list((self.root/'instances').iterdir()))
+
+    def test_post_publishes_aggregate_without_idle_time_or_raw_names(self):
+        from test_suspend_trace import phases, QUALITY
+        st.arm(self.root)
+        events=st.instance(self.root,'activity')/'events'
+        (events/st.BOUNDARY/'hist').write_text(histogram('start',((0,0,1),(0,1,1)),False))
+        for event,field in st.HIST_EVENTS.items():
+            val='tick_sched_timer' if field=='function' else 25 if field=='irq' else 1
+            (events/event/'hist').write_text(histogram(field,((0,val,50),)))
+        data=self.root/'data';data.mkdir()
+        pending={'uid':__import__('os').getuid(),'session':'20300101-010203-aabbccddeeff','index':0,
+                 'before':{'boot_id':'boot','boottime':0},
+                 'capabilities':{'mode':'histogram','clock':'boot','missing':[]}}
+        with patch.object(st,'DATA',data),patch.object(st,'TRACE_ROOTS',(self.root,)),\
+             patch.object(st,'endpoint',return_value={'boot_id':'boot','boottime':1100}),\
+             patch.object(st,'read_trace',return_value=(phases(),QUALITY)):
+            st.write_json(data/'pending.json',pending)
+            st.post()
+            result=st.read_json(st.result_file(pending))
+        self.assertTrue(result['summary']['aggregation']['valid'])
+        self.assertEqual(result['detail_protocol'],2)
+        self.assertEqual(result['summary']['paired_nonidle']['reason'],'not_measured')
+        self.assertFalse(result['cleanup_errors'])
+        self.assertFalse(list((self.root/'instances').iterdir()))
+
+if __name__=='__main__':unittest.main()

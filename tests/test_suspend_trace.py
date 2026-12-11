@@ -226,7 +226,7 @@ class HookTests(unittest.TestCase):
         self.assertFalse(list((self.trace / 'instances').iterdir()))
         report = st.read_json(self.results()[0])
         self.assertEqual(report['status'], 'collected')
-        self.assertEqual(report['detail_protocol'], 1)
+        self.assertEqual(report['detail_protocol'], 2)
         self.assertIn('irq_sources', report)
         self.assertIn('paired_nonidle', report['summary'])
         self.assertEqual(report['session'], SESSION)
@@ -402,7 +402,7 @@ class HookTests(unittest.TestCase):
         with patch.multiple(st, INSTALLED=installed, HOOK=hook):
             st.report_collection_status(self.logs)
             self.assertIn('未準備', st.collection_status_text(self.logs))
-            installed.write_text("synthetic helper 'detail_protocol': 1")
+            installed.write_text("synthetic helper AGGREGATION_PROTOCOL = 1")
             hook.write_text('synthetic hook')
             hook.chmod(0o700)
             for _ in range(3):
@@ -482,42 +482,6 @@ class HookTests(unittest.TestCase):
 
 
 class TraceFsTests(unittest.TestCase):
-    def test_arm_and_cleanup_use_only_dedicated_instances(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / 'instances').mkdir()
-            (root / 'tracing_on').write_text('1')
-            mkdir = Path.mkdir
-            rmdir = Path.rmdir
-            def create(path, *args, **kwargs):
-                existed = path.exists()
-                mkdir(path, *args, **kwargs)
-                if not existed and path.parent == root / 'instances':
-                    for name, data in [('events/enable', '0'), ('tracing_on', '1'),
-                                       ('trace_clock', '[local] global boot'), ('trace', ''),
-                                       ('buffer_size_kb', '1')]:
-                        p = path / name
-                        p.parent.mkdir(parents=True, exist_ok=True)
-                        p.write_text(data)
-                    for event in CAPS['enabled']:
-                        control = path / 'events' / event / 'enable'
-                        control.parent.mkdir(parents=True, exist_ok=True)
-                        control.write_text('0')
-            def remove(path):
-                if path.parent == root / 'instances':
-                    self.assertEqual((path / 'tracing_on').read_text(), '0')
-                    self.assertEqual((path / 'events/enable').read_text(), '0')
-                    shutil.rmtree(path)
-                else:
-                    rmdir(path)
-            with patch.object(Path, 'mkdir', create), patch.object(Path, 'rmdir', remove):
-                result = st.arm(root)
-                self.assertEqual(result, CAPS)
-                self.assertEqual((st.instance(root, 'activity') / 'buffer_size_kb').read_text(), '256')
-                self.assertFalse(st.cleanup(root))
-            self.assertEqual((root / 'tracing_on').read_text(), '1')
-            self.assertFalse(list((root / 'instances').iterdir()))
-
     def test_capped_trace_read_and_overruns(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(st, 'MAX_TRACE', 100):
             path = Path(tmp)
@@ -595,6 +559,7 @@ class SetupTests(unittest.TestCase):
              patch.object(st.subprocess, 'run') as command, \
              patch.object(st.time, 'sleep'), patch('sys.stdout', new_callable=io.StringIO):
             st.write_json(Path(tmp) / ps.SESSION, SESSION)
+            st.write_json(Path(tmp) / 'suspend-detail-generation.json', 1)
             command.return_value = subprocess.CompletedProcess([], 1)
             with self.assertRaises(st.TraceError):
                 st.setup()

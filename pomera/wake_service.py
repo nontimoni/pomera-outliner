@@ -75,13 +75,14 @@ def ensure_running():
         subprocess.Popen(command(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
         # Use current code even when the detached recorder still runs an older release.
-        try:
-            subprocess.Popen([sys.executable, '-m', 'pomera.kernel_config'],
-                             cwd=str(Path(__file__).resolve().parent.parent),
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
-        except OSError:
-            pass  # A feature report must not stop the normal recorder.
+        for module in ('pomera.kernel_config', 'pomera.kernel_trial_readiness'):
+            try:
+                subprocess.Popen([sys.executable, '-m', module],
+                                 cwd=str(Path(__file__).resolve().parent.parent),
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
+            except OSError:
+                pass  # A feature report must not stop the normal recorder.
         return True
     except (OSError, SetupError):
         return False

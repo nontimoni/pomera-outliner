@@ -1008,6 +1008,8 @@ class MainWindow(QMainWindow):
             linux_menu.aboutToShow.connect(self.refresh_power_study)
             trace_action = linux_menu.addAction('休止中の記録を準備…', self.prepare_suspend_trace)
             trace_action.setEnabled(wake_supported)
+            trial_action = linux_menu.addAction('カーネル切替の準備と点検…', self.prepare_kernel_trial)
+            trial_action.setEnabled(wake_supported)
             marker_action = linux_menu.addAction('復帰の症状を記録', self.mark_wake_problem)
             marker_action.setEnabled(wake_supported)
             # When the editor owns the X11 keyboard grab the recorder's passive
@@ -1237,6 +1239,14 @@ class MainWindow(QMainWindow):
         return self._launch_linux_terminal(
             ['--disable-server', '--window', '--execute', sys.executable,
              '-m', 'pomera.suspend_trace', '--setup'], str(directory))
+
+    def prepare_kernel_trial(self):
+        if not self._save_open_tabs():
+            return False
+        directory = Path(__file__).resolve().parent.parent
+        return self._launch_linux_terminal(
+            ['--disable-server', '--window', '--execute', sys.executable,
+             '-u', '-m', 'pomera.kernel_trial_setup'], str(directory))
 
     def configure_quiet_boot(self, action):
         directory = str(Path(__file__).resolve().parent.parent)

@@ -45,6 +45,16 @@ class WakeMenuTests(unittest.TestCase):
                     save.return_value = False
                     action.trigger()
                     launch.assert_not_called()
+                    trial = next(a for a in window.findChildren(QAction)
+                                 if a.text() == 'カーネル切替の準備と点検…')
+                    trial.trigger()
+                    launch.assert_not_called()
+                    save.return_value = True
+                    trial.trigger()
+                    launch.assert_called_once_with(
+                        ['--disable-server', '--window', '--execute', sys.executable,
+                         '-u', '-m', 'pomera.kernel_trial_setup'], directory)
+                    self.assertTrue((Path(directory) / 'pomera/kernel_trial_setup.py').is_file())
                 self.assertFalse(window.power_study_action.isChecked())
                 set_active(root, True)  # external setup process enabled the study
                 window.command_menu.aboutToShow.emit()

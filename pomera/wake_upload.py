@@ -4,11 +4,15 @@ Credentials never enter arguments, logs, manuscripts or the source repository.
 The recorder only queues files; networking runs in a separate short-lived worker.
 """
 from datetime import datetime, timezone
+import errno
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import re
+import socket
+import ssl
 import stat
 import tempfile
 import time
@@ -18,6 +22,8 @@ from urllib.request import build_opener, HTTPRedirectHandler, Request
 
 MAX_BYTES = 1024 * 1024
 MAX_QUEUE_BYTES = 100 * MAX_BYTES
+NETWORK_ERRORS = frozenset(('network_unavailable', 'dns_failed', 'connection_timeout',
+                            'no_route', 'connection_refused', 'connection_lost'))
 NAME = re.compile(r'incident-[0-9]{8}-[0-9]{6}-[A-Za-z0-9_-]{1,40}\.jsonl\Z')
 
 
@@ -193,6 +199,27 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def network_error(exc):
+    """Report fixed categories only. Exception text can contain addresses and URLs."""
+    if isinstance(exc, URLError):
+        exc = exc.reason
+    if isinstance(exc, socket.gaierror):
+        return 'dns_failed'
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return 'certificate_failed'
+    if isinstance(exc, ssl.SSLError):
+        return 'tls_failed'
+    if isinstance(exc, TimeoutError) or getattr(exc, 'errno', None) == errno.ETIMEDOUT:
+        return 'connection_timeout'
+    if getattr(exc, 'errno', None) in (errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH):
+        return 'no_route'
+    if isinstance(exc, ConnectionRefusedError):
+        return 'connection_refused'
+    if isinstance(exc, (ConnectionError, http.client.HTTPException)):
+        return 'connection_lost'
+    return 'network_unavailable'
+
+
 def send(config, name, content, opener=None):
     digest = hashlib.sha256(content).hexdigest()
     try:
@@ -218,15 +245,22 @@ def send(config, name, content, opener=None):
             if not isinstance(result, dict) or result.get('ok') is not True or result.get('sha256') != digest:
                 raise SharingError('invalid_acknowledgement')
     except HTTPError as error:
+        error.close()
         raise SharingError('http_' + str(error.code)) from None
-    except (URLError, OSError, TimeoutError):
-        raise SharingError('network_unavailable') from None
+    except (OSError, http.client.HTTPException) as error:
+        raise SharingError(network_error(error)) from None
     except (ValueError, UnicodeError):
         raise SharingError('invalid_acknowledgement') from None
     return digest
 
 
-def retry_due(state, now):
+def retry_due(state, now, *, trigger='timer'):
+    # A user retry can skip a deadline, never the two opt-ins or the file lock.
+    if trigger == 'manual':
+        return True
+    if (trigger == 'event' and isinstance(state.get('error'), str)
+            and state['error'] in NETWORK_ERRORS):
+        return True
     # Ignore corrupt deadlines or an RTC correction beyond the maximum delay.
     try:
         delay = float(state.get('next_retry', 0)) - now
@@ -235,19 +269,20 @@ def retry_due(state, now):
     return not 0 < delay <= 3600
 
 
-def upload_due(root):
+def upload_due(root, *, trigger='timer'):
     """Cheap preflight only. The worker checks config and deadlines under lock."""
     try:
-        if not queued(root):
+        if (Path(root) / 'disabled').exists() or not queued(root):
             return False
         config = load_config(root)
-        return bool(config and config['enabled'] and retry_due(read_status(root), time.time()))
+        return bool(config and config['enabled'] and
+                    retry_due(read_status(root), time.time(), trigger=trigger))
     except (OSError, SharingError):
         # Let the worker report configuration errors through its normal path.
         return True
 
 
-def upload_pending(root, *, sender=send, now=None):
+def upload_pending(root, *, sender=send, now=None, trigger='timer'):
     """One locked batch; an interrupted request is safely retried by its hash."""
     import fcntl
     root = private_dir(root)
@@ -259,44 +294,71 @@ def upload_pending(root, *, sender=send, now=None):
             return
         state = read_status(root)
         now = time.time() if now is None else now
-        if not retry_due(state, now):
+        if (root / 'disabled').exists() or not retry_due(state, now, trigger=trigger):
             return
         try:
-            config = load_config(root)
-            if not config or not config['enabled']:
+            batch = queued(root)[:3]
+            if not batch:
                 return
-            for path in queued(root)[:3]:
+            for path in batch:
                 config = load_config(root)
-                if not config or not config['enabled']:
-                    break
+                if not config or not config['enabled'] or (root / 'disabled').exists():
+                    return
                 receipt = root / 'sent' / (path.name + '.json')
                 if receipt.is_file() and not receipt.is_symlink():
                     path.unlink()
                     continue
+                state['last_attempt'] = now
                 digest = sender(config, path.name, read_bytes(path, MAX_BYTES))
                 # Persist receipt before unlinking. A crash at any step cannot
                 # cause lost work or duplicate server records.
                 sent_at = datetime.now(timezone.utc).isoformat(timespec='seconds')
                 write_json(receipt, {'sha256': digest, 'sent_at': sent_at})
                 path.unlink()
-                state.update(last_success=sent_at, last_name=path.name)
+                state.update(last_success=sent_at, last_name=path.name, failures=0,
+                             error=None, next_retry=0)
+                # Preserve partial progress if the following request is interrupted.
+                if path != batch[-1]:
+                    write_json(root / 'sharing-status.json', state)
             state.update(failures=0, error=None, next_retry=0)
         except (OSError, SharingError) as error:
-            failures = min(int(state.get('failures', 0)) + 1, 10)
-            state.update(failures=failures, error=str(error) if isinstance(error, SharingError) else 'local_io_error',
-                         next_retry=now + min(60 * 2 ** (failures - 1), 3600))
+            previous = state.get('failures')
+            failures = min(previous + 1, 10) if type(previous) is int and previous >= 0 else 1
+            reason = str(error) if isinstance(error, SharingError) else 'local_io_error'
+            ceiling = 300 if reason in NETWORK_ERRORS else 3600
+            state.update(failures=failures, error=reason,
+                         next_retry=now + min(60 * 2 ** (failures - 1), ceiling))
         state['queued'] = len(queued(root))
         write_json(root / 'sharing-status.json', state)
     finally:
         os.close(fd)
 
 
+def bounded_send(config, name, content):
+    """Linux worker main thread only. Also bound DNS and slow partial responses."""
+    import signal
+
+    def timeout(*_):
+        raise TimeoutError()
+
+    previous = signal.signal(signal.SIGALRM, timeout)
+    signal.alarm(14)
+    try:
+        return send(config, name, content)
+    except TimeoutError:
+        raise SharingError('connection_timeout') from None
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 if __name__ == '__main__':
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--directory', type=Path, default=directory())
+    parser.add_argument('--trigger', choices=('timer', 'event', 'manual'), default='timer')
     args = parser.parse_args()
     try:
-        upload_pending(args.directory)
+        upload_pending(args.directory, trigger=args.trigger, sender=bounded_send)
     except (OSError, SharingError, ValueError, TypeError):
         raise SystemExit(1)

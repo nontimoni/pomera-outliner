@@ -1,11 +1,14 @@
 """Browser-assisted connection and status; network work stays outside Qt's GUI."""
 from datetime import datetime
 from pathlib import Path
+import re
 import sys
+import time
 from PyQt5.QtCore import QTimer
-from PyQt5.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QFileDialog,
-                            QLabel, QMessageBox, QPushButton, QVBoxLayout)
+from PyQt5.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout,
+                            QLabel, QMessageBox, QPushButton, QTabWidget, QVBoxLayout, QWidget)
 from . import wake_upload as sharing
+from . import wake_retry
 from .wake_connect import ConnectionSession
 from .browser_launch import BrowserLauncher
 from .wake_service import ensure_running, enabled as recording_enabled
@@ -17,10 +20,43 @@ ERRORS = {
     'http_403': '受け取り先への接続が拒否されました。「接続する」から接続し直してください。',
     'http_507': '受け取り先の保存件数が上限です。送信待ちは端末に保持しています。',
     'queue_full': '送信待ちが100 MiBに達しました。未送信の元ファイルも保持しています。',
-    'network_unavailable': '通信できません。接続が戻ると自動で再試行します。',
+    'network_unavailable': '通信できません。接続先への到達を確認できません。',
+    'no_route': 'ネットワークが停止中か、接続先への経路がありません。',
+    'dns_failed': '接続先の名前を解決できません（DNS）。',
+    'connection_timeout': '送信がタイムアウトしました。',
+    'connection_refused': '接続が拒否されました。',
+    'connection_lost': '通信中に接続が切れたか、応答が不完全です。',
+    'certificate_failed': '証明書を確認できません。端末の日時も確認してください。',
+    'tls_failed': '暗号化通信を確立できません。',
+    'local_io_error': '端末内で記録の読み書きに失敗しました。',
     'invalid_acknowledgement': '受信を確認できません。記録を残して再試行します。',
     'unsafe_connection_permissions': '接続ファイルを読み込み直してください。',
 }
+
+TRIAL_NAME = re.compile(r'incident-\d{8}-\d{6}-[0-9a-f]{12}e1-[0-9a-f]{10}-[0-9a-f]{10}\.jsonl')
+
+
+def retry_text(status):
+    try:
+        stamp = status.get('last_attempt')
+        last = datetime.fromtimestamp(stamp).strftime('%H:%M:%S') if stamp else '不明'
+        due = status.get('next_retry')
+        if due and 0 < float(due) - time.time() <= 3600:
+            next_time = datetime.fromtimestamp(float(due)).strftime('%H:%M:%S') + '以降'
+        else:
+            next_time = '次の確認時'
+        return f'前回試行 {last}　次回予定 {next_time}'
+    except (OSError, ValueError, TypeError, OverflowError):
+        return '再試行の時刻を確認できません。'
+
+
+def error_text(code):
+    if isinstance(code, str):
+        if code in ERRORS:
+            return ERRORS[code]
+        if re.fullmatch(r'http_[1-5][0-9]{2}', code):
+            return '送信先の応答は HTTP ' + code[-3:] + ' です。'
+    return '送信できません。記録を保持しています。'
 
 
 class SharingDialog(QDialog):
@@ -31,8 +67,14 @@ class SharingDialog(QDialog):
         self.browser = BrowserLauncher(self)
         self.browser.failed.connect(self.browser_failed)
         self.setWindowTitle('診断ログの共有設定')
-        self.resize(560, 460)
-        layout = QVBoxLayout(self)
+        self.resize(680, 430)
+        outer = QVBoxLayout(self)
+        self.tabs = QTabWidget()
+        outer.addWidget(self.tabs)
+        delivery, setup = QWidget(), QWidget()
+        self.tabs.addTab(delivery, '送信状況')
+        self.tabs.addTab(setup, '接続設定')
+        layout = QVBoxLayout(setup)
         description = QLabel('スマホでQRコードを読み、本人のアカウントでログインします。\n'
                              '同じWi-Fiに接続してください。ポメラのブラウザーは不要です。\n'
                              '原稿・入力した文字は送信しません。')
@@ -54,6 +96,7 @@ class SharingDialog(QDialog):
         button = QPushButton('接続ファイルを読み込む…')
         button.clicked.connect(self.choose_file)
         layout.addWidget(button)
+        layout = QVBoxLayout(delivery)
         self.destination = QLabel()
         self.destination.setWordWrap(True)
         self.destination.setTextFormat(0)  # PlainText, never interpret a configured URL as HTML.
@@ -62,14 +105,23 @@ class SharingDialog(QDialog):
         self.enabled.toggled.connect(self.toggle)
         layout.addWidget(self.enabled)
         self.status = QLabel()
+        self.status.setTextFormat(0)
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
+        row = QHBoxLayout()
+        self.retry_button = QPushButton('今すぐ再送')
+        self.retry_button.clicked.connect(self.retry_now)
+        self.retry_delay = QTimer(self)
+        self.retry_delay.setSingleShot(True)
+        self.retry_delay.timeout.connect(self.refresh)
+        row.addWidget(self.retry_button)
         self.open_site = QPushButton('受け取り先を開く')
         self.open_site.clicked.connect(self.open_receiver)
-        layout.addWidget(self.open_site)
+        row.addWidget(self.open_site)
+        layout.addLayout(row)
         buttons = QDialogButtonBox(QDialogButtonBox.Close)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        outer.addWidget(buttons)
         self.timer = QTimer(self)
         self.timer.setInterval(2000)
         self.timer.timeout.connect(self.refresh)
@@ -79,8 +131,24 @@ class SharingDialog(QDialog):
         self.connection_timer.timeout.connect(self.check_connection)
         self.finished.connect(self.stop_connection)
         self.refresh()
+        if not self.enabled.isEnabled():
+            self.tabs.setCurrentWidget(setup)
+            self.connect_button.setFocus()
+        elif self.retry_button.isEnabled():
+            self.retry_button.setFocus()
+
+    def retry_now(self):
+        if wake_retry.launch(self.root, manual=True):
+            self.retry_button.setText('再送を依頼しました')
+        else:
+            self.retry_button.setText('再送を開始できません')
+        self.retry_delay.start(5000)
+        self.refresh()
 
     def refresh(self):
+        self.retry_button.setEnabled(False)
+        if not self.retry_delay.isActive():
+            self.retry_button.setText('今すぐ再送')
         try:
             config = sharing.load_config(self.root)
             status = sharing.read_status(self.root)
@@ -103,12 +171,25 @@ class SharingDialog(QDialog):
                 last = datetime.fromisoformat(last).astimezone().strftime('%Y/%m/%d %H:%M:%S') if last else 'まだありません'
             except (TypeError, ValueError):
                 last = '確認できません'
-            text = '送信待ち：{}件\n最終送信：{}'.format(len(sharing.queued(self.root)), last)
-            text += '\n' + collection_status_text(self.root)
+            pending = sharing.queued(self.root)
+            trials = sum(1 for path in pending if TRIAL_NAME.fullmatch(path.name))
+            active = recording_enabled()
+            sending = config['enabled'] and active and bool(pending)
+            self.retry_button.setEnabled(sending and not self.retry_delay.isActive())
+            if not pending:
+                self.retry_delay.stop()
+                self.retry_button.setText('今すぐ再送')
+            text = '送信待ち：{}件'.format(len(pending))
+            if trials:
+                text += f'（うちカーネル切替の点検 {trials}件）'
+            text += '\n最終送信：' + last
+            if sending and status.get('error'):
+                text += '\n' + retry_text(status)
             if queue_error:
-                text += '\n' + ERRORS.get(queue_error, '送信できません。記録を保持して再試行します。')
-            if not recording_enabled():
+                text += '\n' + error_text(queue_error)
+            if not active:
                 text += '\nLinuxメニューの「復帰の自動記録」を有効にすると、記録・送信を再開します。'
+            text += '\n' + collection_status_text(self.root)
             self.status.setText(text)
         except (OSError, sharing.SharingError):
             self.status.setText('設定を読み取れません。接続ファイルを読み込み直してください。')

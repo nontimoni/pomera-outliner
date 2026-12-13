@@ -995,7 +995,7 @@ def collection_status_text(root):
         status = read_json(Path(root) / 'suspend-trace-status.json', 4096)
         state = status.get('state')
         labels = {
-            'preflight_failed': '休止記録：集計機能の準備に失敗。診断結果を自動送信します。',
+            'preflight_failed': '休止記録：集計機能の準備に失敗（カーネル切替の点検とは別）。',
             'helper_update_required': '休止記録：更新が必要です。「Linux → 休止中の記録を準備…」を一度実行してください。',
             'not_prepared': '休止記録：未準備。「Linux → 休止中の記録を準備…」を実行してください。',
             'waiting_for_resume': '休止記録：次の休止・復帰待ち（時間経過だけでは作成されません）。',

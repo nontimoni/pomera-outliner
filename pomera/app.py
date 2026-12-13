@@ -1075,6 +1075,10 @@ class MainWindow(QMainWindow):
         self.pointer_controller = PointerVisibilityController(self)
         if sys.platform.startswith('linux'):
             QTimer.singleShot(1000, self.start_wake_recording)
+            if wake_supported:
+                from .wake_retry import UploadRetry
+                self.upload_retry = UploadRetry(self, log_directory())
+                self.desktop_controller.resumed.connect(self.upload_retry.schedule)
         self.bookmarks.sync_open(report_errors=True)
 
     def start_wake_recording(self):

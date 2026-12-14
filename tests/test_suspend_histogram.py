@@ -59,11 +59,20 @@ class HistogramTests(unittest.TestCase):
     def test_gate_counts_pause_and_phase_loss_are_independent_checks(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp); events=st.instance(root,'activity')/'events'
-            for event,field in {st.BOUNDARY:'start',**st.HIST_EVENTS}.items():
+            for event,field in {st.BOUNDARY:'start',st.RELAY:'start',**st.HIST_EVENTS}.items():
                 p=events/event/'hist';p.parent.mkdir(parents=True,exist_ok=True)
                 p.write_text(histogram(field, ((0,0,1),(0,1,1)) if field=='start' else (), paused=field!='start'))
             summary={'machine_windows':[(10,1000)],'issues':[]}
             self.assertTrue(st.collect_histograms(root,summary)['valid'])
+            relay = events/st.RELAY/'hist'
+            for invalid in (histogram('start',((0,1,1),),False),
+                            histogram('start',((0,0,1),(0,1,1)),False,1),
+                            histogram('start',((0,0,1),(0,1,1)),True)):
+                relay.write_text(invalid)
+                result = st.collect_histograms(root,summary)
+                self.assertFalse(result['valid'])
+                self.assertIn('histogram_relay_mismatch',result['issues'])
+            relay.write_text((events/st.BOUNDARY/'hist').read_text())
             target=events/'irq/irq_handler_entry/hist'
             for raw in (histogram(paused=False),histogram(dropped=1)):
                 target.write_text(raw)
@@ -125,17 +134,36 @@ class SyntheticTracefs(unittest.TestCase):
                     (p/'enable').write_text('0');(p/'trigger').write_text('# Available triggers:\n# hist enable_hist disable_hist\n')
         self.addCleanup(patch.stopall)
         patch.object(Path,'mkdir',create).start()
+        patch.object(st,'RELAY_OWNER',self.root/'owner.json').start()
+        def relay(root,command):
+            self.assertEqual(root,self.root)
+            event = root/'events'/st.RELAY
+            if command == '!' + st.RELAY_NAME:
+                self.assertFalse((st.instance(root,'activity')).exists())
+                shutil.rmtree(event)
+                return
+            self.assertEqual(command, st.RELAY_NAME + ' bool start')
+            for base in (root, *list((root/'instances').iterdir())):
+                p=base/'events'/st.RELAY
+                p.mkdir(parents=True)
+                (p/'format').write_text('ID: 321\nfield:bool start;\n')
+                (p/'trigger').write_text('# Available triggers:\n# hist enable_hist disable_hist\n')
+        self.real_command=st.relay_command
+        patch.object(st,'relay_command',side_effect=relay).start()
         def write(path,command):
             self.commands.append((str(path),command))
-            if command.startswith('!'):
-                # emulate removal; boundary gates must go before target histograms
-                lines=path.read_text().splitlines()
-                prefix=command[1:]
-                path.write_text('\n'.join(x for x in lines if not x.startswith(prefix)))
-                return
-            with path.open('a') as f:f.write(command+'\n')
+            if command.startswith(('enable_hist:', 'disable_hist:')):
+                # Linux event_enable_register_trigger ignores the action and filter.
+                key=command.split()[0].split(':')[1:3]
+                if any(line.startswith(('enable_hist:', 'disable_hist:')) and
+                       line.split(':')[1:3]==key for line in st.trigger_lines(path)):
+                    raise FileExistsError(17,'duplicate target')
+                command=command.replace(' if ',':unlimited if ')
+            self.assertFalse(command.startswith('!'), 'unregister via the private trigger file')
+            listing=command.replace(':pause',' [paused]')
+            with path.open('a') as f:f.write(listing+'\n')
             if command.startswith('hist:'):
-                field=next(f for e,f in {st.BOUNDARY:'start',**st.HIST_EVENTS}.items() if str(path.parent).endswith(e))
+                field=next(f for e,f in {st.BOUNDARY:'start',st.RELAY:'start',**st.HIST_EVENTS}.items() if str(path.parent).endswith(e))
                 (path.parent/'hist').write_text(histogram(field,(),paused=':pause' in command))
         patch.object(st,'trigger_write',side_effect=write).start()
         rmdir=Path.rmdir
@@ -206,6 +234,20 @@ class SyntheticTracefs(unittest.TestCase):
         commands=[c for _,c in self.commands]
         self.assertEqual(len([c for c in commands if c.startswith('enable_hist:')]),4)
         self.assertTrue(all('machine_suspend' in c and 'start == 1' in c for c in commands if c.startswith('enable_hist:')))
+        self.assertEqual(caps['gate_protocol'],2)
+        self.assertEqual(len([c for c in commands if c.startswith('disable_hist:')]),4)
+        self.assertIn('hist:keys=start:size=128:onmatch(power.suspend_resume).trace('+
+                      st.RELAY_NAME+',start) if action == "machine_suspend"', commands)
+        for path,command in self.commands:
+            if command.startswith('disable_hist:'):
+                self.assertTrue(path.endswith(st.RELAY+'/trigger'))
+                self.assertTrue(command.endswith(' if start == 0'))
+        with self.assertRaises(FileExistsError):
+            st.trigger_write(st.instance(self.root,'activity')/'events'/st.BOUNDARY/'trigger',
+                             'disable_hist:irq:irq_handler_entry if start == 0')
+        self.assertFalse(st.cleanup(self.root))
+        self.assertFalse(st.RELAY_OWNER.exists())
+        self.assertFalse((self.root/'events'/st.RELAY).exists())
         self.assertFalse(st.cleanup(self.root))
         self.assertEqual((self.root/'tracing_on').read_text(),'1')
         self.assertFalse(list((self.root/'instances').iterdir()))
@@ -220,11 +262,82 @@ class SyntheticTracefs(unittest.TestCase):
         self.assertFalse(st.cleanup(self.root))
         self.assertFalse(list((self.root/'instances').iterdir()))
 
+    def test_failure_keeps_sanitized_state_then_another_preflight_can_run(self):
+        original = st.trigger_write
+        def reject(path,command):
+            if command.startswith('disable_hist:'):
+                with st.diagnostic('trigger_disable_hist', st.trace_target(path)):
+                    raise FileExistsError(17, 'do not upload this')
+            return original(path,command)
+        data=self.root/'data'
+        data.mkdir()
+        with patch.object(st,'DATA',data), patch.object(st,'TRACE_ROOTS',(self.root,)):
+            with patch.object(st,'trigger_write',side_effect=reject):
+                report=st.preflight(__import__('os').getuid())
+            failure=report['failure']
+            self.assertEqual(failure['errno'],17)
+            self.assertEqual(failure['target'],'activity/events/'+st.RELAY+'/trigger')
+            self.assertEqual(failure['trigger_state'][st.BOUNDARY]['enable_hist'],1)
+            self.assertEqual(failure['trigger_state'][st.RELAY]['disable_hist'],0)
+            self.assertEqual(failure['trigger_state']['irq/irq_handler_entry']['paused'],1)
+            self.assertNotIn('do not upload',json.dumps(report))
+            self.assertNotIn('machine_suspend',json.dumps(report))
+            self.assertFalse(report['cleanup_errors'])
+            self.assertFalse(st.RELAY_OWNER.exists())
+            self.assertEqual(st.preflight(__import__('os').getuid())['status'],'ready')
+            self.assertFalse((data/'state.json').exists())
+
+    def test_global_event_name_collision_does_not_touch_existing_event(self):
+        target=self.root/'events'/st.RELAY
+        target.mkdir(parents=True)
+        (target/'format').write_text('ID: 91\nfield:bool start;\n')
+        with self.assertRaisesRegex(st.TraceError,'relay_name_in_use'):
+            st.arm(self.root)
+        self.assertFalse(st.cleanup(self.root))
+        st.relay_command.assert_not_called()
+        self.assertTrue(target.is_dir())
+
+    def test_changed_event_id_or_failed_deletion_is_not_silently_accepted(self):
+        st.arm(self.root)
+        fmt=self.root/'events'/st.RELAY/'format'
+        original=fmt.read_text()
+        fmt.write_text(original.replace('321','999'))
+        self.assertEqual(st.cleanup(self.root),['relay_cleanup_failed'])
+        self.assertTrue(st.RELAY_OWNER.exists())
+        self.assertTrue(fmt.exists())
+        fmt.write_text(original)
+        with patch.object(st,'relay_command',side_effect=OSError(16,'busy')):
+            self.assertEqual(st.cleanup(self.root),['relay_cleanup_failed'])
+        self.assertFalse(st.cleanup(self.root))
+        self.assertFalse(fmt.exists())
+
+    def test_synthetic_control_never_truncates_and_trigger_cleanup_is_scoped(self):
+        control=self.root/'synthetic_events'
+        control.write_text('other bool x\n')
+        self.real_command(self.root, st.RELAY_NAME+' bool start')
+        self.assertEqual(control.read_text(),'other bool x\n'+st.RELAY_NAME+' bool start\n')
+        with self.assertRaises(st.TraceError):
+            st.clear_triggers(control)
+        self.assertTrue(control.read_text().startswith('other bool x'))
+
+    def test_missing_gate_in_readback_fails_before_recording(self):
+        original=st.trigger_write
+        def discard(path,command):
+            if not command.startswith('disable_hist:irq:'):
+                original(path,command)
+        with patch.object(st,'trigger_write',side_effect=discard):
+            with self.assertRaisesRegex(st.TraceError,'histogram_gate_unavailable'):
+                st.arm(self.root)
+        for kind in st.EVENTS:
+            self.assertEqual((st.instance(self.root,kind)/'tracing_on').read_text(),'0')
+        self.assertFalse(st.cleanup(self.root))
+
     def test_post_publishes_aggregate_without_idle_time_or_raw_names(self):
         from test_suspend_trace import phases, QUALITY
         st.arm(self.root)
         events=st.instance(self.root,'activity')/'events'
         (events/st.BOUNDARY/'hist').write_text(histogram('start',((0,0,1),(0,1,1)),False))
+        (events/st.RELAY/'hist').write_text((events/st.BOUNDARY/'hist').read_text())
         for event,field in st.HIST_EVENTS.items():
             val='tick_sched_timer' if field=='function' else 25 if field=='irq' else 1
             (events/event/'hist').write_text(histogram(field,((0,val,50),)))

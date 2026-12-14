@@ -52,6 +52,22 @@ class BootMenuTests(unittest.TestCase):
         self.assertFalse(trial.BACKUPS.exists())
         self.launch.assert_not_called()
 
+    def test_running_trial_offers_recheck_without_any_boot_request(self):
+        doc = Outline()
+        store = AtomicStore(self.root/'trial.json')
+        store.save(doc)
+        with patch('platform.release',return_value=trial.loader.RELEASE):
+            window = app.MainWindow(doc,store)
+            self.addCleanup(window.deleteLater)
+            self.addCleanup(window.close)
+            actions = {a.text():a for a in window.findChildren(QAction)}
+            self.assertFalse(actions['試験カーネルで起動中（次回は通常起動）'].isEnabled())
+            self.assertNotIn('試験カーネルで一度だけ起動…',actions)
+            with patch.object(window,'_launch_linux_terminal',return_value=True) as launch:
+                actions['試験カーネルの集計を再点検…'].trigger()
+                self.assertEqual(launch.call_args.args[0][-3:],['-m','pomera.suspend_trace','--setup'])
+            self.assertFalse((self.root/'trial-request.json').exists())
+
     def test_unsaved_input_or_backup_failure_cannot_request_boot(self):
         with patch.object(self.w,'_prepare_for_sleep',return_value=False):
             self.action.trigger()

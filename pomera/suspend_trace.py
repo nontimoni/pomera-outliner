@@ -42,6 +42,7 @@ AGGREGATION_PROTOCOL = 1
 DIAGNOSTIC_PROTOCOL = 1
 SETUP_GENERATION = 4
 PREFLIGHT_PROTOCOL = 1
+GATE_PROTOCOL = 2
 TRIAL_RELEASE = '6.18.63-pomera-diag1'
 HIST_SIZE = 512
 HIST_EVENTS = {
@@ -51,6 +52,9 @@ HIST_EVENTS = {
     'timer/hrtimer_expire_entry': 'function',
 }
 BOUNDARY = 'power/suspend_resume'
+RELAY_NAME = 'pomera_dm200_edge_v1'
+RELAY = 'synthetic/' + RELAY_NAME
+RELAY_OWNER = Path('/run/pomera-dm200-edge-v1.json')
 EVENTS = {'phases': ('power/suspend_resume',),
           'activity': ('power/cpu_idle', 'irq/irq_handler_entry', 'irq/irq_handler_exit')}
 PHASES = {'suspend_enter', 'suspend_exit', 'suspend_prepare', 'suspend', 'resume',
@@ -91,7 +95,7 @@ def trace_target(path):
         controls.update('options/' + x for x in
                         ('context-info', 'irq-info', 'latency-format', 'overwrite', 'record-cmd'))
         controls.update('events/' + event + '/' + control
-                        for event in (BOUNDARY, *HIST_EVENTS)
+                        for event in (BOUNDARY, RELAY, *HIST_EVENTS)
                         for control in ('format', 'enable', 'trigger', 'hist'))
         if tail in controls:
             return kind + ('/' + tail if tail else '')
@@ -249,6 +253,60 @@ def instance(root, kind):
     return root / 'instances' / ('pomera_suspend_' + kind)
 
 
+def relay_command(root, command):
+    # synthetic_events is shared by all instances. Never truncate it. Python
+    # open('a') may attempt SEEK_END on this non-seekable tracefs control.
+    fd = os.open(root / 'synthetic_events', os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+    try:
+        raw = (command + '\n').encode('ascii')
+        if os.write(fd, raw) != len(raw):
+            raise TraceError('relay_short_write')
+    finally:
+        os.close(fd)
+
+
+def relay_id(root):
+    control = root / 'events' / RELAY / 'format'
+    try:
+        fmt = control.read_text()
+    except FileNotFoundError:
+        return None
+    number = re.search(r'^ID:\s*(\d+)\s*$', fmt, re.M)
+    if not number or 'field:bool start;' not in fmt:
+        raise TraceError('relay_format_mismatch')
+    return int(number[1])
+
+
+def create_relay(root):
+    # Keep ownership across the pre/post helper processes, only for this boot.
+    # A collision with another tracer is never permission to reuse its event.
+    with diagnostic('create_relay', 'synthetic_events'):
+        if RELAY_OWNER.exists() or (root / 'events' / RELAY).exists():
+            raise TraceError('relay_name_in_use')
+        relay_command(root, RELAY_NAME + ' bool start')
+        try:
+            number = relay_id(root)
+            if number is None:
+                raise TraceError('relay_missing')
+            write_json(RELAY_OWNER, number)
+        except (OSError, TraceError):
+            relay_command(root, '!' + RELAY_NAME)
+            raise
+
+
+def remove_relay(root):
+    if not RELAY_OWNER.exists() or not (root / 'instances').is_dir():
+        return
+    number = relay_id(root)
+    if number is not None:
+        if read_json(RELAY_OWNER, 64) != number:
+            raise TraceError('relay_ownership_mismatch')
+        relay_command(root, '!' + RELAY_NAME)
+        if (root / 'events' / RELAY).exists():
+            raise TraceError('relay_remove_failed')
+    RELAY_OWNER.unlink(missing_ok=True)
+
+
 def cleanup(root):
     """Disable events as well as tracing, including after a partial setup."""
     errors = []
@@ -262,12 +320,12 @@ def cleanup(root):
                 (path / 'tracing_on').write_text('0')
             except OSError:
                 errors.append('activity_disable_failed')
-            for event in (BOUNDARY, *HIST_EVENTS):
+            for event in (BOUNDARY, RELAY, *HIST_EVENTS):
                 trigger = path / 'events' / event / 'trigger'
                 if trigger.exists():
                     try:
                         clear_triggers(trigger)
-                    except OSError:
+                    except (OSError, TraceError):
                         errors.append('hist_cleanup_failed')
         for name in ('tracing_on', 'events/enable'):
             try:
@@ -278,6 +336,10 @@ def cleanup(root):
             path.rmdir()  # tracefs removes the instance's virtual files
         except OSError:
             errors.append(kind + '_remove_failed')
+    try:
+        remove_relay(root)
+    except (OSError, TraceError, ValueError):
+        errors.append('relay_cleanup_failed')
     return errors
 
 
@@ -291,17 +353,36 @@ def trigger_write(path, command):
             stream.write(command + '\n')
 
 
+def trigger_lines(path):
+    return [line.strip() for line in trace_io(path, 'read_text').splitlines()
+            if line.strip() and not line.lstrip().startswith('#')]
+
+
 def clear_triggers(path):
-    # Only fixed commands belonging to our private instance are removed.
-    if path.parent.name == 'suspend_resume':
-        for event in HIST_EVENTS:
-            system, name = event.split('/')
-            for action in ('enable_hist', 'disable_hist'):
-                command = f'{action}:{system}:{name}'
-                if command in path.read_text():
-                    trigger_write(path, '!' + command)
-    if 'hist:' in path.read_text():
-        trigger_write(path, '!hist')
+    # On this kernel !hist without a key is EINVAL. O_TRUNC invokes unreg_all
+    # for just this private event. Never echo text read from tracefs as commands.
+    if trace_target(path) not in {'activity/events/' + event + '/trigger'
+                                  for event in (BOUNDARY, RELAY, *HIST_EVENTS)}:
+        raise TraceError('unexpected_trigger_path')
+    if trigger_lines(path):
+        path.write_text('')
+        if trigger_lines(path):
+            raise TraceError('trigger_cleanup_incomplete')
+
+
+def gate_snapshot(events):
+    # A bounded diagnostic for partial registration. No raw trace or filters.
+    result = {}
+    for event in (BOUNDARY, RELAY, *HIST_EVENTS):
+        try:
+            lines = trigger_lines(events / event / 'trigger')
+        except OSError as error:
+            result[event] = {'errno': error.errno}
+            continue
+        result[event] = {command: sum(line.startswith(command + ':') for line in lines)
+                         for command in ('hist', 'enable_hist', 'disable_hist')}
+        result[event]['paused'] = sum('[paused]' in line for line in lines)
+    return result
 
 
 def hist_command(field, paused=True):
@@ -336,7 +417,8 @@ def require_histogram_commands(path):
 def arm(root, enable=True):
     """Bounded kernel aggregation; never enable the per-event activity stream."""
     result = {'enabled': [], 'missing': [], 'clock': 'boot',
-              'mode': 'histogram', 'aggregation_protocol': AGGREGATION_PROTOCOL}
+              'mode': 'histogram', 'aggregation_protocol': AGGREGATION_PROTOCOL,
+              'gate_protocol': GATE_PROTOCOL}
     for kind in EVENTS:
         path = instance(root, kind)
         trace_io(path, 'mkdir')
@@ -363,30 +445,55 @@ def arm(root, enable=True):
     boundary = activity / BOUNDARY
     require_fields(boundary, ('action', 'start'))
     result['commands'] = require_histogram_commands(boundary / 'trigger')
-    # Independent gate counters detect absent/multiple/incomplete boundaries.
-    trigger_write(boundary / 'trigger',
-                  'hist:keys=start:size=128 if action == "machine_suspend"')
-    for event, field in HIST_EVENTS.items():
-        target = activity / event
-        require_fields(target, (field,))
-        trigger_write(target / 'trigger', hist_command(field))
-        initial = parse_hist(trace_io(target / 'hist', 'read_text'), field)
-        if not initial['valid'] or initial['hits'] or not initial['paused']:
-            raise TraceError('histogram_initial_state_invalid')
-        system, name = event.split('/')
-        for action, edge in (('enable_hist', 1), ('disable_hist', 0)):
-            trigger_write(boundary / 'trigger',
-                          f'{action}:{system}:{name} if action == "machine_suspend" && start == {edge}')
-        result['enabled'].append(event)
-    controls = trace_io(boundary / 'trigger', 'read_text')
-    for event in HIST_EVENTS:
-        for action in ('enable_hist', 'disable_hist'):
-            if f'{action}:{event.replace("/", ":")}' not in controls:
-                raise TraceError('histogram_gate_unavailable')
+    try:
+        with diagnostic('configure_gates'):
+            create_relay(root)
+            configure_gates(activity)
+    except (OSError, TraceError) as error:
+        error.trace_diagnostic['trigger_state'] = gate_snapshot(activity)
+        raise
+    result['enabled'].extend(HIST_EVENTS)
     if enable:
         for kind in EVENTS:
             trace_io(instance(root, kind) / 'tracing_on', 'write_text', '1')
     return result
+
+
+def configure_gates(activity):
+    # Linux keys both operations by (source, ETT_HIST_ENABLE, target),
+    # regardless of the filter. Forward only machine_suspend's bool to a
+    # second source so the two edges can control the same paused histogram.
+    boundary, relay = activity / BOUNDARY, activity / RELAY
+    require_fields(relay, ('start',))
+    forward = f'onmatch(power.suspend_resume).trace({RELAY_NAME},start)'
+    trigger_write(boundary / 'trigger',
+                  f'hist:keys=start:size=128:{forward} if action == "machine_suspend"')
+    trigger_write(relay / 'trigger', 'hist:keys=start:size=128')
+    for source in (boundary, relay):
+        initial = read_hist(source / 'hist', 'start', True)
+        if not initial['valid'] or initial['hits'] or initial['paused']:
+            raise TraceError('boundary_initial_state_invalid')
+    expected = {boundary: set(), relay: set()}
+    for event, field in HIST_EVENTS.items():
+        target = activity / event
+        require_fields(target, (field,))
+        trigger_write(target / 'trigger', hist_command(field))
+        initial = read_hist(target / 'hist', field)
+        if not initial['valid'] or initial['hits'] or not initial['paused']:
+            raise TraceError('histogram_initial_state_invalid')
+        system, name = event.split('/')
+        for source, cmd in (
+                (boundary, f'enable_hist:{system}:{name} if action == "machine_suspend" && start == 1'),
+                (relay, f'disable_hist:{system}:{name} if start == 0')):
+            trigger_write(source / 'trigger', cmd)
+            expected[source].add(cmd)
+    for source, wanted in expected.items():
+        lines = trigger_lines(source / 'trigger')
+        rules = [line.replace(':unlimited if ', ' if ') for line in lines
+                 if not line.startswith('hist:')]
+        if (len(lines) != len(wanted) + 1 or set(rules) != wanted or
+                (source == boundary and not any(forward in line for line in lines))):
+            raise TraceError('histogram_gate_unavailable')
 
 
 def parse_hist(raw, field, boundary=False):
@@ -459,21 +566,24 @@ def parse_hist(raw, field, boundary=False):
 
 
 def read_hist(path, field, boundary=False):
-    with path.open() as stream:
-        raw = stream.read(MAX_RESULT + 1)
-    if len(raw) > MAX_RESULT:
-        raise TraceError('histogram_read_limit')
+    with diagnostic('read_hist', trace_target(path)):
+        with path.open() as stream:
+            raw = stream.read(MAX_RESULT + 1)
+        if len(raw) > MAX_RESULT:
+            raise TraceError('histogram_read_limit')
     return parse_hist(raw, field, boundary)
 
 
 def collect_histograms(root, summary):
     events = instance(root, 'activity') / 'events'
     gate = read_hist(events / BOUNDARY / 'hist', 'start', True)
+    relay = read_hist(events / RELAY / 'hist', 'start', True)
     tables, issues = {}, list(summary['issues'])
     windows = len(summary['machine_windows'])
-    gates = {row['start']: row['count'] for row in gate['rows']}
-    if not gate['valid'] or gates != {0: windows, 1: windows} or not windows:
-        issues.append('histogram_boundary_mismatch')
+    for counts, name in ((gate, 'boundary'), (relay, 'relay')):
+        gates = {row['start']: row['count'] for row in counts['rows']}
+        if not counts['valid'] or counts['paused'] or gates != {0: windows, 1: windows} or not windows:
+            issues.append('histogram_' + name + '_mismatch')
     for event, field in HIST_EVENTS.items():
         table = read_hist(events / event / 'hist', field)
         tables[event] = table
@@ -482,7 +592,7 @@ def collect_histograms(root, summary):
     # Counts only, not an idle-duration estimate. Gating itself has no event timestamps.
     return {'protocol': AGGREGATION_PROTOCOL, 'valid': not issues,
             'scope': 'kernel_machine_suspend_gates', 'issues': sorted(set(issues)),
-            'boundary': gate, 'tables': tables}
+            'gate_protocol': GATE_PROTOCOL, 'boundary': gate, 'relay': relay, 'tables': tables}
 
 
 def read_trace(path):
@@ -786,6 +896,7 @@ def root_dir(path, mode):
 def preflight(uid):
     """Validate configuration without suspending or enabling trace recording."""
     report = {'protocol': PREFLIGHT_PROTOCOL, 'generation': SETUP_GENERATION,
+              'gate_protocol': GATE_PROTOCOL,
               'kernel': os.uname().release, 'utc': datetime.now(timezone.utc).isoformat(),
               'status': 'unavailable'}
     def timeout(*_):
@@ -826,7 +937,8 @@ def read_preflight():
             result.get('generation') != SETUP_GENERATION or
             result.get('kernel') != os.uname().release):
         return None
-    if trial_session() and (result.get('session') != trial_session() or
+    if trial_session() and (result.get('gate_protocol') != GATE_PROTOCOL or
+                            result.get('session') != trial_session() or
                             result.get('boot_id') != value(Path('/proc/sys/kernel/random/boot_id'))):
         return None
     return result
@@ -890,6 +1002,9 @@ def setup():
         import power_study, wake_service
     if not wake_service.supported() or not wake_service.enabled():
         raise TraceError('DM200で「復帰の自動記録」をオンにしてください。')
+    trial = trial_session()
+    if trial and not current_session(wake_service.log_directory()):
+        raise TraceError('電池の自動測定がオフのため、試験の再点検を中止しました。')
     marker = wake_service.log_directory() / 'suspend-detail-generation.json'
     try:
         upgrade = read_json(marker) != SETUP_GENERATION
@@ -900,7 +1015,7 @@ def setup():
                              '--install', str(os.getuid())])
     if result.returncode:
         raise TraceError('準備を完了できませんでした。再度メニューから実行できます。')
-    if upgrade:
+    if upgrade and not trial:
         # Preserve the old ID even when no battery interval was produced yet.
         old = power_study.session_id(wake_service.log_directory())
         if old:
@@ -908,8 +1023,9 @@ def setup():
             if not history.exists():
                 write_json(history, [])
         power_study.set_active(wake_service.log_directory(), False)
-    power_study.set_active(wake_service.log_directory(), True)
-    write_json(marker, SETUP_GENERATION)
+    if not trial:
+        power_study.set_active(wake_service.log_directory(), True)
+        write_json(marker, SETUP_GENERATION)
     if not wake_service.ensure_running():
         raise TraceError('記録プロセスを起動できませんでした。アウトライナーを開き直してください。')
     report_collection_status(wake_service.log_directory())
@@ -1038,7 +1154,7 @@ def collection_status_text(root):
         status = read_json(Path(root) / 'suspend-trace-status.json', 4096)
         state = status.get('state')
         labels = {
-            'trial_check_missing': '休止記録：試験起動の点検結果を確認できないため、集計を開始していません。',
+            'trial_check_missing': '休止記録：新版の点検結果がなく集計を開始していません。「Linux → 試験カーネルの集計を再点検…」で確認できます。',
             'preflight_failed': '休止記録：集計機能の準備に失敗（カーネル切替の点検とは別）。',
             'helper_update_required': '休止記録：更新が必要です。「Linux → 休止中の記録を準備…」を一度実行してください。',
             'not_prepared': '休止記録：未準備。「Linux → 休止中の記録を準備…」を実行してください。',

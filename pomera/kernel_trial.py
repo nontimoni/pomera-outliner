@@ -31,7 +31,7 @@ PARTS = (
     '0b37325e9bb1c0a3a17ab1460e0fd952721ccc737df2bc74f61625e08556f855',
     '39d8dc488afc1db77429faacb5cedf2be2a4d73667492e0ca3d076d18c69fef8',
 )
-SOURCE_SHA = 'b4307dc9d2ed45b42225886d92e13e6298c59fdd2d2cce21817ae0284c9254b4'
+SOURCE_SHA = '3d2a9afde3277a4d39befd6598ba94a8550ca14d34d772d796fe87360e304e90'
 # sudo reads the password on the terminal. The isolated interpreter reads only a
 # pinned local program (no imports from the checkout) and fixed, verified data.
 BOOTSTRAP = """import sys, hashlib

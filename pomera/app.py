@@ -1013,6 +1013,9 @@ class MainWindow(QMainWindow):
             from .kernel_trial_load import NORMAL, RELEASE
             import platform
             in_trial = platform.release() == RELEASE
+            if in_trial:
+                trace_action.setText('試験カーネルの集計を再点検…')
+                trial_action.setEnabled(False)
             boot_action = linux_menu.addAction(
                 '試験カーネルで起動中（次回は通常起動）' if in_trial else '試験カーネルで一度だけ起動…',
                 self.start_kernel_trial)

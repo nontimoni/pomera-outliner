@@ -45,6 +45,7 @@ class TrialTest(unittest.TestCase):
         source = (code/'live_fdt.py').read_bytes() + (code/'kernel_trial_load.py').read_bytes()
         self.assertEqual(l.sha(source), t.SOURCE_SHA)
         self.assertEqual(l.sha((code/'suspend_trace.py').read_bytes()), l.HELPER)
+        self.assertIn('66333ce340b920f407bbfc9664468908a1a969419befb0b4d3b72d5d96043263', l.PREVIOUS)
         self.assertEqual(l.RELEASE, trace.TRIAL_RELEASE)
         self.assertEqual((l.TOOL, l.TOOL_SIZE), (t.setup.TOOL_SHA, t.setup.TOOL_SIZE))
         compile(source, '<test>', 'exec')
@@ -280,9 +281,47 @@ class TrialTest(unittest.TestCase):
         self.p(trace, 'trial_session', return_value=TRIAL)
         self.p(trace, 'DATA', self.base)
         self.p(trace, 'value', return_value=NEW)
-        trace.write_json(trace.preflight_path(), dict(session=TRIAL, protocol=1, generation=4,
-                         kernel=os.uname().release, boot_id=OLD, status='ready'))
+        check = dict(session=TRIAL, protocol=1, generation=4, kernel=os.uname().release,
+                     boot_id=NEW, status='ready')
+        trace.write_json(trace.preflight_path(), check)
+        self.assertIsNone(trace.read_preflight())  # Same boot, old gate configuration.
+        trace.write_json(trace.preflight_path(), dict(check, gate_protocol=2, boot_id=OLD))
         self.assertIsNone(trace.read_preflight())
+        trace.write_json(trace.preflight_path(), dict(check, gate_protocol=2))
+        self.assertEqual(trace.read_preflight()['status'], 'ready')
+
+    def test_trial_recheck_keeps_normal_and_trial_data_and_reports_current_check(self):
+        self.p(trace, 'DATA', self.base)
+        self.p(trace, 'trial_session', return_value=TRIAL)
+        self.p(trace, 'value', return_value=NEW)
+        self.p(t.wake_service, 'supported', return_value=True)
+        self.p(t.wake_service, 'ensure_running', return_value=True)
+        self.p(trace.os, 'geteuid', return_value=1000)
+        self.p(trace.time, 'sleep')
+        self.p(trace.subprocess, 'run', return_value=OK)
+        self.p(trace, 'INSTALLED', Path(trace.__file__))
+        self.p(trace, 'HOOK', Path(trace.sys.executable).resolve())
+        marker = self.logs/'suspend-detail-generation.json'
+        normal = self.base/'preflight.json'
+        trace.write_json(marker, 3)
+        trace.write_json(normal, {'status':'unavailable'})
+        trace.write_json(self.base/'state.json', {'session':TRIAL, 'next':1})
+        trace.write_json(trace.preflight_path(), dict(session=TRIAL,protocol=1,generation=4,
+                         kernel=os.uname().release,boot_id=NEW,status='ready',gate_protocol=2))
+        with patch('sys.stdout',new_callable=io.StringIO):
+            trace.setup()
+            trace.setup()
+        self.assertEqual(trace.read_json(marker),3)
+        self.assertEqual(trace.read_json(normal),{'status':'unavailable'})
+        self.assertEqual(trace.read_json(self.logs/power_study.SESSION),SESSION)
+        self.assertEqual(trace.read_json(self.base/'state.json'),{'session':TRIAL,'next':1})
+        report, = self.logs.glob('incident-*d*waiting_for_resume.jsonl')
+        self.assertTrue(t.sharing.NAME.fullmatch(report.name))
+        marker, status = map(json.loads, report.read_text().splitlines())
+        self.assertEqual(marker['source'],'automatic_suspend_trace_status')
+        self.assertEqual(status['app_version'],t.__version__)
+        self.assertEqual(status['session'],TRIAL)
+        self.assertEqual(status['preflight']['gate_protocol'],2)
 
     def test_relaunch_on_current_boot_does_not_claim_new_boot(self):
         trace.write_json(self.logs/t.PENDING, dict(boot=NEW,trial=TRIAL))

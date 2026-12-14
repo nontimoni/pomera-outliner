@@ -1,0 +1,7 @@
+Linux source, unmodified:
+https://github.com/ichinomoto/linux/tree/949ac8dac477f27f4ce4c8b85981f7296f12f64b
+Source tarball:
+https://codeload.github.com/ichinomoto/linux/tar.gz/949ac8dac477f27f4ce4c8b85981f7296f12f64b
+Configuration changes: config-changes.txt; final generated configuration: kernel.config.
+Build recipe: build.sh. No source code patches were applied.
+License: GPL-2.0-only WITH Linux-syscall-note (see COPYING and source LICENSES).

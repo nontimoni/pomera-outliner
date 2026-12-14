@@ -1010,6 +1010,13 @@ class MainWindow(QMainWindow):
             trace_action.setEnabled(wake_supported)
             trial_action = linux_menu.addAction('カーネル切替の準備と点検…', self.prepare_kernel_trial)
             trial_action.setEnabled(wake_supported)
+            from .kernel_trial_load import NORMAL, RELEASE
+            import platform
+            in_trial = platform.release() == RELEASE
+            boot_action = linux_menu.addAction(
+                '試験カーネルで起動中（次回は通常起動）' if in_trial else '試験カーネルで一度だけ起動…',
+                self.start_kernel_trial)
+            boot_action.setEnabled(wake_supported and platform.release() == NORMAL)
             marker_action = linux_menu.addAction('復帰の症状を記録', self.mark_wake_problem)
             marker_action.setEnabled(wake_supported)
             # When the editor owns the X11 keyboard grab the recorder's passive
@@ -1251,6 +1258,68 @@ class MainWindow(QMainWindow):
         return self._launch_linux_terminal(
             ['--disable-server', '--window', '--execute', sys.executable,
              '-u', '-m', 'pomera.kernel_trial_setup'], str(directory))
+
+    def start_kernel_trial(self):
+        """Keep the saved workspace read-only until the separate terminal exits."""
+        from . import kernel_trial, wake_service, wake_upload, suspend_trace
+        if getattr(self, '_trial_process', None) is not None or not wake_service.supported():
+            return False
+        root = wake_service.log_directory()
+        terminal = shutil.which('xfce4-terminal')
+        try:
+            if not terminal or not wake_service.enabled() or not suspend_trace.current_session(root):
+                raise ValueError()
+            if not (wake_upload.load_config(root) or {}).get('enabled'):
+                raise ValueError()
+        except (OSError, ValueError, wake_upload.SharingError, suspend_trace.TraceError):
+            QMessageBox.warning(self, '試験起動を中止しました',
+                '端末、復帰の自動記録、電池の自動測定、診断ログの自動送信を確認できません。')
+            return False
+        answer = QMessageBox.question(self, '試験用カーネルで一度だけ再起動しますか？',
+            'ほかのアプリの作業も保存してください。\n'
+            '全タブの控えを作り、約21 MBを取得します。\n'
+            '専用モジュールと点検用プログラムを配置して再起動します。\n'
+            '次回は通常起動です。停止時は電源操作が必要な場合があります。',
+            QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+        if answer != QMessageBox.Yes:
+            return False
+        try:
+            if not self._prepare_for_sleep():
+                QMessageBox.warning(self, '試験起動を中止しました', '入力や同期の途中か、保存を確認できませんでした。')
+                return False
+            self.settings.sync()
+            if self.settings.status() != QSettings.NoError:
+                raise OSError()
+            kernel_trial.backup(self._tab_states)
+            trial = kernel_trial.authorize(root)
+        except (OSError, ValueError, wake_upload.SharingError, suspend_trace.TraceError):
+            QMessageBox.warning(self, '試験起動を中止しました', '原稿の保存・退避か起動情報の確認に失敗しました。')
+            return False
+        proc = QProcess(self)
+        self._trial_process = proc
+        proc.setWorkingDirectory(str(Path(__file__).resolve().parent.parent))
+
+        def done(*_):
+            if self._trial_process is proc:
+                kernel_trial.revoke(root, trial)
+                self._trial_process = None
+                self.setEnabled(True)
+                self.sleep_controller.record_activity()
+                self.desktop_controller.set_active(self.isActiveWindow())
+                proc.deleteLater()
+
+        proc.finished.connect(done)
+        self.command_menu.close()
+        self.desktop_controller.release()
+        self.setEnabled(False)
+        proc.start(terminal, ['--disable-server', '--window', '--execute', sys.executable,
+                              '-u', '-m', 'pomera.kernel_trial', trial])
+        if not proc.waitForStarted(3000):
+            done()
+            QMessageBox.warning(self, '試験起動を中止しました', '点検用の画面を開けません。')
+            return False
+        self.lower()
+        return True
 
     def configure_quiet_boot(self, action):
         directory = str(Path(__file__).resolve().parent.parent)

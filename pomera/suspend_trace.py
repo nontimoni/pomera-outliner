@@ -42,6 +42,7 @@ AGGREGATION_PROTOCOL = 1
 DIAGNOSTIC_PROTOCOL = 1
 SETUP_GENERATION = 4
 PREFLIGHT_PROTOCOL = 1
+TRIAL_RELEASE = '6.18.63-pomera-diag1'
 HIST_SIZE = 512
 HIST_EVENTS = {
     'irq/irq_handler_entry': 'irq',
@@ -614,8 +615,26 @@ def finish(pending, after, status, **fields):
     (DATA / 'pending.json').unlink(missing_ok=True)
 
 
+def trial_session():
+    """Only a matching one-shot boot can opt into the separate trial namespace."""
+    if os.uname().release != TRIAL_RELEASE:
+        return None
+    tokens = Path('/proc/cmdline').read_text().split()
+    ids = [x.split('=', 1)[1] for x in tokens if x.startswith('pomera.trial=')]
+    if len(ids) != 1 or not SESSION.fullmatch(ids[0]):
+        raise TraceError('unknown_trial')
+    return ids[0]
+
+
+def preflight_path():
+    trial = trial_session()
+    return DATA / (f'check-{trial}.json' if trial else 'preflight.json')
+
+
 def pre(uid):
     check = read_preflight()
+    if trial_session() and not check:
+        return  # No trial cycles until this boot has passed its own check.
     if check and check.get('status') != 'ready':
         return  # Reported by the desktop; do not consume three sleep attempts.
     home = Path(pwd.getpwuid(uid).pw_dir)
@@ -628,6 +647,7 @@ def pre(uid):
         return
     if not isinstance(session, str) or not SESSION.fullmatch(session):
         raise TraceError('invalid_session')
+    session = trial_session() or session
     try:
         state = read_json(DATA / 'state.json')
     except FileNotFoundError:
@@ -791,20 +811,41 @@ def preflight(uid):
         if errors:
             report['status'] = 'unavailable'
             report.setdefault('reason', 'preflight_cleanup_failed')
-    write_json(DATA / 'preflight.json', report, uid=uid)
+    if trial_session():
+        report.update(session=trial_session(), boot_id=value(Path('/proc/sys/kernel/random/boot_id')))
+    write_json(preflight_path(), report, uid=uid)
     return report
 
 
 def read_preflight():
     try:
-        result = read_json(DATA / 'preflight.json')
+        result = read_json(preflight_path())
     except FileNotFoundError:
         return None
     if (not isinstance(result, dict) or result.get('protocol') != PREFLIGHT_PROTOCOL or
             result.get('generation') != SETUP_GENERATION or
             result.get('kernel') != os.uname().release):
         return None
+    if trial_session() and (result.get('session') != trial_session() or
+                            result.get('boot_id') != value(Path('/proc/sys/kernel/random/boot_id'))):
+        return None
     return result
+
+
+def check_trial_boot():
+    """Called only by the trial systemd job. Keep the normal kernel's check intact."""
+    if (os.geteuid() != 0 or not trial_session() or
+            MODEL.read_bytes().rstrip(b'\0') != b'King Jim Pomera DM200'):
+        raise TraceError('not_trial_boot')
+    with (DATA / 'lock').open('a') as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if (DATA / 'pending.json').exists():
+            raise TraceError('measurement_in_progress')
+        uid = read_json(DATA / 'config.json')['uid']
+        if type(uid) is not int or uid <= 0:
+            raise TraceError('invalid_install_user')
+        if not read_preflight():
+            preflight(uid)
 
 
 def install(uid):
@@ -923,7 +964,7 @@ def current_session(root):
         return None
     if not isinstance(session, str) or not SESSION.fullmatch(session):
         raise TraceError('invalid_session')
-    return session
+    return trial_session() or session
 
 
 def result_paths(root):
@@ -932,10 +973,11 @@ def result_paths(root):
     # The active ID covers a first attempt before any battery report exists;
     # local study histories also recover results from previous sessions.
     sessions = set()
-    for path in Path(root).glob('power-study-*.json'):
-        session = path.name[len('power-study-'):-len('.json')]
-        if SESSION.fullmatch(session):
-            sessions.add(session)
+    for prefix in ('power-study-', 'trial-history-'):
+        for path in Path(root).glob(prefix + '*.json'):
+            session = path.name[len(prefix):-len('.json')]
+            if SESSION.fullmatch(session):
+                sessions.add(session)
     session = current_session(root)
     if session:
         sessions.add(session)
@@ -967,7 +1009,8 @@ def report_collection_status(root, failures=0):
                        sharing.is_preserved(root / f'incident-{session}t{i}.jsonl')
                        for i in range(LIMIT))
     check = read_preflight()
-    state = ('preflight_failed' if check and check.get('status') != 'ready' else
+    state = ('trial_check_missing' if trial_session() and session and not check else
+             'preflight_failed' if check and check.get('status') != 'ready' else
              'import_failed' if failures else
              'helper_update_required' if prepared and not detail_ready else 'results_imported' if imported else
              'not_prepared' if not prepared else 'inactive' if not session else 'waiting_for_resume')
@@ -995,6 +1038,7 @@ def collection_status_text(root):
         status = read_json(Path(root) / 'suspend-trace-status.json', 4096)
         state = status.get('state')
         labels = {
+            'trial_check_missing': '休止記録：試験起動の点検結果を確認できないため、集計を開始していません。',
             'preflight_failed': '休止記録：集計機能の準備に失敗（カーネル切替の点検とは別）。',
             'helper_update_required': '休止記録：更新が必要です。「Linux → 休止中の記録を準備…」を一度実行してください。',
             'not_prepared': '休止記録：未準備。「Linux → 休止中の記録を準備…」を実行してください。',
@@ -1016,12 +1060,15 @@ def main():
     group.add_argument('--setup', action='store_true')
     group.add_argument('--install', type=int)
     group.add_argument('--hook', nargs=2)
+    group.add_argument('--check-trial-boot', action='store_true')
     args = parser.parse_args()
     try:
         if args.setup:
             setup()
         elif args.install is not None:
             install(args.install)
+        elif args.check_trial_boot:
+            check_trial_boot()
         else:
             if os.geteuid() != 0:
                 raise TraceError('root_required')

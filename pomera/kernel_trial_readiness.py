@@ -179,7 +179,7 @@ def collect(root):
 
 
 def main():
-    from . import wake_service
+    from . import kernel_trial, wake_service
     if not wake_service.supported() or not wake_service.enabled():
         return
     def timeout(*_):
@@ -187,6 +187,10 @@ def main():
     signal.signal(signal.SIGALRM, timeout)
     signal.alarm(10)
     try:
+        try:
+            kernel_trial.observe_boot(wake_service.log_directory())
+        except (OSError, ValueError, KeyError, TypeError, trace.TraceError, sharing.SharingError):
+            pass
         collect(wake_service.log_directory())
     except (OSError, ValueError, trace.TraceError, sharing.SharingError):
         pass

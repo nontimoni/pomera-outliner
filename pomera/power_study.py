@@ -29,7 +29,14 @@ def session_id(root):
     except sharing.SharingError as exc:
         raise ValueError("電池測定の開始設定を読み取れません。") from exc
     if isinstance(session, str) and re.fullmatch(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{12}", session):
-        return session
+        if __package__:
+            from . import suspend_trace
+        else:
+            import suspend_trace
+        try:
+            return suspend_trace.trial_session() or session
+        except suspend_trace.TraceError as exc:
+            raise ValueError("invalid trial ID") from exc
     raise ValueError("invalid power study ID")
 
 

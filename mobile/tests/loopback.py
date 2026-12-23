@@ -1,8 +1,13 @@
 """Exercise the mobile JavaScript sync engine over two real Syncthing profiles.
 
-Run with Python 3, Node.js and Syncthing 1.29.5 or 2.2.0 on PATH (or set
+Run with Python 3, Node.js and Syncthing 1.19.2, 1.29.5 or 2.2.0 on PATH (or set
 POMERA_TEST_SYNCTHING to its executable path):
-    python3 tests/loopback.py /path/to/pomera-outliner-0.7.87
+    python3 tests/loopback.py /path/to/pomera-outliner-0.7.88
+
+The right node simulates adding the desktop's scanned ID. The desktop must
+approve its request before sharing. For a daemon without the pending-devices
+API, set POMERA_TEST_MANUAL_PAIR=1 to exercise manual pairing instead.
+Desktop 0.7.87 uses manual pairing automatically.
 
 All documents, state, keys and exchange folders are temporary. The two
 processes communicate by direct TCP on 127.0.0.1. This does not exercise
@@ -25,7 +30,7 @@ from compat import sample  # also selects the desktop tree passed on the command
 from pomera import __version__
 from pomera.storage import AtomicStore
 from pomera.sync import SyncEngine
-from pomera.sync_transport import FOLDER_ID, SyncthingManager
+from pomera.sync_transport import FOLDER_ID, SyncthingManager, TransportError
 
 
 class Loopback(SyncthingManager):
@@ -64,6 +69,7 @@ class Loopback(SyncthingManager):
         listen, = options.findall("listenAddress")
         self.endpoint = listen.text = "tcp://127.0.0.1:" + listen.text.rsplit(":", 1)[1]
         for device in tree.findall("device"):
+            device.set("name", "loopback-" + self.profile_dir.parent.name)
             for entry in device.findall("allowedNetwork"):
                 device.remove(entry)
             self._set(device, "allowedNetwork", "127.0.0.1/32")
@@ -95,12 +101,14 @@ class Loopback(SyncthingManager):
         peer, = (d for d in config["devices"] if d["deviceID"] != self.own_device_id)
         assert peer["addresses"] == [self.peer_endpoint]
         assert peer["allowedNetworks"] == ["127.0.0.1/32"]
+        assert not peer["introducer"] and not peer["autoAcceptFolders"]
+        assert {d["deviceID"] for d in folder["devices"]} == {self.own_device_id, peer["deviceID"]}
 
     def delivered(self, other):
         status = self.status()
         if not self.version.startswith("v1.19.2-"):
             return status["synced"]
-        # Debian 1.19.2 lacks the remoteState field checked by desktop 0.7.87.
+        # Debian 1.19.2 lacks the remoteState field checked by the desktop.
         # This exception is for the transport test only. Both folders must
         # already have a byte-for-byte copy of the full revision history.
         if status["error"] or other.own_device_id not in status["connected_peers"]:
@@ -118,6 +126,44 @@ def wait_for(test, message):
             return
         time.sleep(0.25)
     raise TimeoutError(message)
+
+
+def pair_devices(left, right):
+    if __version__ == "0.7.87" or os.environ.get("POMERA_TEST_MANUAL_PAIR") == "1":
+        left.pair_local(right)
+        right.pair_local(left)
+        print("Manual pairing used, pending request checks skipped", flush=True)
+        return
+
+    left.peer_endpoint = right.endpoint
+    initial = left.status()
+    assert not initial["pending_error"], initial["pending_error"]
+    assert not initial["pending_devices"]
+    try:
+        left.accept_pending(right.own_device_id)
+    except TransportError:
+        pass
+    else:
+        raise AssertionError("An ID alone must not count as a pending request")
+
+    right.pair_local(left)
+    wait_for(lambda: left.status()["pending_devices"], "Waiting for a device request")
+    status = left.status()
+    request, = status["pending_devices"]
+    assert request["device_id"] == right.own_device_id and request["name"] == "loopback-right"
+    assert request["address"].startswith("127.0.0.1:")
+    assert not status["paired_peers"] and not status["connected_peers"] and not status["synced"]
+    config = left._api("GET", "/rest/config")
+    folder, = config["folders"]
+    assert folder["id"] == FOLDER_ID
+    for devices in (config["devices"], folder["devices"]):
+        assert [d["deviceID"] for d in devices] == [left.own_device_id]
+
+    approved = left.accept_pending(request["device_id"])
+    assert not approved["pending_error"] and not approved["pending_devices"]
+    peer, = approved["paired_peers"]
+    assert peer["device_id"] == right.own_device_id and peer["name"] == request["name"]
+    print("Pending device ID, no sharing before approval and explicit pairing passed", flush=True)
 
 
 def exchange(left, right, count):
@@ -217,7 +263,7 @@ def run(base, left, right):
 def main(base):
     if not __debug__:
         raise RuntimeError("Run without -O so assertions are enabled")
-    assert __version__ == "0.7.87", __version__
+    assert tuple(map(int, __version__.split("."))) >= (0, 7, 87), __version__
     executable = os.environ.get("POMERA_TEST_SYNCTHING") or shutil.which("syncthing")
     if not executable:
         raise SystemExit("Set POMERA_TEST_SYNCTHING to a Syncthing executable")
@@ -226,8 +272,7 @@ def main(base):
     try:
         left.start()
         right.start()
-        left.pair_local(right)
-        right.pair_local(left)
+        pair_devices(left, right)
         left.check_config()
         right.check_config()
         print("Pomera", __version__, "Syncthing", left.version, "on loopback", flush=True)

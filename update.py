@@ -46,7 +46,7 @@ REQUIRED_FILES = {
     "pomera/canvas_model.py", "pomera/canvas_storage.py", "pomera/canvas_view.py",
     "pomera/sync.py", "pomera/sync_transport.py", "pomera/sync_ui.py",
     "pomera/phone_ui.py", "pomera/phone_connect.py", "pomera/phone_crypto.py",
-    "pomera/_qrcodegen.py",
+    "pomera/_qrcodegen.py", "pomera/qr_widget.py", "pomera/sync_pairing.py",
 }
 ROOT_FILES = {"launch.sh", "launch.command", "update.py", "update.sh",
               "requirements.txt", "README.md", "VALIDATION.md", "PERFORMANCE.md"}

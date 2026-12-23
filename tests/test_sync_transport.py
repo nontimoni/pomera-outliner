@@ -175,12 +175,19 @@ class ManagerTests(unittest.TestCase):
             api.assert_not_called()
 
     def transport_status(self, *, paired=True, connected=True, state="idle", remote="valid",
-                         needs=0, completion=100, errors=0):
+                         needs=0, completion=100, errors=0, requests=None):
         self.manager._active = True
         self.manager._device_id = OWN_ID
         self.manager._paired = [{"device_id": PEER_ID, "name": "DM200"}] if paired else []
 
         def api(method, path, *args, **kwargs):
+            self.assertEqual(method, "GET")
+            if path == "/rest/cluster/pending/devices":
+                self.assertGreater(kwargs["timeout"], 0)
+                self.assertLessEqual(kwargs["timeout"], 1)
+                if isinstance(requests, TransportError):
+                    raise requests
+                return requests if requests is not None else {}
             if path == "/rest/system/status":
                 return {"myID": OWN_ID}
             if path == "/rest/system/connections":
@@ -193,6 +200,91 @@ class ManagerTests(unittest.TestCase):
 
         with patch.object(self.manager, "_api", side_effect=api):
             return self.manager.status()
+
+    def test_pending_devices_are_sanitized_and_exclude_known_and_duplicate_ids(self):
+        new_id = example_id("D")
+        nameless_id = example_id("E")
+        requests = {
+            OWN_ID: {}, PEER_ID: {}, "bad": {}, example_id("F"): None,
+            new_id.lower().replace("-", ""): {"name": "  私の\n端末\u202e<>&", "address": "192.168.1.2:22000\r\n"},
+            new_id: {"name": "duplicate"},
+            nameless_id: {"name": None, "address": ["bad"]},
+        }
+        current = self.transport_status(requests=requests)
+        self.assertEqual(current["pending_devices"], [
+            {"device_id": new_id, "name": "私の 端末", "address": "192.168.1.2:22000"},
+            {"device_id": nameless_id, "name": "相手の端末", "address": ""},
+        ])
+        self.assertEqual(current["pending_error"], "")
+        self.assertTrue(current["synced"])
+        self.assertFalse(current["pending"])
+
+    def test_unavailable_pending_endpoint_does_not_change_sync_status(self):
+        for response in (TransportError("HTTP 404"), ["unexpected format"]):
+            with self.subTest(response=response):
+                current = self.transport_status(requests=response)
+                self.assertEqual(current["pending_devices"], [])
+                self.assertIn("手入力", current["pending_error"])
+                self.assertEqual(current["error"], "")
+                self.assertTrue(current["synced"])
+                self.assertFalse(current["pending"])
+        self.assertEqual(self.transport_status()["pending_error"], "")
+
+    def test_accept_pending_never_starts_sync_or_writes_on_invalid_or_stale_request(self):
+        self.manager._device_id = OWN_ID
+        with patch.object(self.manager, "_api") as api, patch.object(self.manager, "start") as start:
+            with self.assertRaises(TransportError):
+                self.manager.accept_pending(PEER_ID)
+            start.assert_not_called()
+            self.manager._active = True
+            with self.assertRaises(TransportError):
+                self.manager.accept_pending("invalid")
+            api.assert_not_called()
+        with patch.object(self.manager, "_api", return_value={"myID": PEER_ID}) as api:
+            with self.assertRaisesRegex(TransportError, "一致しません"):
+                self.manager.accept_pending(PEER_ID)
+            api.assert_called_once_with("GET", "/rest/system/status")
+        self.transport_status(paired=False, requests={PEER_ID: {}})
+        for live in ({example_id("D"): {}}, TransportError("HTTP 404")):
+            with patch.object(self.manager, "_api", side_effect=[{"myID": OWN_ID}, live]) as api, \
+                    patch.object(self.manager, "pair") as pair:
+                with self.assertRaisesRegex(TransportError, "接続申請"):
+                    self.manager.accept_pending(PEER_ID)
+                self.assertEqual(api.call_args.args[:2], ("GET", "/rest/cluster/pending/devices"))
+                pair.assert_not_called()
+
+    def test_accept_pending_shares_only_selected_device_and_rejects_repeat(self):
+        self.manager._active = True
+        self.manager._device_id = OWN_ID
+        other_id = example_id("D")
+        writes = []
+
+        def api(method, path, payload=None, **kwargs):
+            if method == "PUT":
+                self.assertEqual(path, "/rest/config")
+                writes.append(payload)
+                return {}
+            self.assertEqual(method, "GET")
+            if path == "/rest/system/status":
+                return {"myID": OWN_ID}
+            if path == "/rest/cluster/pending/devices":
+                return {other_id: {}, PEER_ID: {"name": "Android\n本機\u202e", "address": "192.168.1.2:22000"}}
+            if path == "/rest/config":
+                return {"devices": [{"deviceID": OWN_ID}], "folders": [{"id": FOLDER_ID}]}
+            return {}
+
+        with patch.object(self.manager, "_api", side_effect=api):
+            self.assertEqual(len(self.manager.status()["pending_devices"]), 2)
+            self.assertEqual(writes, [])
+            current = self.manager.accept_pending(PEER_ID.lower())
+            self.assertEqual(current["paired_peers"], [{"device_id": PEER_ID, "name": "Android 本機"}])
+            self.assertEqual([p["device_id"] for p in current["pending_devices"]], [other_id])
+            with self.assertRaises(TransportError):
+                self.manager.accept_pending(PEER_ID)
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(writes[0]["folders"][0]["devices"], [{"deviceID": PEER_ID}])
+        self.assertEqual(writes[0]["devices"][-1]["addresses"], ["dynamic"])
+        self.assertFalse(writes[0]["devices"][-1]["autoAcceptFolders"])
 
     def test_status_needs_connected_shared_fully_synced_peers(self):
         for kwargs in ({"paired": False}, {"connected": False}, {"state": "scanning"},

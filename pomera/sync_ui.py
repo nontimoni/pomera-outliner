@@ -286,7 +286,7 @@ class SyncController(QObject):
         if not self.network.get("running"):
             return "原稿はこの端末に保存済みです。Wi-Fi同期は停止しています"
         if not self.network.get("paired_peers"):
-            return "この端末の準備ができました。両方の端末で相手のIDを登録してください"
+            return "準備ができました。「スマホ接続」を開くか、相手のIDを入力してください"
         if not self.network.get("connected_peers"):
             return "相手の端末への接続を待っています。この間も編集できます"
         if self.network.get("synced"):
@@ -304,6 +304,24 @@ class SyncController(QObject):
             return self.transport.status()
         self._start_network(operation, sync_after=True)
         self._announce("相手の端末を登録しています…")
+        return True
+
+    def accept_pending(self, device_id):
+        """Approve one confirmed ID. A disappeared request must never fall back to manual pairing."""
+        if (not self.enabled or self._closed or self.transport is None or self._network_task is not None
+                or not self.network.get("running")
+                or not any(p["device_id"] == device_id for p in self.network.get("pending_devices", []))):
+            return False
+
+        def operation():
+            try:
+                return self.transport.accept_pending(device_id)
+            except (OSError, ValueError, RuntimeError) as error:
+                # A stale request should not shut down an otherwise healthy sync session.
+                return {**self.transport.status(), "approval_error": str(error)}
+
+        self._start_network(operation, sync_after=True)
+        self._announce("スマホを登録しています…")
         return True
 
     def resolve(self, document_id, revision_id):
@@ -372,21 +390,23 @@ class SyncDialog(QDialog):
         self.controller = controller
         self.setObjectName("syncDialog")
         self._theme = None
-        self.setWindowTitle("Macとポメラの同期")
-        self.resize(700, 520)
+        self.setWindowTitle("端末間の同期")
+        self.resize(760, 520)
         self.setMinimumSize(420, 360)
         layout = QVBoxLayout(self)
-        intro = QLabel("両方でこのアプリと同期を起動し、同じWi-Fiにつなぎます。\n初回だけ、お互いの端末IDを登録してください。")
-        intro.setWordWrap(True)
-        layout.addWidget(intro)
+        layout.setSpacing(6)
         self.status = QLabel()
+        self.status.setTextFormat(Qt.PlainText)
         self.status.setWordWrap(True)
         self.status.setTextInteractionFlags(Qt.TextSelectableByKeyboard | Qt.TextSelectableByMouse)
         layout.addWidget(self.status)
         controls = QHBoxLayout()
-        self.enable_button = QPushButton("同期を開始／再接続(&E)")
+        self.enable_button = QPushButton("同期を開始(&E)")
         self.enable_button.clicked.connect(self.start)
         controls.addWidget(self.enable_button)
+        self.phone_button = QPushButton("スマホ接続(&Q)…")
+        self.phone_button.clicked.connect(self.show_pairing)
+        controls.addWidget(self.phone_button)
         self.stop_button = QPushButton("同期を停止(&T)")
         self.stop_button.clicked.connect(controller.stop)
         controls.addWidget(self.stop_button)
@@ -465,11 +485,22 @@ class SyncDialog(QDialog):
         close.clicked.connect(self.hide)
         bottom.addWidget(close)
         layout.addLayout(bottom)
-        keys = QLabel("Tab / Shift+Tab：移動　 Enter：決定　 Esc：閉じる\n"
-                      "Alt+E：接続　 Alt+I：相手のIDへ移動　 Alt+P：登録")
+        keys = QLabel("Tab で移動　Enter で決定　Alt+Q でスマホ接続　Esc で閉じる")
         keys.setWordWrap(True)
         layout.addWidget(keys)
         controller.changed.connect(self.refresh)
+
+    def show_pairing(self):
+        if not self.controller.enabled or not self.controller.network.get("running"):
+            return
+        try:
+            from .sync_pairing import SyncPairingDialog
+            dialog = SyncPairingDialog(self, self.controller)
+        except (ImportError, ValueError, RuntimeError):
+            self.controller._announce("QRコードを表示できません。相手のIDを入力して登録できます")
+            return
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        dialog.open()
 
     def start(self):
         name = self.name.text().strip()[:80]
@@ -515,7 +546,11 @@ class SyncDialog(QDialog):
             self.local_id.setText(device_id)
             self.local_id.setCursorPosition(0)
             self.local_id.setToolTip(device_id)
+        self.enable_button.setText("再接続(&E)" if controller.network.get("running") else "同期を開始(&E)")
         self.enable_button.setEnabled(controller._network_task is None)
+        self.phone_button.setEnabled(bool(controller.enabled and controller.network.get("running") and device_id))
+        pending = len(controller.network.get("pending_devices", []))
+        self.phone_button.setText(f"スマホ接続(&Q) {pending}件…" if pending else "スマホ接続(&Q)…")
         self.stop_button.setEnabled(controller.enabled)
         chosen = self.documents.currentItem()
         chosen = chosen.data(Qt.UserRole) if chosen else None
@@ -574,12 +609,12 @@ class SyncDialog(QDialog):
 
     def help(self):
         QMessageBox.information(self, "同期の準備と使い方",
-            "Mac：Syncthingをインストールします（Homebrewなら brew install syncthing）。\n"
-            "ポメラLinux：sudo apt install syncthing を実行します。\n\n"
-            "両方のアプリで『同期を開始』を押し、お互いのIDを登録します。\n"
-            "同じWi-Fiにつないでいる間、原稿が自動で同期されます。\n"
-            "届いた原稿は、この画面の『原稿』から開けます。\n\n"
-            "Wi-Fiがない間も編集できます。次回の接続で同期します。\n"
-            "同時編集は『同時編集』で比較し、両方の版を保持できます。\n"
-            "原稿の削除は相手へ自動反映しません。\n"
-            "アプリを閉じると通信を停止します。相手への転送状況は同期画面で確認してください。")
+            "同じWi-Fiに接続し、Syncthing を用意します。\n"
+            "Mac　brew install syncthing\n"
+            "ポメラ Linux　sudo apt install syncthing\n"
+            "Android　Syncthing-Fork など\n\n"
+            "「同期を開始」→「スマホ接続」でQRを表示します。\n"
+            "手入力の場合は両方で相手のIDを登録します。\n\n"
+            "受信した原稿は「原稿」から開けます。\n"
+            "「同時編集」では両方の版を保持できます。\n"
+            "削除は相手に反映しません。閉じると通信が止まります。")

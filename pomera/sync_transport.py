@@ -1,7 +1,7 @@
 """App-owned, LAN-only Syncthing process and authenticated localhost API.
 
 Nothing is created or started until ``start`` is called. The caller should run
-start/pair/status in its worker thread; every subprocess and HTTP wait is bounded.
+start/pair/accept_pending/status in its worker thread; every subprocess and HTTP wait is bounded.
 The ordinary exchange directory contains immutable application sync bundles.
 Syncthing, rather than this module, authenticates peers and encrypts file traffic.
 """
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import fcntl
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -30,6 +31,7 @@ LAN_NETWORKS = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
                 "169.254.0.0/16", "127.0.0.0/8", "fc00::/7", "fe80::/10", "::1/128"]
 _ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
 _OWNER_FILE = ".pomera-owned"
+_PENDING_ERROR = "接続申請を取得できません。相手の端末IDを手入力して追加することもできます。"
 
 
 class TransportError(RuntimeError):
@@ -50,6 +52,15 @@ def normalize_device_id(value: str) -> str:
         if block[13] != _ALPHABET[(-total) % 32]:
             raise TransportError("端末IDが正しくありません。相手の端末からもう一度コピーしてください。")
     return "-".join(compact[i:i + 7] for i in range(0, 56, 7))
+
+
+def _pending_text(value):
+    # Peer-supplied labels must stay on one line and cannot contain Qt rich text
+    # or direction overrides that could obscure the ID in the approval prompt.
+    if not isinstance(value, str):
+        return ""
+    text = "".join(c if c.isprintable() and c not in "<>&" else " " for c in value[:128])
+    return " ".join(text.split())
 
 
 class _NoRedirect(request.HTTPRedirectHandler):
@@ -251,7 +262,7 @@ class SyncthingManager:
                 if len(raw) > 4 * 1024 * 1024:
                     raise ValueError("response too large")
                 return json.loads(raw) if raw else {}
-        except (error.URLError, OSError, ValueError) as exc:
+        except (error.URLError, HTTPException, OSError, ValueError) as exc:
             code = f" (HTTP {exc.code})" if isinstance(exc, error.HTTPError) else ""
             if isinstance(exc, error.HTTPError):
                 exc.close()
@@ -380,6 +391,43 @@ class SyncthingManager:
                             for d in config["devices"] if d.get("deviceID") != self._device_id]
             return self.status()
 
+    def _pending_devices(self):
+        try:
+            pending = self._api("GET", "/rest/cluster/pending/devices", timeout=0.5)
+        except TransportError as exc:
+            raise TransportError(_PENDING_ERROR) from exc
+        if not isinstance(pending, dict):
+            raise TransportError(_PENDING_ERROR)
+        known = {peer["device_id"] for peer in self._paired}
+        known.add(self._device_id)
+        result = []
+        for raw_id, peer in pending.items():
+            if not isinstance(peer, dict):
+                continue
+            try:
+                device_id = normalize_device_id(raw_id)
+            except TransportError:
+                continue
+            if device_id in known:
+                continue
+            known.add(device_id)
+            result.append({"device_id": device_id, "name": _pending_text(peer.get("name")) or "相手の端末",
+                           "address": _pending_text(peer.get("address"))})
+        return result
+
+    def accept_pending(self, device_id):
+        """Only approve a device still listed by our running Syncthing instance."""
+        device_id = normalize_device_id(device_id)
+        with self._lock:
+            if not self._active:
+                raise TransportError("Wi-Fi同期が停止しています。同期を有効にしてから接続申請を確認してください。")
+            if self._api("GET", "/rest/system/status").get("myID") != self._device_id:
+                raise TransportError("同期APIの端末IDが一致しません。")
+            for peer in self._pending_devices():
+                if peer["device_id"] == device_id:
+                    return self.pair(device_id, peer["name"])
+            raise TransportError("この端末からの接続申請は見つかりません。申請一覧を更新してください。")
+
     def request_scan(self):
         with self._lock:
             if self._active:
@@ -389,6 +437,7 @@ class SyncthingManager:
         with self._lock:
             status = {"running": False, "device_id": self.own_device_id,
                       "connected_peers": [], "paired_peers": list(self._paired),
+                      "pending_devices": [], "pending_error": "",
                       "pending": None, "synced": False, "error": self._error,
                       "gui_address": self._gui_address}
             if not self._active:
@@ -425,4 +474,10 @@ class SyncthingManager:
                 status["synced"] = False
                 if self._paired:
                     status["pending"] = True
+            if status["running"]:
+                # An unavailable pairing endpoint must not invalidate sync progress.
+                try:
+                    status["pending_devices"] = self._pending_devices()
+                except TransportError as exc:
+                    status["pending_error"] = str(exc)
             return status

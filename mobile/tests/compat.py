@@ -62,7 +62,7 @@ def sample(kind, direction):
 
 
 def main(directory):
-    assert __version__ == "0.7.87", __version__
+    assert tuple(map(int, __version__.split("."))) >= (0, 7, 87), __version__
     cases = [(k, d) for k in ("plain", "outline") for d in ("horizontal", "vertical")]
     originals = [sample(*case) for case in cases]
     payload = []

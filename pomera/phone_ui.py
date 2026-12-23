@@ -1,39 +1,12 @@
 """Keyboard-accessible QR pairing; no browser and no network work on the GUI."""
 from pathlib import Path
 from PyQt5.QtCore import Qt, QTimer
-from PyQt5.QtGui import QColor, QPainter
 from PyQt5.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QHBoxLayout,
-                            QLabel, QPushButton, QVBoxLayout, QWidget)
+                            QLabel, QPushButton, QVBoxLayout)
 from .phone_connect import PhoneSession
-from ._qrcodegen import QrCode
+from .qr_widget import QrWidget
 from . import wake_upload as sharing
 from .wake_service import ensure_running
-
-
-class QrWidget(QWidget):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.code = None
-        self.setMinimumSize(300, 300)
-        self.setAccessibleName('スマホで読み取る接続用QRコード')
-
-    def set_url(self, url):
-        self.code = QrCode.encode_text(url, QrCode.Ecc.MEDIUM) if url else None
-        self.update()
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor('white'))
-        if self.code is None:
-            return
-        count = self.code.get_size()
-        scale = max(1, min(self.width(), self.height()) // (count + 8))
-        x = (self.width() - count * scale) // 2
-        y = (self.height() - count * scale) // 2
-        for row in range(count):
-            for col in range(count):
-                if self.code.get_module(col, row):
-                    painter.fillRect(x + col * scale, y + row * scale, scale, scale, QColor('black'))
 
 
 class PhoneDialog(QDialog):
@@ -91,7 +64,7 @@ class PhoneDialog(QDialog):
         self.stop()
         self.connected = False
         self.shown_url = None
-        self.qr.set_url(None)
+        self.qr.set_text(None)
         self.address.clear()
         self.address_choice.hide()
         self.status.setText('接続用QRコードを準備しています…')
@@ -104,7 +77,7 @@ class PhoneDialog(QDialog):
         if self.session is not None:
             self.session.close()
             self.session = None
-        self.qr.set_url(None)
+        self.qr.set_text(None)
 
     def poll(self):
         session = self.session
@@ -136,7 +109,7 @@ class PhoneDialog(QDialog):
             return
         if session.url and session.url != self.shown_url:
             self.shown_url = session.url
-            self.qr.set_url(session.url)
+            self.qr.set_text(session.url)
             self.address.setText('ポメラのIP：' + session.address)
             if len(session.addresses) > 1:
                 self.address_choice.clear()

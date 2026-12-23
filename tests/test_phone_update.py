@@ -83,7 +83,7 @@ print('Installed QR dialog opened and closed; editor process survived')
             self.assertEqual(manuscript.read_bytes(),b'original manuscript')
 
     def test_incomplete_qr_release_is_rejected_before_any_replacement(self):
-        for name in ('pomera/_qrcodegen.py','pomera/phone_ui.py',
+        for name in ('pomera/_qrcodegen.py','pomera/qr_widget.py','pomera/sync_pairing.py','pomera/phone_ui.py',
                      'pomera/phone_connect.py','pomera/phone_crypto.py'):
             files=application_files();files.pop(name)
             with self.subTest(name=name),self.assertRaises(update.UpdateError):

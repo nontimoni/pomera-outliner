@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+<meta name="theme-color" content="#f9f7f0">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'">
+<title>ポメラ原稿</title>
+<style>/*CSS*/</style>
+</head>
+<body>
+<div id="app">
+<main id="home">
+  <div class="homeInner">
+    <header class="hero">
+      <!--LANDSCAPE-->
+      <h1>ポメラ原稿<span class="seal" aria-hidden="true">文</span></h1>
+      <button id="settings" class="icon" data-i="tune" aria-label="設定"></button>
+    </header>
+    <section class="shelf" id="start">
+      <div class="sectionHeading"><h2>新しく書く</h2>
+        <button id="openFile" class="inline" data-i="folder">ファイルを開く</button></div>
+      <div class="books">
+        <button class="book green" id="createV"><span data-i="vertical"></span>縦書き</button>
+        <button class="book red" id="createH"><span data-i="horizontal"></span>横書き</button>
+        <button class="book blue" id="createO"><span data-i="tree"></span>アウトライン</button>
+      </div>
+    </section>
+    <section class="shelf saved">
+      <div class="sectionHeading"><button class="icon" id="trashBack" aria-label="一覧へ" data-i="back" hidden></button><h2 style="flex:1"><span id="listTitle">原稿一覧</span> <span id="total"></span></h2>
+        <button id="syncButton" class="inline" aria-label="端末間の自動同期" data-i="sync"><span id="syncLabel">同期</span></button>
+        <button id="filterButton" class="icon" data-i="search" aria-label="原稿を検索"></button>
+      </div>
+      <div id="filterBox" hidden><input type="search" id="filter" placeholder="原稿名で検索" aria-label="原稿名で検索"></div>
+      <div id="documents"><p class="muted">読み込み中…</p></div>
+      <div class="empty" id="empty" hidden><span data-i="papers"></span><p>書いた原稿はここに並びます</p><small>この端末に自動保存されます</small></div>
+    </section>
+  </div>
+</main>
+<main id="editor" hidden>
+  <header class="toolbar top">
+    <button id="homeButton" class="icon" data-i="back" aria-label="原稿一覧に戻る"></button>
+    <button id="name" aria-label="原稿名を変更"><span id="title"></span><span data-i="pencil"></span></button>
+    <button id="findButton" class="icon" data-i="search" aria-label="本文を検索"></button>
+    <button id="more" class="icon" data-i="more" aria-label="原稿メニュー"></button>
+  </header>
+  <div id="outlineNav" class="toolbar" hidden>
+    <button id="tree" class="inline" data-i="tree"><span id="crumb">項目</span></button>
+    <button class="icon" id="prevNode" data-i="up" aria-label="前の項目"></button>
+    <button class="icon" id="nextNode" data-i="down" aria-label="次の項目"></button>
+    <button class="icon" id="nodeMenu" data-i="plus" aria-label="項目の追加と編集"></button>
+  </div>
+  <div id="searchBar" class="toolbar" hidden>
+    <input type="search" id="query" placeholder="本文を検索" aria-label="検索語">
+    <small id="hits"></small>
+    <button class="icon" data-i="up" id="previousHit" aria-label="前の一致"></button>
+    <button class="icon" data-i="down" id="nextHit" aria-label="次の一致"></button>
+    <button class="icon" id="closeFind" data-i="close" aria-label="検索を閉じる"></button>
+  </div>
+  <div id="warning" role="alert" hidden></div>
+  <div id="page">
+    <textarea id="bodyText" lang="ja" aria-label="本文" autocapitalize="off" autocomplete="off" spellcheck="false" placeholder="ここから書き始める"></textarea>
+  </div>
+  <div class="info">
+    <span id="saveState" role="status"></span>
+    <button id="syncNotice" hidden></button>
+    <span id="chars"></span>
+  </div>
+  <div id="keys" role="group" aria-label="執筆用キー" hidden></div>
+  <footer class="toolbar bottom">
+    <button class="inline" id="direction"></button>
+    <span class="split"></span>
+    <button class="icon" id="undo" data-i="undo" aria-label="取り消す"></button>
+    <button class="icon" id="redo" data-i="redo" aria-label="やり直す"></button>
+    <button class="icon type" id="type" aria-label="文字と表示">あ</button>
+    <button class="icon" id="focus" data-i="focus" aria-label="集中モード"></button>
+    <button class="icon" id="saveButton" data-i="save" aria-label="ファイルに書き出す"></button>
+  </footer>
+  <button class="icon" id="unfocus" data-i="shrink" aria-label="集中モードを終了" hidden></button>
+</main>
+<div id="modal" hidden><div id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
+  <div class="sheetHead"><h2 id="sheetTitle"></h2><button id="close" class="icon" data-i="close" aria-label="閉じる"></button></div>
+  <div id="sheetBody"></div>
+</div></div>
+<div id="toast" role="status" hidden></div>
+<input type="file" id="pick" hidden accept=".txt,.json,application/json,text/plain">
+</div>
+<template id="license"><!--OFL--></template>
+<script>/*JS*/</script>
+</body>
+</html>

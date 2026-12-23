@@ -69,6 +69,10 @@ class WrappedEditor(ThemedPlainTextEdit):
     def text(self):
         return self.toPlainText()
 
+    def setDocument(self, document):
+        super().setDocument(document)
+        self._last_text = self.text()
+
     def setText(self, text):
         self._setting = True
         try:

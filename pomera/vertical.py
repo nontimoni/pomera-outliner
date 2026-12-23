@@ -475,6 +475,19 @@ class VerticalEditor(QWidget):
     def document(self):
         return self._engine.document()
 
+    def setDocument(self, document):
+        """Use an existing plain-text document, including its undo history."""
+        self._cache = None
+        self.reset_column_goal()
+        self._engine.setDocument(document)
+        self._last_text = self.text()
+
+    def undo(self):
+        self._engine.undo()
+
+    def redo(self):
+        self._engine.redo()
+
     def setUndoRedoEnabled(self, enabled):
         self._engine.setUndoRedoEnabled(enabled)
 

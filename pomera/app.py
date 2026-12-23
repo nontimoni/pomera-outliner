@@ -771,6 +771,13 @@ class MainWindow(QMainWindow):
         new_button.setAccessibleName("New")
         new_menu = QMenu(new_button)
         new_menu.addAction("New Outline", lambda: self.new_document(kind="outline"))
+        self.plain_actions = []
+        for title, direction in (("縦書き原稿を新規作成", "vertical"), ("横書き原稿を新規作成", "horizontal")):
+            action = QAction(title, self)
+            action.triggered.connect(lambda checked=False, direction=direction:
+                                     self.new_document(kind="plain", writing_mode=direction))
+            self.plain_actions.append(action)
+            new_menu.addAction(action)
         new_menu.addAction("New ThinkDraw", lambda: self.new_document(kind="thinkdraw"))
         new_button.setMenu(new_menu)
         tab_row.addWidget(new_button)
@@ -805,7 +812,7 @@ class MainWindow(QMainWindow):
                 last_error=None, notice=None, font_size=document.appearance["font_size"],
                 writing_mode=document.appearance["writing_mode"])
             self._tab_states.append(state)
-            self.tabs.addTab(self.document_name(state.store, state.session))
+            self.tabs.addTab(self.document_name(state.store, state.session, document))
             self._add_tab_close_button(index)
         self._restore_recent_tabs()
         self.tabs.setCurrentIndex(self._active_index)
@@ -831,6 +838,7 @@ class MainWindow(QMainWindow):
         new_action.setShortcut(QKeySequence.New)
         new_action.triggered.connect(lambda: self.new_document(kind="outline"))
         file_menu.addAction(new_action)
+        file_menu.addActions(self.plain_actions)
         canvas_action = QAction("New ThinkDraw", self)
         canvas_action.setShortcut(QKeySequence("Ctrl+Shift+N"))
         canvas_action.triggered.connect(lambda: self.new_document(kind="thinkdraw"))
@@ -848,6 +856,7 @@ class MainWindow(QMainWindow):
         save_as_action.setShortcut(QKeySequence.SaveAs)
         save_as_action.triggered.connect(self.save_as)
         file_menu.addAction(save_as_action)
+        self.export_text_action = file_menu.addAction("本文をテキストに書き出す…", self.export_text)
         sync_action = QAction("Macとポメラの同期…", self)
         sync_action.setShortcut(QKeySequence("Ctrl+Alt+S"))
         sync_action.triggered.connect(lambda: self.sync_controller.show_dialog())
@@ -874,9 +883,9 @@ class MainWindow(QMainWindow):
         file_menu.addAction("バージョンと更新情報…", self.show_version)
         file_menu.addAction("終了", self.close)
         edit_menu = self.menuBar().addMenu("編集(&E)")
-        edit_menu.addAction("元に戻す", lambda: self.mutate(self.outline.undo))
-        edit_menu.addAction("やり直す", lambda: self.mutate(self.outline.redo))
-        edit_menu.addAction("選択項目を削除", self.delete_selection)
+        edit_menu.addAction("元に戻す", lambda: self.edit_history("undo"))
+        edit_menu.addAction("やり直す", lambda: self.edit_history("redo"))
+        self.delete_item_action = edit_menu.addAction("選択項目を削除", self.delete_selection)
         self.note_action = edit_menu.addAction("ノートを編集", self.edit_note)
         self.bookmark_action = edit_menu.addAction('ブックマークを追加／解除', self.bookmarks.toggle)
         self.bookmark_action.setShortcut(QKeySequence('Alt+B'))
@@ -976,8 +985,8 @@ class MainWindow(QMainWindow):
             view_menu.addAction(action)
             self.brightness_actions.append(action)
         view_menu.addSeparator()
-        view_menu.addAction("すべての項目へ戻る", lambda: self.zoom(None))
-        view_menu.addAction("親へ戻る", self.zoom_parent)
+        self.home_action = view_menu.addAction("すべての項目へ戻る", lambda: self.zoom(None))
+        self.parent_action = view_menu.addAction("親へ戻る", self.zoom_parent)
         linux_menu = QMenu("Linux", self)
         self.linux_terminal_action = linux_menu.addAction("端末を開く", self.open_linux_terminal)
         self.linux_desktop_action = linux_menu.addAction("デスクトップへ", self.open_linux_desktop)
@@ -1447,6 +1456,8 @@ class MainWindow(QMainWindow):
         self.command_menu.setObjectName("commandMenu")
 
         def copy_menu(source, destination):
+            if source in (self.vertical_navigation_menu, self.horizontal_navigation_menu):
+                source.command_copy = destination
             if source.property('pomeraWifiMenu') and self.wifi_controller is not None:
                 self.wifi_controller.attach(destination)
                 return
@@ -1593,11 +1604,20 @@ class MainWindow(QMainWindow):
     def is_canvas(self):
         return getattr(self.outline, "kind", "outline") == "thinkdraw"
 
+    def is_plain(self):
+        return self.outline.kind == "plain"
+
+    def is_outline(self):
+        return self.outline.kind == "outline"
+
     @property
     def wrap_lines(self):
         return bool((self.outline.appearance or {}).get("wrap_lines", False))
 
     def create_view(self):
+        if self.is_plain():
+            from .plain_view import PlainView
+            return PlainView(self)
         if self.is_canvas():
             from .canvas_view import CanvasView
             view = CanvasView(self)
@@ -1636,28 +1656,28 @@ class MainWindow(QMainWindow):
         self.save_display_setting("font_size", size)
 
     def edit_note(self):
-        if self.is_canvas() or self.view.composing:
+        if not self.is_outline() or self.view.composing:
             return
         editor = self.view.title_edit if self.view.edit_field == "text" else self.view.note_edit
         if not getattr(editor, "preedit", ""):
             self.view.begin_edit(self.view.edit_id, "note")
 
     def navigate_vertical(self, method, direction):
-        if not self.is_canvas() and self.writing_mode == "vertical" and not self.view.composing:
+        if self.is_outline() and self.writing_mode == "vertical" and not self.view.composing:
             getattr(self.view, method)(direction)
             self.view.focus_editor()
 
     def navigate_horizontal(self, method, direction):
-        if not self.is_canvas() and self.writing_mode == "horizontal" and not self.view.composing:
+        if self.is_outline() and self.writing_mode == "horizontal" and not self.view.composing:
             getattr(self.view, method)(direction)
             self.view.focus_editor()
 
     def pan_outline_vertical(self, direction):
-        if not self.is_canvas() and not self.view.composing:
+        if self.is_outline() and not self.view.composing:
             self.view.pan_vertical(direction)
 
     def can_toggle_fold(self):
-        if self.is_canvas():
+        if not self.is_outline():
             return False
         node_id = getattr(self.view, "edit_id", None)
         node = self.outline.nodes.get(node_id)
@@ -1687,20 +1707,32 @@ class MainWindow(QMainWindow):
 
     def update_writing_controls(self):
         canvas = self.is_canvas()
-        self.note_action.setEnabled(not canvas)
+        plain = self.is_plain()
+        self.export_text_action.setVisible(plain)
+        self.note_action.setEnabled(self.is_outline())
+        for action in (self.delete_item_action, self.home_action, self.parent_action,
+                       self.note_action, self.bookmark_action, self.fold_action):
+            action.setVisible(not plain)
         self.writing_button.setEnabled(not canvas)
         self.writing_button.setVisible(not canvas)
         self.vertical_action.setEnabled(not canvas)
         self.wrap_action.setEnabled(not canvas)
         for action in self.viewport_pan_actions:
-            action.setEnabled(not canvas)
+            action.setEnabled(self.is_outline())
+            action.setVisible(not plain)
         self.wrap_action.setChecked(not canvas and self.wrap_lines)
         vertical = not canvas and self.writing_mode == "vertical"
         self.writing_button.setChecked(vertical)
         self.vertical_action.setChecked(vertical)
-        self.vertical_navigation_menu.setEnabled(vertical)
-        self.horizontal_navigation_menu.setEnabled(not canvas and not vertical)
-        self.hint.setText(self.view.keyboard_status() if canvas else "Tab+←→ 1項目ずつ   ·   Tab+↑↓ 項目の先頭・末尾" if vertical else "Tab+↑↓ 1項目ずつ   ·   Tab+←→ 項目の先頭・末尾")
+        for menu, active in ((self.vertical_navigation_menu, vertical),
+                             (self.horizontal_navigation_menu, not vertical)):
+            menu.setEnabled(self.is_outline() and active)
+            menu.menuAction().setVisible(not plain)
+            menu.command_copy.menuAction().setVisible(not plain)
+        if plain:
+            self.hint.setText("Enter 改行   ·   F4 縦書き／横書き   ·   F5 折り返し")
+        else:
+            self.hint.setText(self.view.keyboard_status() if canvas else "Tab+←→ 1項目ずつ   ·   Tab+↑↓ 項目の先頭・末尾" if vertical else "Tab+↑↓ 1項目ずつ   ·   Tab+←→ 項目の先頭・末尾")
         self.hint.setToolTip(self.hint.text() + "\nF1で操作一覧")
         self._update_fullscreen_ui()
 
@@ -1802,6 +1834,16 @@ class MainWindow(QMainWindow):
             if self.view.composing:
                 self.update_writing_controls()
                 return
+        if self.is_plain():
+            if mode is not None:
+                self.writing_mode = mode
+            if wrap is not None:
+                self.outline.appearance["wrap_lines"] = wrap
+            self.view.configure()
+            self.update_writing_controls()
+            self.apply_theme()
+            self.save_display_setting("writing_mode", self.writing_mode)
+            return
         old = self.view
         page_origin = None
         if mode is not None and old.rows:
@@ -1937,9 +1979,16 @@ class MainWindow(QMainWindow):
         # including hidden manuscript views. Switching tabs needs no such work.
         if self.styleSheet() != stylesheet:
             self.setStyleSheet(stylesheet)
-        for editor in (() if self.is_canvas() else (self.view.title_edit, self.view.note_edit)):
-            editor_palette = QPalette(palette)
+        editors = ()
+        if self.is_plain():
+            editors = (self.view.editor,)
+            background = c["background"]
+            self.view.viewport().setPalette(palette)
+        elif self.is_outline():
+            editors = (self.view.title_edit, self.view.note_edit)
             background = self.view.item_background(self.view.edit_id)
+        for editor in editors:
+            editor_palette = QPalette(palette)
             editor_palette.setColor(QPalette.Base, QColor(background))
             if editor.palette() != editor_palette:
                 editor.setPalette(editor_palette)
@@ -1957,7 +2006,7 @@ class MainWindow(QMainWindow):
         self.update_status()
         if self.is_canvas():
             self.view.apply_theme()
-        else:
+        elif self.is_outline():
             self.view.update_overflow_indicators()
         controller = getattr(self, "sync_controller", None)
         if controller is not None and controller.dialog is not None:
@@ -1975,10 +2024,17 @@ class MainWindow(QMainWindow):
         self.apply_theme()
         self.save_display_setting("theme", self.theme)
 
+    def edit_history(self, method):
+        if self.is_plain():
+            if not self.view.composing:
+                getattr(self.view.editor, method)()
+        else:
+            self.mutate(getattr(self.outline, method))
+
     def delete_selection(self):
         if self.is_canvas():
             self.view.delete_selection()
-        else:
+        elif self.is_outline():
             self.mutate(lambda: self.outline.delete(self.view.edit_id))
 
     def mutate(self, action, selected=None):
@@ -1996,6 +2052,8 @@ class MainWindow(QMainWindow):
         self.changed()
 
     def zoom(self, node_id):
+        if self.is_plain():
+            return
         if self.is_canvas():
             if hasattr(self, "view"):
                 self.view.go_home()
@@ -2016,6 +2074,10 @@ class MainWindow(QMainWindow):
 
     def update_breadcrumbs(self):
         if not hasattr(self, "breadcrumb"):
+            return
+        if self.is_plain():
+            self.breadcrumb.setText("縦書き原稿" if self.writing_mode == "vertical" else "横書き原稿")
+            self.breadcrumb.setToolTip(str(self.store.path))
             return
         if self.is_canvas():
             group = self.outline.nodes.get(self.outline.focus_id, {})
@@ -2044,20 +2106,20 @@ class MainWindow(QMainWindow):
 
     def update_status(self):
         if hasattr(self, 'bookmark_action'):
-            self.bookmark_action.setEnabled(not self.is_canvas())
-        if getattr(self, 'view', None) is not None and not self.is_canvas():
+            self.bookmark_action.setEnabled(self.is_outline())
+        if getattr(self, 'view', None) is not None and self.is_outline():
             self.view.apply_bookmark_style()
         if hasattr(self, "fold_action"):
             self.fold_action.setEnabled(self.can_toggle_fold())
         if not hasattr(self, "status"):
             return
         state = "保存できません — メモリ内に編集中の内容を保持" if self.last_error else "保存待ち…" if self.dirty else "保存済み"
-        name = self.document_name(self.store, self.session)
+        name = self.document_name(self.store, self.session, self.outline)
         count = max(0, len(self.outline.nodes) - (1 if self.is_canvas() else 0))
         # Typing normally leaves these labels unchanged. Reapplying the style
         # on every key repolishes widgets even though the footer is hidden.
         status_key = (self._active_index, name, str(self.store.path), self.dirty,
-                      str(self.last_error), self.notice, count, self.is_canvas(), self.theme, self._desktop_error)
+                      str(self.last_error), self.notice, count, self.outline.kind, self.theme, self._desktop_error)
         if getattr(self, "_status_key", None) == status_key:
             return
         self._status_key = status_key
@@ -2068,7 +2130,8 @@ class MainWindow(QMainWindow):
         headline = self.notice if self.notice and not self.last_error and not self.dirty else state
         kind = "ThinkDraw" if self.is_canvas() else ""
         warning = "    ·    Linuxキー制御を確認" if self._desktop_error else ""
-        self.status.setText(f"{headline}    ·    {shown_name}    ·    {count:,} 項目" + ("    ·    " + kind if kind else "") + warning)
+        detail = "通常原稿" if self.is_plain() else f"{count:,} 項目"
+        self.status.setText(f"{headline}    ·    {shown_name}    ·    {detail}" + ("    ·    " + kind if kind else "") + warning)
         self.status.setToolTip(str(self.last_error or self._desktop_error or self.store.path))
         self.status.setStyleSheet("font-size: 11px; color: " + (self.colors["error"] if self.last_error else self.colors["muted"]) + ";")
         self.setWindowTitle(("● " if self.dirty else "") + name + " — Pomera Outliner")
@@ -2079,8 +2142,10 @@ class MainWindow(QMainWindow):
             return store.path.parent.parent == session.directory / "drafts"
         return store.path.parent == session.directory / "drafts" or store.path == session.directory / "outline.json"
 
-    def document_name(self, store, session):
+    def document_name(self, store, session, document=None):
         if self.is_draft_document(store, session):
+            if document is not None and document.kind == "plain":
+                return "新規・縦書き" if document.appearance["writing_mode"] == "vertical" else "新規・横書き"
             return "New"
         controller = getattr(self, "sync_controller", None)
         if controller is not None and controller.engine is not None:
@@ -2169,7 +2234,7 @@ class MainWindow(QMainWindow):
         self.font_spin.blockSignals(False)
         self.update_writing_controls()
         self.apply_theme()
-        if self.is_canvas():
+        if not self.is_outline():
             self.view.focus_editor()
         else:
             editor = self.view.title_edit if self.view.edit_field == "text" else self.view.note_edit
@@ -2212,11 +2277,11 @@ class MainWindow(QMainWindow):
             view=None, dirty=migrated, last_error=None, notice=None,
             font_size=outline.appearance["font_size"], writing_mode=outline.appearance["writing_mode"]))
         self.tabs.blockSignals(True)
-        self.tabs.addTab(self.document_name(session.store, session))
+        self.tabs.addTab(self.document_name(session.store, session, outline))
         self._add_tab_close_button(self.tabs.count() - 1)
         self.tabs.blockSignals(False)
 
-    def new_document(self, checked=False, kind="outline"):
+    def new_document(self, checked=False, kind="outline", writing_mode=None, *, initial_text=None):
         if not self._finish_input_for_file_action() or (self.dirty and not self.save(show_error=True)):
             return False
         try:
@@ -2224,9 +2289,13 @@ class MainWindow(QMainWindow):
             appearance = dict(self.outline.appearance)
             if kind == "thinkdraw":
                 appearance["writing_mode"] = "horizontal"
-            index, outline, session = self.workspace.new_document(appearance, kind=kind)
+            elif kind == "plain" and writing_mode is not None:
+                appearance.update(writing_mode=writing_mode, wrap_lines=True)
+            index, outline, session = self.workspace.new_document(appearance, kind=kind, initial_text=initial_text)
             self._append_tab(outline, session)
             self._show_tab(index)
+            if initial_text is not None:
+                self.view.editor.setCursorPosition(0)
             return True
         except (OSError, ValueError) as error:
             QMessageBox.critical(self, "新しいタブを開けません", str(error))
@@ -2240,7 +2309,7 @@ class MainWindow(QMainWindow):
         if not self._finish_input_for_file_action() or (self.dirty and not self.save(show_error=True)):
             return False
         self._capture_tab()
-        if len(self._tab_states) == 1 and not self.new_document(kind="thinkdraw" if self.is_canvas() else "outline"):
+        if len(self._tab_states) == 1 and not self.new_document(kind=self.outline.kind):
             return False
         try:
             self.workspace.close_document(index)
@@ -2306,6 +2375,37 @@ class MainWindow(QMainWindow):
     def save_as(self):
         return self._save_named(start_fresh=True)
 
+    def export_text(self):
+        """Write a UTF-8 copy without moving the draft or changing its format."""
+        if not self.is_plain() or not self._finish_input_for_file_action():
+            return False
+        if self.dirty and not self.save(show_error=True):
+            return False
+        initial = (self.session.directory / default_save_name()
+                   if self.is_draft_document() else self.store.path).with_suffix(".txt")
+        filename, _ = QFileDialog.getSaveFileName(
+            self, "本文をテキストに書き出す", str(initial), "テキスト (*.txt)",
+            options=QFileDialog.DontConfirmOverwrite)
+        if not filename:
+            return False
+        try:
+            from .storage import AtomicStore
+            target = Path(filename).expanduser()
+            if target.suffix.lower() != ".txt":
+                target = Path(str(target) + ".txt")
+            if target.is_symlink() or DocumentSession._same_file(target, self.store.path):
+                raise ValueError("原稿やリンクと重ならない名前を指定してください。")
+            self.session._validate_save_target(target)
+            if target.exists() and QMessageBox.question(
+                    self, "同名のファイルがあります", f"「{target.name}」を上書きしますか？",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return False
+            AtomicStore._replace_bytes(target, self.view.node.text.encode("utf-8"))
+            return True
+        except (OSError, ValueError) as error:
+            QMessageBox.critical(self, "テキストを書き出せません", str(error))
+            return False
+
     def _save_named(self, start_fresh):
         if not self._finish_input_for_file_action():
             return False
@@ -2368,7 +2468,10 @@ class MainWindow(QMainWindow):
     def open_document(self):
         if not self._finish_input_for_file_action():
             return False
-        filename, _ = QFileDialog.getOpenFileName(self, "原稿をタブで開く", str(self.session.directory), "原稿・ThinkDraw ( *.json root.md);;Pomera原稿 (*.json);;ThinkDraw (root.md)")
+        filename, _ = QFileDialog.getOpenFileName(
+            self, "原稿をタブで開く", str(self.session.directory),
+            "原稿・テキスト・ThinkDraw (*.json *.txt root.md);;Pomera原稿 (*.json);;"
+            "テキストを新規原稿に読み込む (*.txt);;ThinkDraw (root.md)")
         if not filename:
             if self.dirty:
                 self.timer.start()
@@ -2389,6 +2492,13 @@ class MainWindow(QMainWindow):
         if not self._finish_input_for_file_action() or (self.dirty and not self.save(show_error=True)):
             return False
         try:
+            source = Path(path).expanduser()
+            if source.suffix.lower() == ".txt" and source.is_file():
+                try:
+                    text = source.read_text(encoding="utf-8-sig")
+                except UnicodeDecodeError as error:
+                    raise ValueError("UTF-8のテキストファイルを指定してください。") from error
+                return self.new_document(kind="plain", writing_mode=self.writing_mode, initial_text=text)
             self._capture_tab()
             index, outline, session = self.workspace.open_file(path)
             if index == len(self._tab_states):
@@ -2502,6 +2612,19 @@ class MainWindow(QMainWindow):
             self.showFullScreen()
 
     def help(self):
+        if self.is_plain():
+            cmd = "Command" if sys.platform == "darwin" else "Ctrl"
+            QMessageBox.information(self, "通常原稿の操作",
+                "Enter  改行　　Tab  タブ文字を挿入\n"
+                "Shift＋矢印  範囲選択　　PageUp／PageDown  画面送り\n"
+                "縦書きでは上下で文字移動、左右で列移動\n"
+                "F4  縦書き／横書き　　F5  折り返し\n"
+                f"{cmd}＋Z  元に戻す　　{cmd}＋Shift＋Z  やり直す\n"
+                f"{cmd}＋S  保存　　{cmd}＋O  開く\n"
+                f"{cmd}＋Shift＋S  名前をつけて保存し、空の通常原稿へ\n"
+                "F3  タブ一覧　　F11  全画面\n"
+                "メニューキー／Shift＋F10  操作メニュー")
+            return
         if self.is_canvas():
             QMessageBox.information(self, "ThinkDrawキャンバスの操作",
                 "配置中：\n矢印／Tab・Shift+Tab：項目を選ぶ\n"

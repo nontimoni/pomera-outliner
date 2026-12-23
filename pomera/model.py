@@ -23,9 +23,11 @@ class Outline:
     thousands of nesting levels. Traversal never uses Python recursion.
     """
 
+    kind = "outline"
     HISTORY_LIMIT = 100
 
-    def __init__(self):
+    def __init__(self, kind="outline"):
+        self.kind = self._validate_kind(kind)
         node = Node(uuid4().hex)
         self.nodes: Dict[str, Node] = {node.id: node}
         self.roots: List[str] = [node.id]
@@ -33,12 +35,22 @@ class Outline:
         self.selected_id: str = node.id
         # None marks legacy/new documents whose display preferences have not
         # yet been initialized by the editor. Preferences travel with the file.
-        self.appearance: Optional[dict] = None
+        self.appearance: Optional[dict] = self._plain_appearance() if kind == "plain" else None
         self.bookmark_export: Optional[dict] = None
         self._root_level_origins: Dict[str, dict] = {}
         self._undo: List[dict] = []
         self._redo: List[dict] = []
         self._edit_key = None
+
+    @staticmethod
+    def _validate_kind(kind):
+        if kind not in ("outline", "plain"):
+            raise ValueError("Invalid outline: unsupported document kind")
+        return kind
+
+    @staticmethod
+    def _plain_appearance():
+        return {"font_size": 14, "writing_mode": "horizontal", "wrap_lines": True}
 
     def to_dict(self) -> dict:
         data = {
@@ -59,6 +71,8 @@ class Outline:
             "focus_id": self.focus_id,
             "selected_id": self.selected_id,
         }
+        if self.kind != "outline":
+            data["kind"] = self._validate_kind(self.kind)
         if self.appearance is not None:
             data["appearance"] = dict(self.appearance)
         if self.bookmark_export is not None:
@@ -80,6 +94,7 @@ class Outline:
             invalid("document must be an object")
         if type(data.get("version")) is not int or data["version"] != 1:
             invalid("unsupported format version")
+        kind = cls._validate_kind(data.get("kind", "outline"))
         # Older documents may carry sentence_nesting; the retired input mode
         # is ignored while all existing manuscript nodes remain unchanged.
         appearance = data.get("appearance")
@@ -190,7 +205,16 @@ class Outline:
             # Referenced items may have been deleted or moved since promotion.
             # Keep that origin so Tab cannot silently choose a different parent.
             origins[node_id] = restored_origin
+        if kind == "plain":
+            # Only the root text is editable in this mode. Never open an
+            # incorrectly tagged outline with inaccessible content.
+            node = parsed[roots[0]]
+            if (len(parsed) != 1 or node.note or node.collapsed or node.completed
+                    or focus is not None or origins or bookmark_export is not None):
+                invalid("plain documents must contain a single unadorned root")
+            appearance = {**cls._plain_appearance(), **(appearance or {})}
         outline = cls.__new__(cls)
+        outline.kind = kind
         outline.nodes = parsed
         outline.roots = list(roots)
         outline.focus_id = focus

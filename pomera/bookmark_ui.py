@@ -34,7 +34,7 @@ class BookmarkController:
         if self.index is None:
             return
         for state in self.window._tab_states:
-            if state.view is not None and isinstance(state.outline, Outline):
+            if state.view is not None and state.outline.kind == 'outline':
                 state.view.bookmark_ids = self.index.ids_for(state.store.path)
                 state.view.apply_bookmark_style()
                 state.view.viewport().update()
@@ -59,7 +59,7 @@ class BookmarkController:
 
     def toggle(self):
         w = self.window
-        if w.is_canvas() or not self.available() or not w._finish_input_for_file_action():
+        if not w.is_outline() or not self.available() or not w._finish_input_for_file_action():
             return
         if w.dirty and not w.save(show_error=True):
             return
@@ -171,7 +171,7 @@ class BookmarkController:
         w = self.window
         if not w.open_path(item['source']):
             return False
-        if not isinstance(w.outline, Outline) or item['node_id'] not in w.outline.nodes:
+        if not w.is_outline() or item['node_id'] not in w.outline.nodes:
             QMessageBox.information(w, '元の項目がありません', '項目が削除された可能性があります。一覧には最後に確認した文章を残しています。')
             return False
         w.outline.focus_id = None

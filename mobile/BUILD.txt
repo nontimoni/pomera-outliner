@@ -1,0 +1,69 @@
+Pomera Android 0.7.87-mobile.2
+
+同梱内容
+  android/   Android アクティビティ、ファイル選択、アイコン
+  src/       原稿一覧、本文エディター、アウトライン、端末内の自動保存
+  font/      BIZ UD明朝 Regular の WOFF2 とライセンス
+  pack.py    WebView で読み込む単一のオフライン HTML を作成
+  build.sh   Android SDK でパッケージ化し、指定した鍵で署名
+  tests/     形式互換、変換入力、長文、復元、保存失敗時の回帰試験
+
+ビルド
+  Linux または Bash 4 以上、Python 3、zip、JDK 17 以上か JRE と ECJ、
+  Android SDK Platform 35 と Build Tools 35.0.0 を用意する。
+  ANDROID_HOME を SDK ディレクトリに設定。ECJ を使用する場合は ECJ_JAR
+  に Eclipse Compiler for Java の jar ファイルの絶対パスを与える。
+  署名鍵は同梱しない。自分の署名鍵を一つ含むキーストアで次を実行する。
+
+  export POMERA_STORE="$HOME/keys/pomera.p12"
+  read -rsp '署名鍵のパスワード ' POMERA_PASS
+  export POMERA_PASS
+  bash build.sh
+  unset POMERA_PASS
+
+  build/ に署名済み APK ができる。自分の鍵でビルドした APK は、
+  署名の異なる配布版には上書きできない。アプリを削除する前に
+  原稿を JSON で書き出し、別の場所で読み込めることを確認する。
+
+検証
+  Node.js 20 以降、Python 3 と Playwright、Chromium を使用する。
+  compat.py には別途、Pomera Outliner 0.7.87 のディレクトリを渡す。
+
+  python3 pack.py
+  node --test tests/model.test.js
+  python3 -B tests/compat.py /path/to/pomera-outliner-0.7.87
+  python3 -B tests/browser.py build/assets/index.html /path/to/chromium
+  python3 -B tests/workflows.py build/assets/index.html /path/to/chromium
+
+  Chromium 試験では Android のファイル選択処理を模擬している。
+  端末への導入試験とは別に、APK の assets/index.html を取り出して
+  同じスクリプトで検査できる。
+
+フォント
+  https://github.com/google/fonts/tree/main/ofl/bizudmincho
+  BIZUDMincho-Regular.ttf の字形を変えず WOFF2 に変換した。
+  TTF の SHA-256 は 468ee6d9b149ca144809e03841bf18740ecf014e055a00da6ecaf1aaf4165af2。
+  同梱の font/OFL.txt は設定の「書体ライセンス」からも閲覧できる。
+
+端末間同期（mobile.2）
+  src/exchange.js     デスクトップの SyncEngine v1 と互換の版の検証、発行、同時編集
+  src/sync.js         初回設定、端末内の原稿との対応、確認タイマー、競合解決
+  SyncFolder.java     Android のフォルダー選択と永続的なアクセス許可、確定前の再検証
+  RevisionZip.java    版ファイルの読み書きと展開サイズ制限
+  転送は別途導入した Syncthing が担当する。アプリ内に通信サービスは含めない。
+  同期用フォルダーIDは pomera-outliner-sync-v1。アプリがフォルダー内の原稿を
+  読み書きするには、共有フォルダーの指定と同期開始の両方が必要。
+
+追加試験（mobile ディレクトリから実行）
+  node --test tests/*.test.js
+  python3 -B tests/sync_browser.py build/assets/index.html /path/to/chromium
+  python3 -B tests/upgrade.py /path/to/mobile.1.apk /path/to/mobile.2.apk /path/to/chromium
+  python3 -B tests/saf/run.py
+  python3 -B tests/zip_compat.py /path/to/pomera-outliner-0.7.87
+  POMERA_TEST_SYNCTHING=/path/to/syncthing python3 -B tests/loopback.py /path/to/pomera-outliner-0.7.87
+
+  upgrade.py は両 APK の HTML を同じブラウザーの同じ保存元で順に開く。
+  sync_browser.py は二つの独立したブラウザーと模擬ファイル操作を使用する。
+  saf/run.py は SDK の実機動作を模擬する。Java のテストには JDK または
+  JRE と ECJ_JAR が必要。loopback.py は一時プロファイル二つと合成原稿を
+  使いローカル通信だけで実施する。実機の権限、無線、電源管理は別途確認が必要。

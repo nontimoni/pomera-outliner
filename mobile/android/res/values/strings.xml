@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ポメラ原稿</string>
+    <string name="bad_type">拡張子が .txt または .json のファイルを選んでください。</string>
+    <string name="bad_encoding">文字コードが違うようです。UTF-8 で保存したファイルを選んでください。</string>
+    <string name="too_large">8 MiB 以下のファイルを選んでください。</string>
+    <string name="open_failed">ファイルを開けませんでした。ファイルの場所と読み取り権限を確認してください。</string>
+    <string name="save_failed">書き出せませんでした。空き容量と保存先を確認して、もう一度お試しください。</string>
+    <string name="picker_failed">ファイルの選択画面を開けませんでした。</string>
+    <string name="busy">ファイルの処理が終わるまでお待ちください。</string>
+</resources>

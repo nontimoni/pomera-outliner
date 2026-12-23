@@ -47,10 +47,13 @@ def _fresh_document(kind, appearance=None):
             document.appearance = deepcopy(appearance)
         document.appearance["writing_mode"] = "horizontal"
         return document
-    if kind != "outline":
+    if kind not in ("outline", "plain"):
         raise ValueError("不明な原稿の種類です。")
-    document = Outline()
-    document.appearance = deepcopy(appearance)
+    document = Outline(kind=kind)
+    if kind == "plain":
+        document.appearance.update(deepcopy(appearance or {}))
+    else:
+        document.appearance = deepcopy(appearance)
     return document
 
 
@@ -275,7 +278,7 @@ class DocumentSession:
                     break
             draft_lock = self._acquire_lock(draft_path)
             draft_store = AtomicStore(draft_path)
-            fresh = _fresh_document("outline", outline.appearance)
+            fresh = _fresh_document(outline.kind, outline.appearance)
             draft_store.save(fresh)
             AtomicStore(target).save(outline)
             try:
@@ -534,8 +537,12 @@ class WorkspaceSession:
         self.active_index = len(self.sessions) - 1
         return self.active_index, outline, session
 
-    def new_document(self, appearance=None, kind="outline"):
+    def new_document(self, appearance=None, kind="outline", *, initial_text=None):
         document = _fresh_document(kind, appearance)
+        if initial_text is not None:
+            if kind != "plain" or not isinstance(initial_text, str):
+                raise ValueError("テキストは通常原稿に読み込んでください。")
+            document.nodes[document.selected_id].text = initial_text
         path = _new_draft_path(self.directory, kind)
         lock = DocumentSession._acquire_lock(path)
         session = DocumentSession(self.directory, store_for_path(path), lock)

@@ -8,3 +8,13 @@ runtime/
 .github-update.json
 .pomera-stage-*/
 .pomera-outliner-updates/
+
+# Android build output and local signing material
+/mobile/build/
+/.android-release/
+*.apk
+*.idsig
+*.aab
+*.keystore
+*.jks
+*.p12

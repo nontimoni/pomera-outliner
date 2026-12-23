@@ -54,9 +54,10 @@ class WrappedEditor(ThemedPlainTextEdit):
 
     def keyPressEvent(self, event):
         # The input method receives keys before QWidget. A navigation key
-        # passed on during preedit must not select/replace manuscript text or
-        # insert a tab/newline into a title (QPlainTextEdit otherwise does).
+        # or deletion key passed on during preedit must not edit the
+        # committed text or insert a tab/newline into a title.
         if self.preedit and event.key() in (Qt.Key_Tab, Qt.Key_Backtab, Qt.Key_Return, Qt.Key_Enter,
+                                           Qt.Key_Backspace, Qt.Key_Delete,
                                            Qt.Key_Up, Qt.Key_Down, Qt.Key_Left, Qt.Key_Right,
                                            Qt.Key_PageUp, Qt.Key_PageDown, Qt.Key_Home, Qt.Key_End):
             event.accept()
@@ -75,6 +76,7 @@ class WrappedEditor(ThemedPlainTextEdit):
 
     def setText(self, text):
         self._setting = True
+        self.preedit = ""
         try:
             self.setPlainText(text)
         finally:
@@ -425,9 +427,12 @@ class WrappedOutlineView(OutlineView):
         font.setStrikeOut(node.completed)
         if self.title_edit.font() != font:
             self.title_edit.setFont(font)
-        if self.title_edit.text() != node.text:
+        # Qt can reset the previous item's composition without sending an
+        # empty IME event. Clear both its layout and the cached preedit when
+        # loading the new field, even if both items have empty text.
+        if self.title_edit.preedit or self.title_edit.text() != node.text:
             self.title_edit.setText(node.text)
-        if self.note_edit.text() != node.note:
+        if self.note_edit.preedit or self.note_edit.text() != node.note:
             self.note_edit.setText(node.note)
         self._loaded_field = (node_id, field)
         previous = self._reflowing
@@ -465,6 +470,9 @@ class WrappedOutlineView(OutlineView):
             editor.verticalScrollBar().setValue(0)
         finally:
             self._reflowing = previous
+        # The scroll area can receive initial focus when attached to the
+        # window. Route the first keystroke to the current editor as well.
+        self.setFocusProxy(editor)
         editor.setFocus(Qt.OtherFocusReason)
         self.loading = False
         self.ensure_caret()

@@ -107,16 +107,24 @@ class BatteryMenuTests(unittest.TestCase):
         self.assertLessEqual(menu.width(), 1024)
         self.assertFalse(label.isEnabled())
 
-    def test_rk818_reference_and_voltage_label_fits_dm200_menu(self):
-        from pomera.battery import BatteryReading, BatteryStatus
+    def test_rk818_invalid_full_and_voltage_label_fits_dm200_menu(self):
+        from pomera.battery import read_battery_status
         self.window.showNormal()
         self.window.resize(1024, 600)
-        self.reader.return_value = BatteryStatus((BatteryReading(
-            "BATTERY", None, "Discharging", 3750000,
-            reference=100, note="電荷異常・電流不整合"),))
+        root = Path(self.temp.name) / "power_supply"
+        device = root / "BATTERY"
+        (device / "device").mkdir(parents=True)
+        driver = root / "rk818-charger"
+        driver.mkdir()
+        (device / "device/driver").symlink_to(driver, target_is_directory=True)
+        for name, value in dict(type="Battery", capacity=100, voltage_now=3750000,
+                                status="Discharging", current_now=100000,
+                                charge_now=4001000, charge_full=4000000).items():
+            (device / name).write_text(str(value))
+        self.reader.return_value = read_battery_status(root, platform="linux")
         menu = self.open_menu()
         label = self.window.battery_action
-        self.assertEqual(label.text(), "バッテリー残量：参考100%（電荷異常・電流不整合・3.750V・電池使用中）")
+        self.assertEqual(label.text(), "バッテリー残量：電荷異常・電流不整合（3.750V・電池使用中）")
         self.assertTrue(menu.rect().contains(menu.actionGeometry(label)))
         self.assertLessEqual(menu.width(), 1024)
         self.assertFalse(label.isEnabled())

@@ -8,6 +8,7 @@ https://www.kernel.org/doc/Documentation/ABI/testing/sysfs-class-power
 """
 from dataclasses import dataclass
 from pathlib import Path
+import struct
 import sys
 from typing import Optional, Tuple
 
@@ -32,17 +33,22 @@ class BatteryReading:
     reference: Optional[int] = None
     note: str = ""
     below_full: bool = False
+    voltage_hint: str = ""
 
     @property
     def text(self):
+        if self.voltage_hint:
+            return f"電圧目安 {self.voltage_hint}（{self.voltage_uv / 1000000:.3f}V・電池使用中）"
         value = self.percentage if self.percentage is not None else self.reference
-        if value is None:
+        if value is None and self.note:
+            remaining = self.note
+        elif value is None:
             remaining = "不明" if self.voltage_uv is not None else "取得できません"
         else:
             remaining = "99%超" if value == 100 and self.below_full else f"{value}%"
             if self.reference is not None:
                 remaining = "参考" + remaining
-        details = [self.note] if self.note else []
+        details = [self.note] if self.note and value is not None else []
         if self.voltage_uv is not None:
             # Expose the reported voltage, not a guessed state of charge.
             # With two gauge warnings the menu must still fit at 120 DPI.
@@ -50,7 +56,8 @@ class BatteryReading:
             details.append(f"{prefix}{self.voltage_uv / 1000000:.3f}V")
         if self.note and self.status == "Discharging":
             details.append("電池使用中")
-        elif self.status == "Full" and (self.below_full or self.reference is not None):
+        elif self.status == "Full" and (self.below_full or self.reference is not None
+                                        or (self.note and self.percentage is None)):
             details.append("充電終了")
         elif self.status != "Unknown" or value is not None:
             details.append(_STATUS_LABELS.get(self.status, _STATUS_LABELS["Unknown"]))
@@ -107,11 +114,59 @@ def _uses_rk818_charger(device):
         return False
 
 
+def _dm200_voltage_hint(device, voltage):
+    """Compare terminal voltage with this DM200's own 20 °C OCV table.
+
+    A loaded voltage is not an open-circuit measurement. Keep this coarse
+    hint out of the charge counter, confirmed percentage and power study.
+    """
+    supplies = device.parent
+    if voltage is None or supplies.parts[-2:] != ("class", "power_supply"):
+        return ""
+    tree = supplies.parent.parent / "firmware/devicetree/base"
+    battery = tree / "battery"
+    try:
+        if (b"kingjim,pomera-dm200" not in (tree / "compatible").read_bytes().split(b"\0")
+                or b"simple-battery" not in (battery / "compatible").read_bytes().split(b"\0")
+                or (battery / "ocv-capacity-celsius").read_bytes() != struct.pack(">I", 20)):
+            return ""
+        raw = (battery / "ocv-capacity-table-0").read_bytes()
+    except OSError:
+        return ""
+    if not 3 * 8 <= len(raw) <= 101 * 8 or len(raw) % 8:
+        return ""
+    points = list(struct.iter_unpack(">II", raw))
+    if (points[0][1] != 100 or points[-1][1] != 0
+            or not 2500000 <= points[-1][0] <= voltage <= points[0][0] <= 4500000
+            or any(v1 <= v2 or p1 <= p2 for (v1, p1), (v2, p2) in zip(points, points[1:]))):
+        return ""
+    for (upper, high), (lower, low) in zip(points, points[1:]):
+        if voltage >= lower:
+            percent = low + (high - low) * (voltage - lower) / (upper - lower)
+            if percent < 10:
+                return "10%未満"
+            if percent >= 90:
+                return "90%以上"
+            return f"約{int((percent + 5) // 10) * 10}%"
+    return ""
+
+
 def _reading(device, percentage, status, *, reference=None, note="", below_full=False):
     voltage = _read_number(device / "voltage_now") if percentage is None or note else None
     return BatteryReading(device.name, percentage,
                           status if status in _STATUS_LABELS else "Unknown",
                           voltage, reference, note, below_full)
+
+
+def _unreliable_limit(device, status, note):
+    voltage = _read_number(device / "voltage_now")
+    hint = ""
+    if (status == "Discharging" and _read_text(device / "present") == "1"
+            and all(_read_text(device.parent / source / "online") == "0"
+                    for source in ("AC", "USB"))):
+        hint = _dm200_voltage_hint(device, voltage)
+    return BatteryReading(device.name, None, status if status in _STATUS_LABELS else "Unknown",
+                          voltage, note=note, voltage_hint=hint)
 
 
 def _rk818_reading(device, capacity, status):
@@ -134,32 +189,34 @@ def _rk818_reading(device, capacity, status):
             return _reading(device, capacity, status, note="電流不整合" if conflict else "計測上限")
         if status not in ("Charging", "Discharging", "Full", "Not charging"):
             return _reading(device, capacity, status)
-    if ratio is None:
-        invalid = now_text is not None and full_text is not None
+    # A saturated RK818 can feed the very same 100 into both capacity
+    # and charge_now. Never recycle it as a second, "reference" reading.
+    at_limit = ratio == 100 and (now == full or conflict) and status != "Full"
+    if ratio is None or at_limit:
+        invalid = ratio is None and now_text is not None and full_text is not None
         if capacity in (None, 100):
             energy_now = _read_number(device / "energy_now")
             energy_full = _read_number(device / "energy_full")
             energy = _ratio_percentage(energy_now, energy_full)
-            if energy is not None:
+            if energy is not None and (energy < 100 or (status == "Full" and not invalid)):
                 return _reading(device, None if conflict else energy, status,
                                 reference=energy if conflict else None,
                                 note="電流不整合" if conflict else "", below_full=energy_now < energy_full)
         notes = []
-        if invalid:
+        if at_limit:
+            notes.append("計測上限")
+        elif invalid:
             notes.append("電荷異常")
         if conflict:
             notes.append("電流不整合")
-        if notes and capacity == 100:
-            return _reading(device, None, status, reference=capacity, note="・".join(notes))
+        if capacity == 100 and not notes and status != "Full":
+            notes.append("計測上限")
+        if capacity in (None, 100) and notes:
+            return _unreliable_limit(device, status, "・".join(notes))
         return _reading(device, capacity, status, note="・".join(notes))
-    # A positive offset can refill a discharging gauge. The driver may
-    # clamp an overflowing counter to exactly full. Distinguish this from
-    # both charge completion and an almost-full reading rounded to 100.
-    at_limit = now == full and status == "Discharging"
     if conflict:
-        note = "計測上限・電流不整合" if at_limit else "電流不整合"
-        return _reading(device, None, status, reference=ratio, note=note, below_full=now < full)
-    return _reading(device, ratio, status, note="計測上限" if at_limit else "", below_full=now < full)
+        return _reading(device, None, status, reference=ratio, note="電流不整合", below_full=now < full)
+    return _reading(device, ratio, status, below_full=now < full)
 
 
 def read_battery_status(root=Path("/sys/class/power_supply"), platform=None):

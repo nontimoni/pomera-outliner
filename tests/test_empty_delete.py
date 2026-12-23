@@ -69,6 +69,57 @@ class EmptyItemDeletionTests(unittest.TestCase):
         self.assertEqual(self.window.outline.selected_id, node_id)
         self.assertIs(self.app.focusWidget(), self.window.view.title_edit)
 
+    def test_horizontal_backspace_directly_after_opening_on_an_empty_child(self):
+        for wrap in (False, True):
+            with self.subTest(wrap=wrap):
+                self.close_window()
+                outline = Outline()
+                parent = outline.roots[0]
+                outline.set_text(parent, "親")
+                child = outline.split_to_child(parent, 1)
+                outline.appearance = {"font_size": 16, "writing_mode": "horizontal", "wrap_lines": wrap}
+                store = AtomicStore(Path(self.temp.name) / "open.json")
+                self.window = MainWindow(outline, store)
+                self.window.show()
+                self.app.processEvents()
+                # No mouse click, explicit setFocus or begin_edit before the first key.
+                self.key_at_focus(Qt.Key_Backspace)
+                self.assertNotIn(child, outline.nodes)
+                self.assert_title_focus(parent)
+                self.key_at_focus(Qt.Key_Z, Qt.ControlModifier)
+                self.assert_title_focus(child)
+
+    def test_new_empty_item_does_not_inherit_the_previous_items_preedit(self):
+        for mode in ("horizontal", "vertical"):
+            for wrap in (False, True):
+                for old_title in ("", "本文"):
+                    with self.subTest(mode=mode, wrap=wrap, old_title=old_title):
+                        outline = Outline()
+                        parent = outline.roots[0]
+                        outline.set_text(parent, old_title)
+                        child = outline.split_to_child(parent, len(old_title))
+                        self.open_outline(mode, outline, parent)
+                        self.window.set_wrap_lines(wrap)
+                        view = self.window.view
+                        editor = view.title_edit
+                        QApplication.sendEvent(editor, QInputMethodEvent("へんかん", []))
+                        self.assertTrue(view.composing)
+                        self.key_at_focus(Qt.Key_Backspace)
+                        self.assertEqual(outline.nodes[parent].text, old_title)
+                        # Simulate reloading the editor before the IME has sent
+                        # its empty cleanup event. Both titles may be blank.
+                        view.rebuild(child, cursor=0)
+                        self.app.processEvents()
+                        self.assertFalse(view.composing)
+                        self.assertFalse(editor.preedit)
+                        self.assertFalse(editor.document().firstBlock().layout().preeditAreaText())
+                        self.key_at_focus(Qt.Key_Backspace)
+                        self.assertNotIn(child, outline.nodes)
+                        self.assertEqual(outline.nodes[parent].text, old_title)
+                        self.assert_title_focus(parent)
+                        self.key_at_focus(Qt.Key_Z, Qt.ControlModifier)
+                        self.assert_title_focus(child)
+
     def test_enter_created_only_child_deletes_and_returns_to_parent(self):
         for mode in ("horizontal", "vertical"):
             for key in (Qt.Key_Backspace, Qt.Key_Delete):

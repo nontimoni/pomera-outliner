@@ -54,6 +54,39 @@ class VerticalEditorTests(unittest.TestCase):
         QTest.keyClick(self.editor, key, modifiers)
         self.app.processEvents()
 
+    def test_idle_caret_stays_visible_until_navigation_or_ime_activity(self):
+        self.addCleanup(self.app.setCursorFlashTime, self.app.cursorFlashTime())
+        self.app.setCursorFlashTime(1000)
+        editor = self.editor
+        editor.insert("テスト")
+        self.assertTrue(editor._blink.isActive())
+        editor._blink.timeout.emit()
+        self.assertFalse(editor._blink_visible)
+        editor._blink_until = 0
+        editor._blink.timeout.emit()
+        self.assertFalse(editor._blink.isActive())
+        self.assertTrue(editor._blink_visible)
+        self.key(Qt.Key_Up)
+        self.assertTrue(editor._blink.isActive())
+        editor._blink_until = 0
+        editor._blink.timeout.emit()
+        self.assertFalse(editor._blink.isActive())
+        self.assertTrue(editor._blink_visible)
+        self.app.sendEvent(editor, QInputMethodEvent("あ", []))
+        self.assertTrue(editor._blink.isActive())
+        hidden = QInputMethodEvent.Attribute(QInputMethodEvent.Cursor, 1, 0, None)
+        self.app.sendEvent(editor, QInputMethodEvent("あ", [hidden]))
+        self.assertFalse(editor._blink.isActive())
+        self.assertFalse(editor._preedit_cursor_visible)
+        self.assertEqual(editor.text(), "テスト")
+
+    def test_disabled_caret_flash_does_not_start_fastest_timer(self):
+        self.addCleanup(self.app.setCursorFlashTime, self.app.cursorFlashTime())
+        self.app.setCursorFlashTime(0)
+        self.editor.insert("通常")
+        self.assertFalse(self.editor._blink.isActive())
+        self.assertTrue(self.editor._blink_visible)
+
     def test_characters_descend_without_wrapping_at_viewport_bottom(self):
         text = "あいうえおかきくけこさしすせそたちつてと"
         self.editor.setText(text)

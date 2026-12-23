@@ -107,12 +107,18 @@ def compare(before, after, group, notices):
         problem = "stale_before_sleep"
     elif "resume" in notices and not 0 <= after["boot"] - notices["resume"] <= MAX_SAMPLE_GAP:
         problem = "late_sample"
+    elif before["wifi"] is None or after["wifi"] is None:
+        problem = "wifi_unknown"
     elif before["wifi"] != after["wifi"]:
         problem = "wifi_changed"
     elif notices.get("power_changed") or not (before["discharging"] and after["discharging"]):
         problem = "external_power_or_status"
     elif None in (a, b) or not (0 < b <= a <= 5_000_000):
         problem = "charge_counter"
+    elif a == b:
+        # Equal endpoints can be a stuck or saturated gauge or a change
+        # below its resolution. Do not count them as a valid zero-current run.
+        problem = "charge_unchanged"
     report = dict(group="inconclusive" if problem else group, target=group, reason=problem,
                   before=before, after=after, elapsed_s=round(duration, 2),
                   suspend_delta=delta, notices=notices)

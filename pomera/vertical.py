@@ -7,6 +7,8 @@ plain-text layout, not a complete Japanese publishing/kinsoku engine.
 """
 import bisect
 import math
+import re
+import time
 import unicodedata
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -77,6 +79,28 @@ class VerticalGlyph:
     rect: QRectF
 
 
+# A deliberately narrow set of single-code-unit, full-cell characters.
+# Combining marks (including U+3099/309A), surrogates, variation selectors,
+# tabs and proportional Latin text always take Qt's grapheme path.
+_CELL_TEXT = re.compile(
+    r"[\n\u3000-\u3029\u3030-\u303f\u3041-\u3096\u309b-\u30ff"
+    r"\u3400-\u4dbf\u4e00-\u9fff\uff01-\uff60…‥―—〜]*"
+)
+
+
+class _ColumnPositions:
+    """Materialize Home/End targets only for the column being navigated."""
+
+    def __init__(self, layout):
+        self.layout = layout
+
+    def __getitem__(self, column):
+        layout = self.layout
+        first = layout._column_starts[column]
+        count = layout._caret_count(column)
+        return list(zip(layout._column_offsets[column], layout.boundaries[first:first + count]))
+
+
 class VerticalLayout:
     """Vertical graphemes, optionally flowing into columns at wrap_height."""
 
@@ -90,65 +114,94 @@ class VerticalLayout:
         self.cell_height = max(8, int(math.ceil(em * 1.08)))
         self.column_width = max(10, int(math.ceil(em * 1.45)))
         limit = max(self.cell_height, wrap_height - self.padding * 2 - 2) if wrap_height else None
-        self.glyphs = []
-        self._positions = {0: (0, 0.0)}
-        column, offset = 0, 0.0
-        longest = 0.0
-        for cluster, start, end in graphemes(text):
+
+        # Offsets include the bottom of the final glyph. On soft wraps the
+        # caret at that boundary belongs to the first row of the next column.
+        self._column_offsets = []
+        if _CELL_TEXT.fullmatch(text):
+            self._clusters = text
+            self.boundaries = range(len(text) + 1)
+            self._column_starts = []
+            capacity = int(limit // self.cell_height) if limit else len(text) + 1
+            start = 0
+            for line in text.split("\n"):
+                # A trailing or consecutive LF still owns a caret column.
+                for index in range(0, max(1, len(line)), capacity):
+                    length = min(len(line) - index, capacity)
+                    self._column_starts.append(start + index)
+                    self._column_offsets.append(range(0, (length + 1) * self.cell_height, self.cell_height))
+                start += len(line) + 1
+        else:
+            self._layout_mixed(metrics, limit)
+
+        self.columns = len(self._column_offsets)
+        self.width = self.columns * self.column_width + self.padding * 2
+        longest = max(offsets[-1] for offsets in self._column_offsets)
+        self.height = int(math.ceil(max(self.cell_height, longest))) + self.padding * 2 + 2
+        self._column_bounds = {}
+        self.text_bounds = QRectF()
+        for col, offsets in enumerate(self._column_offsets):
+            if len(offsets) > 1:
+                bounds = QRectF(self._column_x(col), self.padding, self.cell_height, offsets[-1])
+                self._column_bounds[col] = bounds
+                self.text_bounds = self.text_bounds.united(bounds)
+
+    def _layout_mixed(self, metrics, limit):
+        self._clusters = []
+        self.boundaries = [0]
+        self._column_starts = [0]
+        offsets = [0.0]
+        advances = {}
+        for cluster, _, end in graphemes(self.text):
+            self._clusters.append(cluster)
+            self.boundaries.append(end)
             if cluster in ("\n", "\r", "\r\n", "\u2029"):
-                self._positions[start] = (column, offset)
-                column += 1
-                offset = 0.0
-                self._positions[end] = (column, offset)
+                self._column_offsets.append(offsets)
+                self._column_starts.append(len(self._clusters))
+                offsets = [0.0]
                 continue
             if cluster == "\t":
                 advance = self.cell_height * 2
             elif cluster == " ":
                 advance = self.cell_height / 2
             elif rotated_grapheme(cluster) and cluster[0] not in _SIDEWAYS:
-                advance = max(2.0, metrics.horizontalAdvance(cluster))
+                if cluster not in advances:
+                    advances[cluster] = max(2.0, metrics.horizontalAdvance(cluster))
+                advance = advances[cluster]
             else:
-                advance = float(self.cell_height)
-            if limit is not None and offset and offset + advance > limit:
-                column += 1
-                offset = 0.0
-            self._positions[start] = (column, offset)
-            self.glyphs.append(VerticalGlyph(cluster, start, end, column, offset / self.cell_height,
-                                             QRectF(0, self.padding + offset, self.cell_height, advance)))
-            offset += advance
-            longest = max(longest, offset)
-            self._positions[end] = (column, offset)
-        self.columns = column + 1
-        self.width = self.columns * self.column_width + self.padding * 2
-        self.height = int(math.ceil(max(self.cell_height, longest))) + self.padding * 2 + 2
-        for glyph in self.glyphs:
-            glyph.rect.moveLeft(self._column_x(glyph.column))
-        self.boundaries = sorted(self._positions)
-        self._column_positions = {}
-        self._column_glyphs = {}
-        for position, (col, y) in self._positions.items():
-            self._column_positions.setdefault(col, []).append((y, position))
-        for glyph in self.glyphs:
-            self._column_glyphs.setdefault(glyph.column, []).append(glyph)
-        self._column_offsets = {col: [y for y, _ in positions]
-                                for col, positions in self._column_positions.items()}
-        self._column_bottoms = {col: [glyph.rect.bottom() for glyph in glyphs]
-                                for col, glyphs in self._column_glyphs.items()}
-        # Cache bounds while constructing the layout. Overflow hints must not
-        # scan a manuscript's glyphs on each caret move or paint.
-        self._column_bounds = {}
-        self.text_bounds = QRectF()
-        for col, glyphs in self._column_glyphs.items():
-            bounds = glyphs[0].rect.united(glyphs[-1].rect)
-            self._column_bounds[col] = bounds
-            self.text_bounds = self.text_bounds.united(bounds)
+                advance = self.cell_height
+            if limit is not None and offsets[-1] and offsets[-1] + advance > limit:
+                self._column_offsets.append(offsets)
+                self._column_starts.append(len(self._clusters) - 1)
+                offsets = [0.0]
+            offsets.append(offsets[-1] + advance)
+        self._column_offsets.append(offsets)
+
+    def _caret_count(self, column):
+        if column + 1 == self.columns:
+            return len(self._column_offsets[column])
+        return self._column_starts[column + 1] - self._column_starts[column]
+
+    @property
+    def _column_positions(self):
+        return _ColumnPositions(self)
+
+    @property
+    def _positions(self):
+        return {position: (col, y) for col in range(self.columns)
+                for y, position in self._column_positions[col]}
+
+    @property
+    def glyphs(self):
+        return list(self.glyphs_in_rect(self.text_bounds))
 
     def _column_x(self, column):
         return self.width - self.padding - (column + 1) * self.column_width + (self.column_width - self.cell_height) / 2
 
     def position_location(self, position):
         index = max(0, bisect.bisect_right(self.boundaries, max(0, position)) - 1)
-        return self._positions[self.boundaries[index]]
+        column = bisect.bisect_right(self._column_starts, index) - 1
+        return column, self._column_offsets[column][index - self._column_starts[column]]
 
     def caret(self, position):
         column, offset = self.position_location(position)
@@ -159,10 +212,14 @@ class VerticalLayout:
         return self._nearest_position(column, point.y() - self.padding, 0)
 
     def _nearest_position(self, column, offset, fallback):
-        positions = self._column_positions.get(column, [])
-        index = bisect.bisect_left(self._column_offsets.get(column, []), offset)
-        choices = [(abs(y - offset), position) for y, position in positions[max(0, index - 1):index + 1]]
-        return min(choices)[1] if choices else fallback
+        if not 0 <= column < self.columns:
+            return fallback
+        offsets = self._column_offsets[column]
+        count = self._caret_count(column)
+        index = bisect.bisect_left(offsets, offset, 0, count)
+        if index == count or (index and offset - offsets[index - 1] <= offsets[index] - offset):
+            index -= 1
+        return self.boundaries[self._column_starts[column] + index]
 
     def adjacent_column(self, position, delta):
         column, offset = self.position_location(position)
@@ -170,21 +227,25 @@ class VerticalLayout:
         return self._nearest_position(target, offset, position)
 
     def glyphs_in_rect(self, rect):
-        """Visit only exposed columns and glyph rows, including very long lines."""
+        """Allocate glyphs only for exposed columns and rows, never for the full text."""
         rect = QRectF(rect)
         if rect.isEmpty():
             return
         first = max(0, int(math.floor((self.width - self.padding - rect.right()) / self.column_width)) - 1)
         last = min(self.columns - 1, int(math.floor((self.width - self.padding - rect.left()) / self.column_width)) + 1)
         for column in range(first, last + 1):
-            glyphs = self._column_glyphs.get(column, [])
-            start = bisect.bisect_left(self._column_bottoms.get(column, []), rect.top())
-            for index in range(start, len(glyphs)):
-                glyph = glyphs[index]
-                if glyph.rect.top() > rect.bottom():
-                    break
-                if glyph.rect.intersects(rect):
-                    yield glyph
+            bounds = self._column_bounds.get(column)
+            if bounds is None or not bounds.intersects(rect):
+                continue
+            offsets = self._column_offsets[column]
+            start = max(0, bisect.bisect_right(offsets, rect.top() - self.padding) - 1)
+            stop = min(len(offsets) - 1, bisect.bisect_left(offsets, rect.bottom() - self.padding))
+            for row in range(start, stop):
+                index = self._column_starts[column] + row
+                offset = offsets[row]
+                cell = QRectF(bounds.left(), self.padding + offset, self.cell_height, offsets[row + 1] - offset)
+                yield VerticalGlyph(self._clusters[index], self.boundaries[index], self.boundaries[index + 1],
+                                    column, offset / self.cell_height, cell)
 
     def overflow_directions(self, visible):
         """Hidden text, ignoring padding; vertical hints concern exposed columns."""
@@ -249,6 +310,9 @@ class _TextEngine(QPlainTextEdit):
 
 
 class VerticalEditor(QWidget):
+    # Leave a steady, visible caret while reading. In particular, avoid
+    # waking the GUI to lay out/paint the same text indefinitely.
+    BLINK_SECONDS = 10
     textEdited = pyqtSignal(str)
     textChanged = pyqtSignal()
     cursorPositionChanged = pyqtSignal()
@@ -270,6 +334,7 @@ class VerticalEditor(QWidget):
         self._setting = False
         self._last_text = ""
         self._processing_input_method = False
+        self._native_preedit = False
         self._pending_cursor = False
         self._input_update_depth = 0
         self._input_update_pending = False
@@ -288,8 +353,8 @@ class VerticalEditor(QWidget):
         self._content_width = None
         self._content_offset = QPoint()
         self._blink_visible = True
+        self._blink_until = 0
         self._blink = QTimer(self)
-        self._blink.setInterval(max(200, QApplication.cursorFlashTime() // 2))
         self._blink.timeout.connect(self._blink_cursor)
         self._engine.textChanged.connect(self._text_changed)
         self._engine.cursorPositionChanged.connect(self._cursor_changed)
@@ -318,7 +383,7 @@ class VerticalEditor(QWidget):
     def _cursor_changed(self):
         if not self._moving_column:
             self.reset_column_goal()
-        self._blink_visible = True
+        self._restart_blink()
         if self._processing_input_method or self.text() != self._last_text:
             # Qt reports the new cursor before textChanged. Scrolling now uses
             # the previous document extent, then scrolls again after layout.
@@ -352,13 +417,17 @@ class VerticalEditor(QWidget):
         if not self.preedit:
             return self.text()
         position = self.cursorPosition()
-        return utf16_slice(self.text(), 0, position) + self.preedit + utf16_slice(self.text(), position)
+        text = self.text()
+        return utf16_slice(text, 0, position) + self.preedit + utf16_slice(text, position)
 
     def _layout(self, height=None):
-        text = self._display_text()
-        key = (text, self.font().toString(), self.wrap_height)
+        # Geometry, the IME and painting ask repeatedly during the same edit.
+        # Check the revision first so they do not each copy the manuscript.
+        font = self.font()
+        key = (self.document().revision(), font.toString(), self.wrap_height, self.preedit,
+               self.cursorPosition() if self.preedit else None)
         if self._cache is None or self._cache[0] != key:
-            self._cache = (key, VerticalLayout(text, self.font(), wrap_height=self.wrap_height))
+            self._cache = (key, VerticalLayout(self._display_text(), font, wrap_height=self.wrap_height))
         return self._cache[1]
 
     def needed_width(self, height=None):
@@ -406,6 +475,7 @@ class VerticalEditor(QWidget):
     def setText(self, text):
         self.reset_column_goal()
         self._setting = True
+        self._native_preedit = False
         self.preedit = ""
         self.composing = False
         self._cache = None
@@ -480,6 +550,7 @@ class VerticalEditor(QWidget):
         self._cache = None
         self.reset_column_goal()
         self._engine.setDocument(document)
+        self._native_preedit = False
         self._last_text = self.text()
 
     def undo(self):
@@ -499,7 +570,13 @@ class VerticalEditor(QWidget):
         super().setFont(font)
         if hasattr(self, "_engine"):
             self.reset_column_goal()
-            self._engine.setFont(font)
+            # The hidden editor supplies only editing and undo. Do not
+            # search fallback fonts and shape a second, horizontal copy of
+            # each paragraph there. The visible painter uses the real font.
+            hidden = QFont(font)
+            hidden.setStyleStrategy(font.styleStrategy() | QFont.NoFontMerging | QFont.PreferNoShaping)
+            self._engine.setFont(hidden)
+            self.document().setDefaultFont(hidden)
             self._cache = None
             self.layoutChanged.emit()
             self._update_input_method()
@@ -609,11 +686,19 @@ class VerticalEditor(QWidget):
                 # Qt commonly supplies an invalid QVariant here. PyQt5's
                 # conversion of that optional Cursor.value can segfault; the
                 # surrounding text color is the documented default.
-        self._processing_input_method = True
-        try:
-            self._engine.process_input_method(event)
-        finally:
-            self._processing_input_method = False
+        self._restart_blink()
+        # We paint the preedit ourselves. Sending each change of kana or
+        # conversion candidate to the hidden horizontal editor also reshapes
+        # the entire paragraph. Qt still owns all edits and selection changes.
+        if (event.commitString() or event.replacementStart() or event.replacementLength()
+                or self.hasSelectedText() or self._native_preedit
+                or any(attr.type == QInputMethodEvent.Selection for attr in self._preedit_attributes)):
+            self._processing_input_method = True
+            try:
+                self._engine.process_input_method(event)
+                self._native_preedit = bool(self.preedit)
+            finally:
+                self._processing_input_method = False
         # Commit/cursor/preedit notifications describe one atomic IME event.
         self._text_changed()
         original.accept()
@@ -738,8 +823,7 @@ class VerticalEditor(QWidget):
 
     def focusInEvent(self, event):
         super().focusInEvent(event)
-        self._blink_visible = True
-        self._blink.start()
+        self._restart_blink()
         self._update_input_method()
         self.update()
 
@@ -748,7 +832,20 @@ class VerticalEditor(QWidget):
         super().focusOutEvent(event)
         self.update()
 
+    def _restart_blink(self):
+        self._blink_visible = True
+        flash = QApplication.cursorFlashTime()
+        if flash <= 0 or not self.hasFocus() or (self.preedit and not self._preedit_cursor_visible):
+            self._blink.stop()
+            return
+        self._blink_until = time.monotonic() + self.BLINK_SECONDS
+        self._blink.start(max(200, flash // 2))
+
     def _blink_cursor(self):
+        if time.monotonic() >= self._blink_until:
+            self._blink.stop()
+            if self._blink_visible:
+                return
         self._blink_visible = not self._blink_visible
         self.update(self.caret_rect().adjusted(-1, -1, 1, 1))
 

@@ -107,6 +107,20 @@ class BatteryMenuTests(unittest.TestCase):
         self.assertLessEqual(menu.width(), 1024)
         self.assertFalse(label.isEnabled())
 
+    def test_rk818_reference_and_voltage_label_fits_dm200_menu(self):
+        from pomera.battery import BatteryReading, BatteryStatus
+        self.window.showNormal()
+        self.window.resize(1024, 600)
+        self.reader.return_value = BatteryStatus((BatteryReading(
+            "BATTERY", None, "Discharging", 3750000,
+            reference=100, note="電荷異常・電流不整合"),))
+        menu = self.open_menu()
+        label = self.window.battery_action
+        self.assertEqual(label.text(), "バッテリー残量：参考100%（電荷異常・電流不整合・3.750V・電池使用中）")
+        self.assertTrue(menu.rect().contains(menu.actionGeometry(label)))
+        self.assertLessEqual(menu.width(), 1024)
+        self.assertFalse(label.isEnabled())
+
     def test_open_menu_updates_charging_without_reopening_or_losing_selection(self):
         self.reader.return_value = SimpleNamespace(menu_text="バッテリー残量：77%（バッテリー使用中）")
         self.window.battery_refresh_timer.setInterval(30)

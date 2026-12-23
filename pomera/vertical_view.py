@@ -151,10 +151,20 @@ class VerticalOutlineView(OutlineView):
         # The larger clickable empty field is not manuscript content.
         return width, 48 + self.display_depth(depth, node_id) * self.indent + height
 
+    def _set_row_bottom(self, row, bottom):
+        self._row_bottoms[row] = bottom
+        # A change in one column can only affect suffixes starting at
+        # that column or earlier. Stop as soon as a maximum is unchanged.
+        if self._pan_bottoms is not None:
+            for index in range(row, -1, -1):
+                extent = max(self._row_bottoms[index], self._pan_bottoms[index + 1])
+                if extent == self._pan_bottoms[index]:
+                    break
+                self._pan_bottoms[index] = extent
+
     def _refresh_item_scroll_extent(self, node_id):
         row = self.row_lookup[node_id]
-        self._row_bottoms[row] = self.row_extent(node_id, self.rows[row][1])[1]
-        self._pan_bottoms = None
+        self._set_row_bottom(row, self.row_extent(node_id, self.rows[row][1])[1])
         self._update_vertical_pan_range()
 
     def _update_vertical_pan_range(self):
@@ -347,8 +357,7 @@ class VerticalOutlineView(OutlineView):
             width, bottom = self.row_extent(self.edit_id, depth)
             delta = width - self.widths[row]
             self.widths[row] = width
-            self._row_bottoms[row] = bottom
-            self._pan_bottoms = None
+            self._set_row_bottom(row, bottom)
             if delta:
                 for index in range(row + 1, len(self.offsets)):
                     self.offsets[index] += delta

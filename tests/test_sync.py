@@ -85,6 +85,54 @@ class SyncTests(unittest.TestCase):
             self.assertEqual(result.updated_paths, [])
             self.assertFalse(result.errors, result.errors)
 
+    def test_idle_sync_does_not_reopen_clean_manuscripts_or_write_state(self):
+        doc_id, path_a, path_b = self.initial_pair()
+        self.assertFalse(self.a.sync().errors)
+        with patch.object(self.a, "_snapshot", wraps=self.a._snapshot) as snapshot, \
+                patch.object(AtomicStore, "_replace_bytes", wraps=AtomicStore._replace_bytes) as replace:
+            for _ in range(3):
+                self.assertFalse(self.a.sync().errors)
+            snapshot.assert_not_called()
+            replace.assert_not_called()
+        # A new remote head must bypass the idle shortcut and recheck local bytes.
+        self.edit(path_b, "別の端末の編集")
+        self.assertEqual(self.b.sync().published, 1)
+        self.transfer(self.b, self.a)
+        self.assertEqual(self.a.sync().updated_paths, [path_a])
+        self.assertEqual(self.text(path_a), "別の端末の編集")
+        self.assertEqual(self.a.bindings[doc_id]["base"], self.b.bindings[doc_id]["base"])
+
+    def test_idle_sync_restores_missing_settings_without_republishing(self):
+        self.initial_pair()
+        self.assertFalse(self.a.sync().errors)
+        saved = self.a.state_path.read_bytes()
+        self.a.state_path.unlink()
+        result = self.a.sync()
+        self.assertFalse(result.errors)
+        self.assertEqual(result.published, 0)
+        self.assertEqual(self.a.state_path.read_bytes(), saved)
+
+    def test_idle_cache_detects_replacement_with_unchanged_time_and_size(self):
+        doc_id, path_a, _ = self.initial_pair()
+        before = path_a.stat()
+        self.edit(path_a, "追記")
+        self.assertEqual(before.st_size, path_a.stat().st_size)
+        os.utime(path_a, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertEqual(self.a.sync().published, 1)
+        self.assertEqual(self.a.bindings[doc_id]["title"], "物語")
+        self.a.register(path_a, "改題")
+        self.assertEqual(self.a.sync().published, 1)
+
+    def test_failed_state_write_retries_even_if_revision_was_already_published(self):
+        doc_id, path_a, _ = self.initial_pair()
+        self.edit(path_a, "書き出し後に設定保存だけ失敗")
+        with patch.object(AtomicStore, "_replace_bytes", side_effect=OSError("full")):
+            self.assertTrue(self.a.sync().errors)
+        self.assertFalse(self.a.sync().errors)
+        restarted = SyncEngine(self.a.state_dir, self.a.exchange_dir)
+        self.assertEqual(restarted.bindings[doc_id], self.a.bindings[doc_id])
+        self.assertEqual(restarted.sync().published, 0)
+
     def test_concurrent_edits_keep_both_and_explicit_resolution_converges(self):
         doc_id, path_a, path_b = self.initial_pair()
         self.edit(path_a, "Macの編集")

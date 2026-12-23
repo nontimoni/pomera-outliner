@@ -105,6 +105,18 @@ class HorizontalRenderingTests(unittest.TestCase):
         self.assertTrue(document.call_args_list)
         self.assertEqual({call.args[0] for call in document.call_args_list}, {self.second})
 
+    def test_unwrapped_typing_uses_live_layout_and_refreshes_inactive_copy_on_departure(self):
+        self.window.set_wrap_lines(False)
+        self.view.begin_edit(self.first)
+        with patch.object(self.view, "field_document", wraps=self.view.field_document) as document:
+            self.view.title_edit.insert("追記")
+            self.app.processEvents()
+            self.assertNotIn((self.first, "text"), [call.args for call in document.call_args_list])
+        updated = self.view.title_edit.text()
+        self.assertIn("追記", updated)
+        self.view.begin_edit(self.second)
+        self.assertEqual(self.view.field_document(self.first, "text").toPlainText(), updated)
+
     def test_arrow_item_movement_keeps_unrelated_row_and_page_stationary(self):
         self.outline.set_note(self.first, "")
         for wrapped in (False, True):

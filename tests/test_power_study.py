@@ -89,6 +89,24 @@ class TestPowerStudy(unittest.TestCase):
         self.assertEqual(self.study.reports[0]["reason"], "external_power_or_status")
         self.assertNotIn("mean_ma", self.study.reports[0])
 
+    def test_flat_counter_preserves_readings_but_does_not_report_zero_draw(self):
+        for target, success in (("awake", 2), ("sleep_cycle", 3)):
+            with self.subTest(target=target):
+                a = ps.point(sample(0, 4200000))
+                b = ps.point(sample(1000, 4200000, success))
+                report = ps.compare(a, b, target, {})
+                self.assertEqual(report["reason"], "charge_unchanged")
+                self.assertEqual(report["after"], b)
+                self.assertEqual(report["group"], "inconclusive")
+                self.assertNotIn("mean_ma", report)
+
+    def test_missing_wifi_at_both_ends_is_not_a_known_radio_state(self):
+        a = ps.point(dict(sample(0, 1800000), wlan_blocks=[]))
+        b = ps.point(dict(sample(901, 1750000), wlan_blocks=[]))
+        report = ps.compare(a, b, "awake", {})
+        self.assertEqual(report["reason"], "wifi_unknown")
+        self.assertNotIn("mean_ma", report)
+
     def test_caps_and_queue_replay_after_restart(self):
         self.start()
         for i in range(5):

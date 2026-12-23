@@ -156,6 +156,34 @@ class SyncGuiTests(unittest.TestCase):
             self.controller._network_task = None
             self.controller._stop_requested = False
 
+    def test_periodic_sync_defers_until_editor_autosaves_then_publishes(self):
+        self.enable_pair()
+        self.window.view.title_edit.insert("入力途中")
+        self.assertTrue(self.window.timer.isActive())
+        with patch.object(self.controller.engine, "sync", wraps=self.controller.engine.sync) as sync:
+            self.controller.timer.timeout.emit()
+            sync.assert_not_called()
+            self.assertTrue(self.controller._deferred.isActive())
+            self.assertEqual(self.text(self.store.load()), "初稿")
+            self.window.timer.timeout.emit()
+            self.controller._deferred.timeout.emit()
+            sync.assert_called_once()
+            self.assertFalse(self.controller._deferred.isActive())
+            self.assertEqual(self.controller.result.published, 1)
+
+    def test_idle_network_status_is_lazy_but_new_revisions_request_scan(self):
+        self.enable_pair()
+        self.controller.network = {"running": True}
+        self.controller._scan_pending = False
+        with patch.object(self.controller, "_poll_network") as poll:
+            self.controller.timer.timeout.emit()
+            poll.assert_not_called()
+            self.edit_local("新しい版")
+            self.assertTrue(self.window.save())
+            self.controller.timer.timeout.emit()
+            self.assertTrue(self.controller._scan_pending)
+            poll.assert_called_once()
+
     def test_remote_updates_reload_active_and_inactive_tabs_without_stale_save(self):
         second = self.make_outline(self.local / "別の原稿.json", "別の初稿")
         self.assertTrue(self.window.open_path(second.path))

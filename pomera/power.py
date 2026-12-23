@@ -151,6 +151,9 @@ class IdleSleepController(QObject):
 
     failed = pyqtSignal(str)
     SETTING = "power/idle_minutes"
+    # Keep enough heartbeats to detect missed resume notifications (a gap
+    # over 10 seconds), but only check every second near the idle deadline.
+    CHECK_SECONDS = 5
     INPUT_EVENTS = frozenset((QEvent.KeyPress, QEvent.KeyRelease, QEvent.InputMethod,
                              QEvent.MouseButtonPress, QEvent.MouseButtonRelease,
                              QEvent.MouseButtonDblClick, QEvent.MouseMove, QEvent.Wheel,
@@ -173,7 +176,7 @@ class IdleSleepController(QObject):
         self._closed = False
         self.timer = QTimer(self)
         self._sleeping = False
-        self.timer.setInterval(1000)
+        self.timer.setInterval(1000 * self.CHECK_SECONDS)
         self.timer.timeout.connect(self._timer_tick)
         self._sync_timer()
         QApplication.instance().installEventFilter(self)
@@ -196,7 +199,7 @@ class IdleSleepController(QObject):
     def _sync_timer(self):
         self._last_tick = self.clock()
         if self.minutes and self.supported and not self._sleeping and not self._closed:
-            self.timer.start()
+            self.timer.start(1000 * self.CHECK_SECONDS)
         else:
             self.timer.stop()
 
@@ -214,11 +217,22 @@ class IdleSleepController(QObject):
         # Don't infer inactivity from a long gap with no Qt event processing.
         if gap > 10 or gap < 0:
             self.record_activity()
-            return
-        self.poll()
+        else:
+            self.poll()
+        if self.timer.isActive():
+            # Compare before converting the timeout to float or timer units.
+            # The stored number of minutes may be arbitrarily large.
+            near = now - self.last_activity + self.CHECK_SECONDS >= self.minutes * 60
+            delay = 1000 if near and not self._attempted else 1000 * self.CHECK_SECONDS
+            if self.timer.interval() != delay:
+                self.timer.setInterval(delay)
 
     def record_activity(self):
         self.last_activity = self.clock()
+        if self._attempted:
+            # Once we tried to suspend, no timer is needed until input
+            # resumes. A denied request must not itself cause another one.
+            self._sync_timer()
         self._attempted = False
 
     def _owns(self, watched):
@@ -273,6 +287,7 @@ class IdleSleepController(QObject):
         if self._closed or self._sleeping or self._busy:
             return False
         self._attempted = True
+        self.timer.stop()
         if not self.supported:
             self.failed.emit("このスリープ機能は、systemdを使うLinuxで利用できます。")
             return False
@@ -291,6 +306,7 @@ class IdleSleepController(QObject):
 
     def _finished(self, success, message):
         self._busy = False
+        self.timer.stop()
         self.last_activity = self.clock()
         # A successful request is only an OS request, not proof of hardware
         # sleep/resume. After either result, require fresh activity to retry.

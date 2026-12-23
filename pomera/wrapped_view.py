@@ -195,10 +195,18 @@ class WrappedOutlineView(OutlineView):
 
     def field_height(self, node_id, field):
         minimum = self.title_height if field == "text" else self.note_line
-        height = math.ceil(self.field_document(node_id, field).size().height()) + 8
         if node_id == self.edit_id and field == self.edit_field:
             editor = self.title_edit if field == "text" else self.note_edit
-            height = max(height, editor.needed_height() + 4)
+            height = editor.needed_height() + 4
+            # The native editor already laid out the visible line, including
+            # IME preedit. Don't build a second, hidden QTextDocument on
+            # every keystroke. Wrapped fields still need the target width
+            # before the editor has been placed after a resize.
+            if not self.wrapped and not self.loading and self._loaded_field == (node_id, field):
+                return max(minimum, height)
+        else:
+            height = 0
+        height = max(height, math.ceil(self.field_document(node_id, field).size().height()) + 8)
         return max(minimum, height)
 
     def node_width(self, node_id, depth):
@@ -533,17 +541,18 @@ class WrappedOutlineView(OutlineView):
                 break
             x = 48 + self.display_depth(depth, node_id) * self.indent - self.horizontalScrollBar().value()
             for field in ("text", "note"):
-                height = self.field_height(node_id, field)
                 if field == "note" and not (self.outline.nodes[node_id].note or (node_id, field) == self._loaded_field):
                     continue
+                height = self.field_height(node_id, field)
                 rect = QRect(x, y, self.field_width(depth, node_id), height)
                 visible = rect.intersected(viewport)
                 if visible.height() >= 10 and visible.width() >= 20:
-                    scroll = min(self.item_scroll(node_id, field), self.item_scroll_maximum(node_id, field))
+                    maximum = self.item_scroll_maximum(node_id, field)
+                    scroll = min(self.item_scroll(node_id, field), maximum)
                     bg = colors["active" if node_id == self.edit_id else "background"]
                     for direction, show, point in (
                         ("left", scroll > 0 or rect.left() < 0, QPoint(max(0, visible.left() - 24), visible.top())),
-                        ("right", scroll < self.item_scroll_maximum(node_id, field) or rect.right() > viewport.right(), QPoint(min(viewport.width() - 10, visible.right() + 3), visible.top())),
+                        ("right", scroll < maximum or rect.right() > viewport.right(), QPoint(min(viewport.width() - 10, visible.right() + 3), visible.top())),
                         ("up", rect.top() < 0, QPoint(min(viewport.width() - 10, visible.right() + 3), visible.top() + 10)),
                         ("down", rect.bottom() > viewport.bottom(), QPoint(min(viewport.width() - 10, visible.right() + 3), visible.bottom() - 9)),
                     ):

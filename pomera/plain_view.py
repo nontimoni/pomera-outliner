@@ -80,7 +80,9 @@ class PlainView(QAbstractScrollArea):
         font = QFont(QApplication.font())
         font.setPointSize(size)
         self.editor.setFont(font)
-        self.editor.document().setDefaultFont(font)
+        if not self.vertical:
+            # Restore the visible font on the shared document after F4.
+            self.editor.document().setDefaultFont(font)
         self.ensure_caret()
 
     def page_rect(self):

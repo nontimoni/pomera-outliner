@@ -51,7 +51,10 @@ class SyncController(QObject):
         self.device_name = window.settings.value("sync/device_name", "Mac" if sys.platform == "darwin" else "DM200")
         self.timer = QTimer(self)
         self.timer.setInterval(15000)
-        self.timer.timeout.connect(self.run_once)
+        self.timer.timeout.connect(self._auto_sync)
+        self._deferred = QTimer(self)
+        self._deferred.setSingleShot(True)
+        self._deferred.timeout.connect(self._auto_sync)
         if self.enabled:
             QTimer.singleShot(0, self.start)
 
@@ -96,6 +99,7 @@ class SyncController(QObject):
 
     def stop(self):
         self.timer.stop()
+        self._deferred.stop()
         self.enabled = False
         self.window.settings.setValue("sync/enabled", False)
         self.window.settings.sync()
@@ -249,9 +253,20 @@ class SyncController(QObject):
             self._reload_paths(self._pending_reloads)
         return path not in self._pending_reloads
 
-    def run_once(self, checked=False, request_network=True):
+    def _auto_sync(self):
+        # A periodic tick must not turn an in-progress keystroke into a
+        # blocking SD save. Let the editor's own autosave timer finish first.
+        if not self.enabled or self._closed:
+            return
+        if self.window.dirty and self.window.timer.isActive():
+            self._deferred.start(1000)
+            return
+        self.run_once(automatic=True)
+
+    def run_once(self, checked=False, request_network=True, *, automatic=False):
         if not self.enabled or self.engine is None or self._busy or self._closed:
             return False
+        self._deferred.stop()
         self._busy = True
         try:
             if not self._flush_open_documents():
@@ -264,7 +279,11 @@ class SyncController(QObject):
                 self.window.tabs.setTabText(index, ("● " if state.dirty else "") + title)
             self.window.update_status()
             self._scan_pending = self._scan_pending or bool(self.result.published)
-            if request_network and self.network.get("running"):
+            # Syncthing transfers files independently. Its REST status is
+            # only displayed in the sync dialog; never suppress a new scan.
+            visible = self.dialog is not None and self.dialog.isVisible()
+            if (request_network and self.network.get("running")
+                    and (not automatic or self._scan_pending or visible)):
                 self._poll_network()
             self._announce(self._summary())
             return not self.result.errors and not self._pending_reloads
@@ -352,6 +371,8 @@ class SyncController(QObject):
         self.dialog.show()
         self.dialog.raise_()
         self.dialog.activateWindow()
+        if self.enabled and self.network.get("running"):
+            self._poll_network()
 
     def open_conflict_copy(self, path, title):
         """Inspect an editable copy without changing the retained revision."""
@@ -375,6 +396,7 @@ class SyncController(QObject):
 
     def close(self):
         self.timer.stop()
+        self._deferred.stop()
         if self.enabled and self.engine is not None:
             self.run_once(request_network=False)
         self._closed = True

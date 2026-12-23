@@ -101,6 +101,46 @@ class IdleSleepTests(unittest.TestCase):
     def key(self, target=None):
         self.app.sendEvent(target or self.editor, QKeyEvent(QEvent.KeyPress, Qt.Key_A, Qt.NoModifier, "a"))
 
+    def test_idle_timer_reduces_polling_and_finishes_at_the_configured_deadline(self):
+        self.controller.set_minutes(10)
+        timer = self.controller.timer
+        checks = 0
+        started = self.now
+        while timer.isActive() and checks < 600:
+            self.now += timer.interval() / 1000
+            timer.timeout.emit()
+            checks += 1
+        self.assertEqual(self.now - started, 600)
+        self.assertLessEqual(checks, 125)
+        self.assertEqual(self.backend.requests, 1)
+        self.backend.finished.emit(False, "denied")
+        self.assertFalse(timer.isActive())
+        self.now += 3600
+        self.key()
+        self.assertTrue(timer.isActive())
+        self.assertEqual(timer.interval(), 5000)
+        self.advance(599)
+        self.assertEqual(self.backend.requests, 1)
+        self.advance(1)
+        self.assertEqual(self.backend.requests, 2)
+
+    def test_key_near_deadline_and_large_timeouts_return_to_slow_checks(self):
+        self.controller.set_minutes(1)
+        timer = self.controller.timer
+        for _ in range(11):
+            self.now += 5
+            timer.timeout.emit()
+        self.assertEqual(timer.interval(), 1000)
+        self.key()
+        self.now += 1
+        timer.timeout.emit()
+        self.assertEqual(timer.interval(), 5000)
+        self.controller.set_minutes(10**400)
+        self.now += 5
+        timer.timeout.emit()
+        self.assertEqual(timer.interval(), 5000)
+        self.assertEqual(self.backend.requests, 0)
+
     def test_sleep_stops_expired_timer_and_resume_restarts_whole_interval(self):
         self.controller.set_minutes(1)
         self.assertTrue(self.controller.timer.isActive())
@@ -222,8 +262,10 @@ class IdleSleepTests(unittest.TestCase):
         self.advance(600)
         self.prepare.assert_called_once()
         self.assertEqual(self.backend.requests, 0)
+        self.assertFalse(self.controller.timer.isActive())
         self.prepare.return_value = True
         self.key()
+        self.assertTrue(self.controller.timer.isActive())
         self.advance(60)
         self.assertEqual(self.backend.requests, 1)
 

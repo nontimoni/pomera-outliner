@@ -102,6 +102,11 @@ def _raw_digest(files):
     return _sha(_json({name: _sha(payload) for name, payload in files.items()}))
 
 
+def _identity(metadata):
+    # Include the change time: file copies can preserve size and mtime.
+    return (metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns)
+
+
 @dataclass
 class SyncResult:
     updated_paths: list = field(default_factory=list)
@@ -142,12 +147,15 @@ class SyncEngine:
         self.state_path = self.state_dir / "sync-state.json"
         self.recovery_path = self.state_dir / "sync-recovery.json"
         self._cache = {}
+        self._clean = {}
+        self._stored_state = None
         self._recover()
         self.bindings = {}
         self.device_id = uuid4().hex
         self.device_name = device_name or "この端末"
         if self.state_path.exists():
-            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+            self._stored_state = self.state_path.read_bytes()
+            data = json.loads(self._stored_state.decode("utf-8"))
             if not isinstance(data, dict) or data.get("version") != 1 or not ID.fullmatch(str(data.get("device_id", ""))):
                 raise ValueError("同期の端末設定が不正です。原稿は変更していません。")
             if not isinstance(data.get("bindings"), dict) or not _text(data.get("device_name"), 128):
@@ -167,14 +175,24 @@ class SyncEngine:
         self._save_state()
 
     def _save_state(self):
-        AtomicStore._replace_bytes(self.state_path, _json({"version": 1, "device_id": self.device_id,
-                                                        "device_name": self.device_name, "bindings": self.bindings}) + b"\n")
+        payload = _json({"version": 1, "device_id": self.device_id,
+                         "device_name": self.device_name, "bindings": self.bindings}) + b"\n"
+        if self._stored_state == payload and self.state_path.is_file():
+            return
+        AtomicStore._replace_bytes(self.state_path, payload)
         _sync_directory(self.state_dir)
+        self._stored_state = payload
 
     def is_conflict_path(self, path):
         return Path(path).expanduser().resolve().is_relative_to(self.state_dir / "sync-conflicts")
 
     def title_for_path(self, path):
+        # Editor paths are normally already canonical. Avoid resolving every
+        # path component on the SD card on each textChanged notification.
+        key = str(path)
+        for binding in self.bindings.values():
+            if binding["path"] == key:
+                return binding["title"]
         target = _canonical(path)
         return next((b["title"] for b in self.bindings.values() if Path(b["path"]) == target), None)
 
@@ -236,8 +254,15 @@ class SyncEngine:
             metadata = source.stat()
             if not stat.S_ISREG(metadata.st_mode):
                 raise ValueError("ThinkDraw原稿内に通常のファイルではない項目があります。")
-            result[relative.as_posix()] = (metadata.st_ino, metadata.st_size, metadata.st_mtime_ns)
+            result[relative.as_posix()] = _identity(metadata)
         return result
+
+    def _local_identity(self, path):
+        if path.name == "root.md":
+            if path.parent.is_symlink():
+                raise ValueError("シンボリックリンクは同期対象にできません。")
+            return self._inventory(path.parent)
+        return _identity(path.lstat())
 
     @staticmethod
     def _read_source(path):
@@ -407,7 +432,7 @@ class SyncEngine:
             for path in sorted(directory.glob("*.pmsync")):
                 try:
                     metadata = path.stat()
-                    key = (metadata.st_ino, metadata.st_size, metadata.st_mtime_ns)
+                    key = _identity(metadata)
                     cached = self._cache.get(path)
                     if cached and cached[0] == key and not path.is_symlink():
                         revision = cached[1]
@@ -554,6 +579,8 @@ class SyncEngine:
     def sync(self):
         result = SyncResult()
         groups, invalid = self._scan(result)
+        if self._clean and not self.state_path.is_file():
+            self._clean.clear()
         for doc_id in sorted(set(groups) | set(self.bindings)):
             if doc_id in invalid:
                 continue
@@ -582,6 +609,18 @@ class SyncEngine:
                     result.imported_paths.append(path)
                     self._save_state()
                 path = Path(binding["path"])
+                # An idle pass must not parse every manuscript or materialize
+                # a temporary ThinkDraw vault. This shortcut is only for the
+                # exact local file(s) AND sole head already verified together.
+                # An incoming change always goes through a fresh snapshot and
+                # both raw-byte checks before a replacement.
+                identity = self._local_identity(path)
+                if len(heads) == 1 and self._clean.get(doc_id) == (heads[0].revision_id, identity):
+                    head = heads[0]
+                    if (head.revision_id == binding["base"] and head.title == binding["title"]
+                            and head.digest == binding["digest"] and head.kind == binding["kind"]):
+                        continue
+                self._clean.pop(doc_id, None)
                 local = self._snapshot(path)
                 if local.kind != binding["kind"]:
                     raise ValueError("同期原稿の種類が変わっています。")
@@ -616,6 +655,8 @@ class SyncEngine:
                     result.updated_paths.append(path)
                 binding["base"], binding["digest"], binding["title"] = head.revision_id, head.digest, head.title
                 self._save_state()
+                if head.digest == local.digest:
+                    self._clean[doc_id] = (head.revision_id, identity)
             except (OSError, ValueError, KeyError, TypeError, BadZipFile, UnicodeError, RuntimeError, EOFError, zlib.error) as error:
                 title = self.bindings.get(doc_id, {}).get("title", doc_id)
                 result.errors.append(title + ": " + str(error))

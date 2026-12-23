@@ -8,7 +8,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt5.QtCore import QEvent, Qt
-from PyQt5.QtGui import QInputMethodEvent
+from PyQt5.QtGui import QFont, QInputMethodEvent
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QMessageBox
 
@@ -162,6 +162,19 @@ class PlainWritingTests(unittest.TestCase):
             self.assertTrue(self.window.delete_item_action.isVisible())
             self.assertEqual(self.original.to_dict(), before)
         self.errors.assert_not_called()
+
+    def test_vertical_input_font_is_never_used_for_horizontal_display(self):
+        self.new("vertical")
+        self.editor.insert("漢字かな🙂")
+        for _ in range(2):
+            visible = self.editor.font().styleStrategy()
+            hidden = self.editor.document().defaultFont().styleStrategy()
+            self.assertTrue(hidden & QFont.NoFontMerging)
+            self.assertEqual(visible, self.app.font().styleStrategy())
+            self.key(Qt.Key_F4)
+            self.assertEqual(self.editor.document().defaultFont().styleStrategy(), visible)
+            self.assert_body("漢字かな🙂")
+            self.key(Qt.Key_F4)
 
     def test_f4_keeps_reversed_selection_unicode_and_undo_redo(self):
         for direction in ("vertical", "horizontal"):

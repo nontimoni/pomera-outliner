@@ -201,13 +201,15 @@ class RecentTabTests(unittest.TestCase):
         self.key()
         self.assertEqual(w._active_index, 2)
 
-    def test_ctrl_tab_keeps_order_and_f3_selection_updates_recent(self):
+    def test_ctrl_tab_toggles_previous_and_f3_selection_updates_recent(self):
         self.open_three()
         w = self.window
         w.tabs.setCurrentIndex(0)
-        self.key(Qt.ControlModifier)
-        self.assertEqual(w._active_index, 1)
-        self.key(Qt.ControlModifier)
+        for expected in (2, 0, 2):
+            self.key(Qt.ControlModifier)
+            self.assertEqual(w._active_index, expected)
+        self.app.sendEvent(w.view.title_edit, QKeyEvent(
+            QEvent.KeyPress, Qt.Key_Tab, Qt.ControlModifier, '', True))
         self.assertEqual(w._active_index, 2)
         self.key(Qt.ControlModifier | Qt.ShiftModifier)
         self.assertEqual(w._active_index, 1)

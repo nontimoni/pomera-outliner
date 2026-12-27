@@ -94,10 +94,10 @@ class TabPeekController(QObject):
             return False
         if kind == QEvent.KeyRelease and event.key() == Qt.Key_Control and not event.isAutoRepeat():
             self.end_switch(Qt.Key_Control)
-        sequential = (event.key() in (Qt.Key_Tab, Qt.Key_Backtab)
-                      and event.modifiers() in (Qt.ControlModifier, Qt.ControlModifier | Qt.ShiftModifier))
-        if sequential and kind in (QEvent.ShortcutOverride, QEvent.KeyPress):
-            # QAction still performs the normal tab-order switch. Reveal at
+        ctrl_switch = (event.key() in (Qt.Key_Tab, Qt.Key_Backtab)
+                       and event.modifiers() in (Qt.ControlModifier, Qt.ControlModifier | Qt.ShiftModifier))
+        if ctrl_switch and kind in (QEvent.ShortcutOverride, QEvent.KeyPress):
+            # QAction performs the actual switch. Reveal at
             # ShortcutOverride because a matched action consumes KeyPress.
             self.begin_switch(Qt.Key_Control)
         elif (kind == QEvent.KeyPress and event.key() not in

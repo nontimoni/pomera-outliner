@@ -995,6 +995,7 @@ class MainWindow(QMainWindow):
         self.linux_desktop_action = linux_menu.addAction("デスクトップへ", self.open_linux_desktop)
         self.wifi_controller = None
         self.idle_dim_action = None
+        self.lid_sleep_action = None
         if sys.platform.startswith('linux'):
             from .wifi_ui import WifiController
             self.wifi_controller = WifiController(self)
@@ -1006,9 +1007,14 @@ class MainWindow(QMainWindow):
             self.wake_recording_action.setCheckable(True)
             wake_supported = supported()
             if wake_supported:
+                from .lid_sleep import LidSleepGuard
                 self.idle_dim_action = view_menu.addAction("電池使用時、無操作1分で画面を暗くする")
                 self.idle_dim_action.setCheckable(True)
                 self.idle_dim_action.setChecked(self.settings.value("power/idle_dim", True, type=bool))
+                self.lid_sleep_action = view_menu.addAction("電池使用時、蓋を閉じたままならスリープを補助")
+                self.lid_sleep_action.setCheckable(True)
+                self.lid_sleep_action.setChecked(
+                    self.settings.value(LidSleepGuard.SETTING, True, type=bool))
             self.wake_recording_action.setEnabled(wake_supported)
             self.wake_recording_action.setChecked(wake_supported and enabled())
             self.wake_recording_action.toggled.connect(self.set_wake_recording)
@@ -1098,10 +1104,23 @@ class MainWindow(QMainWindow):
         self.desktop_controller = LinuxDesktopController(self)
         self.desktop_controller.failed.connect(self._desktop_failed)
         self.desktop_controller.recovered.connect(self._desktop_recovered)
-        self.desktop_controller.suspending.connect(
-            lambda: self.sleep_controller.system_sleep_changed(True))
+        self.lid_guard = None
+        monitor = getattr(self.desktop_controller, "sleep_monitor", None)
+        if self.lid_sleep_action is not None and monitor is not None and monitor.available:
+            self.lid_guard = LidSleepGuard(self.sleep_controller, self.brightness_controller,
+                                           enabled=self.lid_sleep_action.isChecked())
+            self.lid_sleep_action.toggled.connect(self.lid_guard.set_enabled)
+            monitor.watch_manager_lid()
+            monitor.lidClosed.connect(self.lid_guard.lid_closed)
+            self.desktop_controller.lidOpened.connect(self.lid_guard.lid_opened)
+            self.desktop_controller.suspending.connect(self.lid_guard.suspending)
+        else:
+            if self.lid_sleep_action is not None:
+                self.lid_sleep_action.setEnabled(False)
+            self.desktop_controller.suspending.connect(
+                lambda: self.sleep_controller.system_sleep_changed(True))
+            self.desktop_controller.lidOpened.connect(self.brightness_controller.restore_after_wake)
         self.desktop_controller.resumed.connect(self._resume_after_system_sleep)
-        self.desktop_controller.lidOpened.connect(self.brightness_controller.restore_after_wake)
         from .pointer import PointerVisibilityController
         self.pointer_controller = PointerVisibilityController(self)
         if sys.platform.startswith('linux'):
@@ -1194,7 +1213,10 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, '診断記録を開けません', str(error))
 
     def _resume_after_system_sleep(self):
-        self.sleep_controller.system_sleep_changed(False)
+        if self.lid_guard is not None:
+            self.lid_guard.resumed()
+        else:
+            self.sleep_controller.system_sleep_changed(False)
         self.menu_key.cancel()
         self.tab_peek.cancel()
         self.recent_tab_controller.cancel()
@@ -1208,7 +1230,8 @@ class MainWindow(QMainWindow):
         # Restore the editor only if this is still the active application.
         # Do not activate/raise a window over a lock screen or another app.
         QTimer.singleShot(0, self._restore_resume_focus)
-        self.brightness_controller.restore_after_wake()
+        if self.lid_guard is None:
+            self.brightness_controller.restore_after_wake()
 
     def _restore_resume_focus(self):
         if self._resume_focus_pending and QApplication.applicationState() == Qt.ApplicationActive:
@@ -2608,6 +2631,8 @@ class MainWindow(QMainWindow):
         self.candidate_theme_controller.close()
         if self.wifi_controller is not None:
             self.wifi_controller.close()
+        if self.lid_guard is not None:
+            self.lid_guard.close()
         self.sleep_controller.close()
         self.brightness_controller.close()
         self.desktop_controller.close()

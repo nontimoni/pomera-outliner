@@ -14,7 +14,7 @@ import sys
 
 from PyQt5.QtCore import QObject, QProcess, QTimer, pyqtSignal
 
-from .backlight_worker import (POMERA_MINIMUM, adjust_direct, find_backlight,
+from .backlight_worker import (LID_CLOSED, POMERA_MINIMUM, adjust_direct, find_backlight,
                                restore_direct, stepped_value)
 
 MAX_PENDING = 100
@@ -73,6 +73,7 @@ class BrightnessController(QObject):
         self.pending = deque()
         self._closed = False
         self._blanked = False
+        self._lid_dim = False
         self._phase = None
         self._delta = 0
         self._target = self._maximum = 0
@@ -144,10 +145,26 @@ class BrightnessController(QObject):
 
     def begin_idle_dim(self):
         """Start one conditional dim. Never queue a stale dim behind a key."""
-        if (self._closed or not self.platform.startswith("linux") or self._blanked
-                or self.process is not None or self.pending):
+        self._begin_dim(lid=False)
+
+    def begin_lid_dim(self):
+        """Reduce to the visible floor after the caller confirms a closed lid."""
+        self._begin_dim(lid=True)
+
+    def _begin_dim(self, *, lid):
+        if (self._closed or self._terminating or not self.platform.startswith("linux")
+                or self._blanked or self.pending):
             return
-        self._launch("idle", [str(self.worker_path), "--root", str(self.sysfs_root), "--idle-dim"])
+        if self.process is not None:
+            # Deepen an existing idle dim without restoring the screen first.
+            # Only EOF releases the original level. Ignore repeated lid events.
+            if lid and self._phase == "idle" and not self._lid_dim and not self.timeout.isActive():
+                self._lid_dim = True
+                self.process.write(LID_CLOSED)
+            return
+        self._lid_dim = lid
+        self._launch("idle", [str(self.worker_path), "--root", str(self.sysfs_root),
+                              "--lid-dim" if lid else "--idle-dim"])
 
     def end_idle_dim(self):
         if self.process is not None and self._phase == "idle" and not self.timeout.isActive():

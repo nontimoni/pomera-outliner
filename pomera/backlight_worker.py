@@ -13,6 +13,7 @@ import time
 
 
 POMERA_MINIMUM = 41
+LID_CLOSED = b"L"
 
 
 def stepped_value(current, maximum, delta_percent, minimum):
@@ -72,28 +73,42 @@ def restore_direct(root, *, was_blank=False):
     return _update_direct(root, target)
 
 
-def dim_until_input(root, control):
-    """Hold a temporary DM200 brightness reduction only while the pipe is open."""
-    root = Path(root)
+def _on_dm200_battery(root):
     supplies = root.parent / "power_supply"
     tree = root.parent.parent / "firmware/devicetree/base"
     if b"kingjim,pomera-dm200" not in (tree / "compatible").read_bytes().split(b"\0"):
-        return
+        return False
     # Do not rely on a percentage or a stuck charge counter for this decision.
     for field, expected in (("AC/online", "0"), ("USB/online", "0"),
                             ("BATTERY/present", "1"), ("BATTERY/status", "Discharging")):
         if (supplies / field).read_text(encoding="ascii").strip() != expected:
-            return
+            return False
+    return True
 
-    original = None
+
+def dim_until_input(root, control, *, lid=False):
+    """Hold one temporary reduction until EOF, even if idle becomes lid-closed."""
+    root = Path(root)
+    if not _on_dm200_battery(root):
+        return
+
+    original = dimmed = None
 
     def dim(current, maximum, minimum, pomera):
-        nonlocal original
+        nonlocal original, lid
         if (not pomera or maximum != 255 or current <= minimum
-                or select.select([control], [], [], 0)[0]):
+                or (dimmed is not None and current != dimmed)):
+            # Do not take ownership of a level set by another writer.
+            original = None
             return current
-        original = current
-        return max(minimum, (current + 1) // 2)
+        if select.select([control], [], [], 0)[0]:
+            # The lid can close while the idle worker is still starting.
+            if lid or control.read(1) != LID_CLOSED or select.select([control], [], [], 0)[0]:
+                return current
+            lid = True
+        if original is None:
+            original = current
+        return minimum if lid else max(minimum, (current + 1) // 2)
 
     dimmed, upper = _update_direct(root, dim)
     if original is None:
@@ -105,16 +120,26 @@ def dim_until_input(root, control):
 
     try:
         # No timer or lock held while idle. EOF also covers an editor crash.
-        control.read(1)
+        if control.read(1) == LID_CLOSED and not lid:
+            lid = True
+            if dimmed > POMERA_MINIMUM:
+                try:
+                    if _on_dm200_battery(root):
+                        dimmed, _ = _update_direct(root, dim)
+                except (OSError, ValueError):
+                    # Keep the earlier reduction until input or lid opening.
+                    pass
+            control.read(1)
     finally:
-        for attempt in range(3):
-            try:
-                _update_direct(root, restore)
-                break
-            except BlockingIOError:
-                if attempt == 2:
-                    raise
-                time.sleep(0.05)
+        if original is not None:
+            for attempt in range(3):
+                try:
+                    _update_direct(root, restore)
+                    break
+                except BlockingIOError:
+                    if attempt == 2:
+                        raise
+                    time.sleep(0.05)
 
 
 def main(arguments=None):
@@ -124,13 +149,14 @@ def main(arguments=None):
     action.add_argument("--change", type=int)
     action.add_argument("--restore", action="store_true")
     action.add_argument("--idle-dim", action="store_true")
+    action.add_argument("--lid-dim", action="store_true")
     parser.add_argument("--was-blank", action="store_true")
     args = parser.parse_args(arguments)
     if args.was_blank and not args.restore:
         parser.error("--was-blank requires --restore")
     try:
-        if args.idle_dim:
-            dim_until_input(args.root, sys.stdin.buffer)
+        if args.idle_dim or args.lid_dim:
+            dim_until_input(args.root, sys.stdin.buffer, lid=args.lid_dim)
             return 0
         if args.restore:
             value, maximum = restore_direct(args.root, was_blank=args.was_blank)

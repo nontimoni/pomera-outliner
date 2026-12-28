@@ -20,15 +20,18 @@ class SuspendMonitor(QObject):
     """
     sleepingChanged = pyqtSignal(bool)
     lidOpened = pyqtSignal()
+    lidClosed = pyqtSignal()
     ADDRESS = ("org.freedesktop.login1", "/org/freedesktop/login1",
                "org.freedesktop.login1.Manager", "PrepareForSleep")
     LID_ADDRESS = ("org.freedesktop.UPower", "/org/freedesktop/UPower",
                    "org.freedesktop.DBus.Properties", "PropertiesChanged")
+    MANAGER_ADDRESS = ADDRESS[:2] + LID_ADDRESS[2:]
 
     def __init__(self, parent=None, *, platform=None, bus=None):
         super().__init__(parent)
         self.available = False
         self.lid_available = False
+        self.manager_lid_available = False
         self._closed = False
         self.bus = None
         if not (sys.platform if platform is None else platform).startswith("linux"):
@@ -45,14 +48,27 @@ class SuspendMonitor(QObject):
         self.lid_available = bool(bus.isConnected() and bus.connect(
             *self.LID_ADDRESS, self._lid_properties_changed))
 
+    def watch_manager_lid(self):
+        """Also accept logind lid hints on DM200 systems without UPower."""
+        if self.available and not self.manager_lid_available:
+            self.manager_lid_available = bool(self.bus.connect(
+                *self.MANAGER_ADDRESS, self._manager_properties_changed))
+
+    @pyqtSlot(str, "QVariantMap", "QStringList")
+    def _manager_properties_changed(self, interface, changed, invalidated):
+        if interface == self.ADDRESS[2]:
+            self._lid_changed(changed.get("LidClosed"))
+
     @pyqtSlot(str, "QVariantMap", "QStringList")
     def _lid_properties_changed(self, interface, changed, invalidated):
         # UPower supplies lid changes even when closing the lid does not
         # suspend. Other property changes must not turn a blanked LCD on.
-        if not self._closed and interface == "org.freedesktop.UPower":
-            closed = changed.get("LidIsClosed")
-            if type(closed) is bool and not closed:
-                self.lidOpened.emit()
+        if interface == "org.freedesktop.UPower":
+            self._lid_changed(changed.get("LidIsClosed"))
+
+    def _lid_changed(self, closed):
+        if not self._closed and type(closed) is bool:
+            (self.lidClosed if closed else self.lidOpened).emit()
 
     @pyqtSlot(bool)
     def _prepare_for_sleep(self, sleeping):
@@ -67,6 +83,9 @@ class SuspendMonitor(QObject):
             self.bus.disconnect(*self.ADDRESS, self._prepare_for_sleep)
         if self.lid_available:
             self.bus.disconnect(*self.LID_ADDRESS, self._lid_properties_changed)
+        if self.manager_lid_available:
+            self.bus.disconnect(*self.MANAGER_ADDRESS, self._manager_properties_changed)
+        self.manager_lid_available = False
         self.available = False
         self.lid_available = False
 
@@ -150,6 +169,7 @@ class IdleSleepController(QObject):
     """Count inactivity only while the writing window can safely be suspended."""
 
     failed = pyqtSignal(str)
+    inputWhileClosed = pyqtSignal()
     SETTING = "power/idle_minutes"
     DIM_SECONDS = 60
     # Keep enough heartbeats to detect missed resume notifications (a gap
@@ -177,6 +197,7 @@ class IdleSleepController(QObject):
         self._closed = False
         self.timer = QTimer(self)
         self._sleeping = False
+        self.lid_held = False
         self._dimmer = None
         self.dim_timer = QTimer(self)
         self.dim_timer.setSingleShot(True)
@@ -204,7 +225,7 @@ class IdleSleepController(QObject):
 
     def _sync_timer(self):
         self._last_tick = self.clock()
-        if self.minutes and self.supported and not self._sleeping and not self._closed:
+        if self.minutes and self.supported and not (self._sleeping or self._closed or self.lid_held):
             self.timer.start(1000 * self.CHECK_SECONDS)
         else:
             self.timer.stop()
@@ -215,17 +236,24 @@ class IdleSleepController(QObject):
         self.record_activity()
         self._sync_timer()
 
+    def hold_for_lid(self, held):
+        """Gate both idle timers, including callbacks already queued at resume."""
+        if held != self.lid_held:
+            self.lid_held = held
+            self.record_activity()
+            self._sync_timer()
+
     def set_idle_dimmer(self, dimmer):
         """Keep temporary dimming independent of the opt-in suspend setting."""
         self.dim_timer.stop()
         if self._dimmer is not None:
             self._dimmer.end_idle_dim()
         self._dimmer = dimmer
-        if dimmer is not None and not self._sleeping and not self._closed:
+        if dimmer is not None and not (self._sleeping or self._closed or self.lid_held):
             self.dim_timer.start(1000 * self.DIM_SECONDS)
 
     def _dim_if_idle(self):
-        if self._closed or self._sleeping or self._busy or self._dimmer is None:
+        if self._closed or self._sleeping or self.lid_held or self._busy or self._dimmer is None:
             return
         remaining = self.DIM_SECONDS - (self.clock() - self.last_activity)
         if remaining > 0:
@@ -254,7 +282,7 @@ class IdleSleepController(QObject):
     def record_activity(self):
         self.last_activity = self.clock()
         if self._dimmer is not None and not self._closed:
-            if self._sleeping:
+            if self._sleeping or self.lid_held:
                 self.dim_timer.stop()
             elif not self.dim_timer.isActive():
                 self._dimmer.end_idle_dim()
@@ -282,9 +310,15 @@ class IdleSleepController(QObject):
         if watched is self.window and kind in (QEvent.WindowActivate, QEvent.WindowDeactivate):
             self.record_activity()
         elif kind in self.INPUT_EVENTS and self._owns(watched):
-            if self._sleeping and kind in (QEvent.KeyPress, QEvent.MouseButtonPress, QEvent.TouchBegin):
+            if (self.lid_held or self._sleeping) and (
+                    kind in (QEvent.KeyPress, QEvent.MouseButtonPress, QEvent.TouchBegin, QEvent.Wheel)
+                    or (kind == QEvent.InputMethod and (event.commitString() or event.preeditString()))):
                 # Recover if the matching logind resume signal was lost.
-                self.system_sleep_changed(False)
+                self.inputWhileClosed.emit()
+                if self._sleeping:
+                    self.system_sleep_changed(False)
+                else:
+                    self.record_activity()
             else:
                 self.record_activity()
         return False
@@ -301,7 +335,8 @@ class IdleSleepController(QObject):
             or getattr(view, "_keyboard_move_group", None)) for view in views)
 
     def poll(self):
-        if self._closed or self._sleeping or self._busy or not self.minutes or not self.supported:
+        if (self._closed or self._sleeping or self.lid_held or self._busy
+                or not self.minutes or not self.supported):
             return
         if self._blocked():
             # Returning from another app, a dialog or IME starts a new idle period.
@@ -313,7 +348,12 @@ class IdleSleepController(QObject):
     def sleep_now(self):
         return self._request()
 
-    def _request(self):
+    def sleep_for_lid(self, still_closed):
+        if not self.lid_held or not self.supported or self._blocked():
+            return False
+        return self._request(lid_check=still_closed)
+
+    def _request(self, *, lid_check=None):
         if self._closed or self._sleeping or self._busy:
             return False
         self._attempted = True
@@ -327,6 +367,10 @@ class IdleSleepController(QObject):
             self.failed.emit("原稿を保存できないため、スリープしませんでした。\n\n" + str(error))
             return False
         if not ready:
+            return False
+        # Saving may have taken too long or delivered more events, including a lid open.
+        if lid_check is not None and (self._closed or self._sleeping or not self.lid_held
+                                      or self._blocked() or not lid_check()):
             return False
         self._busy = True
         started = self.backend.request_suspend()

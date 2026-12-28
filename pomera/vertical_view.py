@@ -770,7 +770,7 @@ class VerticalOutlineView(OutlineView):
     def eventFilter(self, editor, event):
         if self.handle_tab_enter(editor, event):
             return True
-        # Tab is a physical key, not a Qt modifier. Defer its root-level toggle
+        # Tab is a physical key, not a Qt modifier. Defer indentation
         # until release so Tab+arrows never change hierarchy before navigation.
         if event.type() == QEvent.FocusOut:
             # begin_edit hides/shows editors while changing the page/field.
@@ -800,9 +800,9 @@ class VerticalOutlineView(OutlineView):
                 super().handle_key(QKeyEvent(QEvent.KeyPress, Qt.Key_Tab, Qt.NoModifier), editor)
         elif event.type() == QEvent.KeyRelease and event.key() == Qt.Key_Tab and self._tab_held:
             if not event.isAutoRepeat():
-                toggle = not self._tab_used and event.modifiers() == Qt.NoModifier and not self.composing and not editor.preedit
+                indent = not self._tab_used and event.modifiers() == Qt.NoModifier and not self.composing and not editor.preedit
                 self._tab_held = self._tab_used = False
-                if toggle:
+                if indent:
                     super().handle_key(QKeyEvent(QEvent.KeyPress, Qt.Key_Tab, Qt.NoModifier), editor)
             event.accept()
             return True

@@ -1,8 +1,9 @@
-"""Physical Tab toggles a branch's root level without losing its editing state."""
+"""Tab indents a branch under the preceding sibling and Shift+Tab outdents."""
 from contextlib import contextmanager
 import itertools
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -103,19 +104,20 @@ class TabLevelGuiTests(unittest.TestCase):
                 editing = self.editing_state(window)
                 manuscript = self.manuscript(outline)
                 self.key(window, Qt.Key_Tab)
-                self.assertIsNone(outline.nodes["target"].parent)
-                self.assertEqual(outline.roots, ["root", "target", "other"])
+                self.assertEqual(outline.nodes["target"].parent, "before")
+                self.assertEqual(outline.nodes["before"].children, ["target"])
+                self.assertEqual(outline.roots, ["root", "other"])
                 self.assertEqual(outline.nodes["branch"].children, ["before", "after"])
                 self.assertEqual(outline.nodes["target"].children, ["grand"])
                 self.assertEqual(outline.nodes["grand"].parent, "target")
                 self.assertEqual(self.editing_state(window), editing)
-                self.key(window, Qt.Key_Tab)
+                self.key(window, Qt.Key_Backtab, Qt.ShiftModifier)
                 self.assertEqual(outline.nodes["target"].parent, "branch")
                 self.assertEqual(outline.nodes["branch"].children, ["before", "target", "after"])
                 self.assertEqual(self.editing_state(window), editing)
                 self.assertEqual(self.manuscript(outline), manuscript)
 
-    def test_edits_made_at_root_survive_return_to_original_parent(self):
+    def test_edits_made_while_indented_survive_shift_tab(self):
         for mode, field in itertools.product(("vertical", "horizontal"), ("text", "note")):
             with self.subTest(mode=mode, field=field), self.fixture(mode, wrapped=True) as window:
                 window.view.begin_edit("target", field, cursor=0)
@@ -128,12 +130,12 @@ class TabLevelGuiTests(unittest.TestCase):
                 editor.insert("追記😀")
                 self.app.processEvents()
                 editing = self.editing_state(window)
-                self.key(window, Qt.Key_Tab)
+                self.key(window, Qt.Key_Tab, Qt.ShiftModifier)
                 self.assertEqual(window.outline.nodes["target"].parent, "branch")
                 self.assertEqual(getattr(window.outline.nodes["target"], field), original + "追記😀")
                 self.assertEqual(self.editing_state(window), editing)
 
-    def test_release_toggles_once_and_autorepeat_never_restructures(self):
+    def test_release_indents_once_and_autorepeat_never_restructures(self):
         for mode in ("vertical", "horizontal"):
             with self.subTest(mode=mode), self.fixture(mode) as window:
                 outline, editor = window.outline, self.editor(window)
@@ -147,16 +149,20 @@ class TabLevelGuiTests(unittest.TestCase):
                 self.assertEqual(self.manuscript(outline), before)
                 QTest.keyRelease(editor, Qt.Key_Tab)
                 self.app.processEvents()
-                self.assertIsNone(outline.nodes["target"].parent)
+                self.assertEqual(outline.nodes["target"].parent, "before")
                 self.assertEqual(len(outline._undo), history + 1)
                 QTest.keyRelease(self.editor(window), Qt.Key_Tab)
-                self.assertIsNone(outline.nodes["target"].parent)
+                self.assertEqual(outline.nodes["target"].parent, "before")
                 self.assertEqual(len(outline._undo), history + 1)
+                # This is now a first child. A second Tab has no prior sibling.
                 self.key(window, Qt.Key_Tab)
+                self.assertEqual(outline.nodes["target"].parent, "before")
+                self.assertEqual(len(outline._undo), history + 1)
+                self.key(window, Qt.Key_Backtab, Qt.ShiftModifier)
                 self.assertEqual(self.manuscript(outline), before)
                 self.assertEqual(len(outline._undo), history + 2)
 
-    def test_modifier_pressed_after_tab_cancels_pending_toggle_in_either_release_order(self):
+    def test_modifier_pressed_after_tab_cancels_pending_indent_in_either_release_order(self):
         cases = itertools.product(("vertical", "horizontal"),
                                   ((Qt.Key_Control, Qt.ControlModifier), (Qt.Key_Shift, Qt.ShiftModifier)),
                                   (False, True))
@@ -175,7 +181,7 @@ class TabLevelGuiTests(unittest.TestCase):
                 self.assertEqual(self.manuscript(window.outline), before)
                 self.assertEqual(len(window.outline._undo), history)
                 self.key(window, Qt.Key_Tab)
-                self.assertIsNone(window.outline.nodes["target"].parent)
+                self.assertEqual(window.outline.nodes["target"].parent, "before")
 
     def test_focus_loss_and_ime_cancel_pending_tab_without_committing_composition(self):
         for mode in ("vertical", "horizontal"):
@@ -199,9 +205,9 @@ class TabLevelGuiTests(unittest.TestCase):
                 self.assertEqual(self.manuscript(window.outline), before)
                 self.app.sendEvent(editor, QInputMethodEvent())
                 self.key(window, Qt.Key_Tab)
-                self.assertIsNone(window.outline.nodes["target"].parent)
+                self.assertEqual(window.outline.nodes["target"].parent, "before")
 
-    def test_tab_arrow_chords_keep_navigation_without_root_toggle(self):
+    def test_tab_arrow_chords_keep_navigation_without_indent(self):
         for mode, wrapped in itertools.product(("vertical", "horizontal"), (False, True)):
             with self.subTest(mode=mode, wrapped=wrapped), self.fixture(mode, wrapped) as window:
                 before = self.manuscript(window.outline)
@@ -219,7 +225,7 @@ class TabLevelGuiTests(unittest.TestCase):
                 self.assertEqual(self.manuscript(window.outline), before)
                 self.assertEqual(len(window.outline._undo), history)
 
-    def test_toggle_history_retains_original_destination_and_shift_tab_stays_one_level(self):
+    def test_indent_and_outdent_each_undo_and_redo_one_level(self):
         for mode in ("vertical", "horizontal"):
             with self.subTest(mode=mode), self.fixture(mode) as window:
                 outline = window.outline
@@ -228,18 +234,18 @@ class TabLevelGuiTests(unittest.TestCase):
                 self.key(window, Qt.Key_Z, Qt.ControlModifier)
                 self.assertEqual(self.manuscript(outline), before)
                 self.key(window, Qt.Key_Z, Qt.ControlModifier | Qt.ShiftModifier)
-                self.assertIsNone(outline.nodes["target"].parent)
-                self.key(window, Qt.Key_Tab)
+                self.assertEqual(outline.nodes["target"].parent, "before")
+                self.key(window, Qt.Key_Backtab, Qt.ShiftModifier)
                 self.assertEqual(self.manuscript(outline), before)
                 self.key(window, Qt.Key_Z, Qt.ControlModifier)
-                self.assertIsNone(outline.nodes["target"].parent)
+                self.assertEqual(outline.nodes["target"].parent, "before")
                 self.key(window, Qt.Key_Z, Qt.ControlModifier | Qt.ShiftModifier)
                 self.assertEqual(self.manuscript(outline), before)
                 self.key(window, Qt.Key_Backtab, Qt.ShiftModifier)
                 self.assertEqual(outline.nodes["target"].parent, "root")
                 self.assertEqual(outline.nodes["target"].children, ["grand"])
 
-    def test_existing_root_attaches_to_previous_visible_item_and_first_item_is_noop(self):
+    def test_existing_root_attaches_to_previous_root_and_first_root_is_noop(self):
         for mode in ("vertical", "horizontal"):
             with self.subTest(mode=mode), self.fixture(mode) as window:
                 outline = window.outline
@@ -251,11 +257,30 @@ class TabLevelGuiTests(unittest.TestCase):
                 self.assertEqual(self.editor(window).cursorPosition(), 1)
                 window.view.begin_edit("other", cursor=2)
                 self.key(window, Qt.Key_Tab)
-                self.assertEqual(outline.nodes["other"].parent, "tail")
-                self.assertEqual(outline.nodes["tail"].children, ["other"])
+                self.assertEqual(outline.roots, ["root"])
+                self.assertEqual(outline.nodes["other"].parent, "root")
+                self.assertEqual(outline.nodes["root"].children, ["lead", "branch", "tail", "other"])
+                self.assertEqual(outline.nodes["tail"].children, [])
                 self.assertEqual(self.editor(window).cursorPosition(), 2)
 
-    def test_zoomed_branch_toggles_whole_manuscript_root_then_restores_zoom_and_note_selection(self):
+    def test_tab_ignores_saved_root_toggle_destination_from_older_documents(self):
+        for mode in ("vertical", "horizontal"):
+            with self.subTest(mode=mode), self.fixture(mode) as window:
+                outline = window.outline
+                outline.toggle_root_level("target")  # State saved by the old Tab shortcut.
+                window.view.rebuild("target", cursor=1)
+                previous = outline.to_dict()
+                self.assertEqual(previous["root_level_origins"]["target"]["parent_id"], "branch")
+                self.key(window, Qt.Key_Tab)
+                self.assertEqual(outline.nodes["target"].parent, "root")
+                self.assertEqual(outline.nodes["root"].children[-1], "target")
+                self.assertNotIn("root_level_origins", outline.to_dict())
+                saved = Outline.from_dict(outline.to_dict())
+                self.assertEqual(saved.nodes["target"].children, ["grand"])
+                self.key(window, Qt.Key_Z, Qt.ControlModifier)
+                self.assertEqual(outline.to_dict(), previous)
+
+    def test_indenting_in_zoom_keeps_zoom_and_note_selection(self):
         for mode in ("vertical", "horizontal"):
             with self.subTest(mode=mode), self.fixture(mode, wrapped=True) as window:
                 window.zoom("branch")
@@ -263,14 +288,97 @@ class TabLevelGuiTests(unittest.TestCase):
                 self.select_utf16(window, True)
                 before, editing = self.manuscript(window.outline), self.editing_state(window)
                 self.key(window, Qt.Key_Tab)
-                self.assertIsNone(window.outline.focus_id)
-                self.assertIsNone(window.outline.nodes["target"].parent)
+                self.assertEqual(window.outline.focus_id, "branch")
+                self.assertEqual(window.outline.nodes["target"].parent, "before")
                 self.assertIn("target", window.view.row_lookup)
                 self.assertEqual(self.editing_state(window), editing)
-                self.key(window, Qt.Key_Tab)
+                self.key(window, Qt.Key_Backtab, Qt.ShiftModifier)
                 self.assertEqual(window.outline.focus_id, "branch")
                 self.assertEqual(self.manuscript(window.outline), before)
                 self.assertEqual(self.editing_state(window), editing)
+
+    def test_enter_then_tab_appends_after_existing_children_while_tab_enter_prepends(self):
+        for mode, chord in itertools.product(("vertical", "horizontal"), (False, True)):
+            with self.subTest(mode=mode, chord=chord), self.fixture(mode, wrapped=True) as window:
+                outline = window.outline
+                window.view.begin_edit("target", cursor=2)
+                before = self.manuscript(outline)
+                if chord:
+                    QTest.keyPress(self.editor(window), Qt.Key_Tab)
+                self.key(window, Qt.Key_Return)
+                added = window.view.edit_id
+                if chord:
+                    QTest.keyRelease(self.editor(window), Qt.Key_Tab)
+                    self.app.processEvents()
+                    self.assertEqual(outline.nodes["target"].children, [added, "grand"])
+                else:
+                    self.assertEqual(outline.nodes["branch"].children, ["before", "target", added, "after"])
+                    self.assertEqual(outline.nodes[added].parent, "branch")
+                    split = self.manuscript(outline)
+                    self.key(window, Qt.Key_Tab)
+                    self.assertEqual(outline.nodes["target"].children, ["grand", added])
+                self.assertEqual(outline.nodes["branch"].children, ["before", "target", "after"])
+                self.assertEqual(outline.nodes[added].parent, "target")
+                self.assertEqual(outline.nodes["target"].text, "あ😀")
+                self.assertEqual(outline.nodes["target"].note, "注😀記の本文")
+                self.assertEqual(outline.nodes[added].text, "いうえお")
+                self.assertEqual(window.view.edit_id, added)
+                self.assertEqual(self.editor(window).cursorPosition(), 0)
+                self.key(window, Qt.Key_Z, Qt.ControlModifier)
+                if not chord:
+                    self.assertEqual(self.manuscript(outline), split)
+                    self.key(window, Qt.Key_Z, Qt.ControlModifier)
+                self.assertEqual(self.manuscript(outline), before)
+
+    def test_repeated_indent_uses_each_previous_sibling_and_preserves_subtree(self):
+        for mode, collapsed in itertools.product(("vertical", "horizontal"), (False, True)):
+            with self.subTest(mode=mode, collapsed=collapsed), self.fixture(mode) as window:
+                outline = window.outline
+                outline.set_collapsed("target", collapsed)
+                window.view.rebuild("after", cursor=1)
+                before = self.manuscript(outline)
+                self.key(window, Qt.Key_Tab)
+                self.assertEqual(outline.nodes["branch"].children, ["before", "target"])
+                self.assertEqual(outline.nodes["target"].children, ["grand", "after"])
+                self.assertFalse(outline.nodes["target"].collapsed)
+                self.assertEqual(outline.nodes["after"].parent, "target")
+                self.assertEqual(outline.nodes["after"].children, ["after_child"])
+                self.assertIn("after_child", window.view.row_lookup)
+                self.key(window, Qt.Key_Tab)
+                self.assertEqual(outline.nodes["target"].children, ["grand"])
+                self.assertEqual(outline.nodes["grand"].children, ["after"])
+                self.assertEqual(outline.nodes["after"].parent, "grand")
+                self.assertEqual(outline.nodes["after_child"].parent, "after")
+                self.assertEqual(self.editor(window).cursorPosition(), 1)
+                self.key(window, Qt.Key_Z, Qt.ControlModifier)
+                self.key(window, Qt.Key_Z, Qt.ControlModifier)
+                self.assertEqual(self.manuscript(outline), before)
+
+    def test_first_nested_sibling_and_zoom_root_do_not_indent(self):
+        for mode, zoom in itertools.product(("vertical", "horizontal"), (False, True)):
+            with self.subTest(mode=mode, zoom=zoom), self.fixture(mode) as window:
+                outline = window.outline
+                if zoom:
+                    window.zoom("target")  # "before" exists, but is outside the view.
+                window.view.begin_edit("target" if zoom else "before", cursor=1)
+                before, editing = self.manuscript(outline), self.editing_state(window)
+                history = len(outline._undo)
+                self.key(window, Qt.Key_Tab)
+                self.assertEqual(self.manuscript(outline), before)
+                self.assertEqual(self.editing_state(window), editing)
+                self.assertEqual(len(outline._undo), history)
+
+    def test_dedicated_shortcut_still_promotes_directly_to_root(self):
+        for mode in ("vertical", "horizontal"):
+            with self.subTest(mode=mode), self.fixture(mode) as window:
+                outline = window.outline
+                self.key(window, Qt.Key_Tab)
+                self.assertEqual(outline.nodes["target"].parent, "before")
+                mods = Qt.AltModifier | (Qt.ControlModifier if sys.platform == "darwin" else Qt.ShiftModifier)
+                self.key(window, Qt.Key_Left, mods)
+                self.assertEqual(outline.roots, ["root", "target", "other"])
+                self.assertIsNone(outline.nodes["target"].parent)
+                self.assertEqual(outline.nodes["target"].children, ["grand"])
 
     def test_control_tab_switches_documents_without_restructuring_either_outline(self):
         for mode in ("vertical", "horizontal"):

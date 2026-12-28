@@ -758,9 +758,9 @@ class WrappedOutlineView(OutlineView):
                 super().handle_key(QKeyEvent(QEvent.KeyPress, Qt.Key_Tab, Qt.NoModifier), editor)
         elif event.type() == QEvent.KeyRelease and event.key() == Qt.Key_Tab and self._tab_held:
             if not event.isAutoRepeat():
-                toggle = not self._tab_used and event.modifiers() == Qt.NoModifier and not self.composing
+                indent = not self._tab_used and event.modifiers() == Qt.NoModifier and not self.composing
                 self._tab_held = self._tab_used = False
-                if toggle:
+                if indent:
                     super().handle_key(QKeyEvent(QEvent.KeyPress, Qt.Key_Tab, Qt.NoModifier), editor)
             event.accept()
             return True

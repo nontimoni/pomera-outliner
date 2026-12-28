@@ -203,7 +203,7 @@ class Outline:
                     invalid("root-level origin " + key + " must be a node ID or null")
                 restored_origin[key] = value
             # Referenced items may have been deleted or moved since promotion.
-            # Keep that origin so Tab cannot silently choose a different parent.
+            # Keep legacy restore positions when opening an older manuscript.
             origins[node_id] = restored_origin
         if kind == "plain":
             # Only the root text is editable in this mode. Never open an
@@ -347,6 +347,7 @@ class Outline:
         return self.split(node_id, position, as_child=True)
 
     def indent(self, node_id: str) -> bool:
+        """Move this branch one level deeper, under its preceding sibling."""
         siblings = self._siblings(node_id)
         index = siblings.index(node_id)
         if index == 0 or node_id == self.focus_id:
@@ -398,7 +399,7 @@ class Outline:
         return True
 
     def toggle_root_level(self, node_id: str) -> bool:
-        """Promote a branch, or restore its saved parent and sibling position.
+        """Legacy root toggle for pre-0.7.96 documents. Tab now calls indent.
 
         A root without a saved origin becomes a child of the preceding visible
         item. Origins contain structure only, so edits made while promoted stay

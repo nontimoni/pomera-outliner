@@ -395,9 +395,16 @@ class OutlineView(QAbstractScrollArea):
         editor = self.title_edit if self.edit_field == "text" else self.note_edit
         editor.setFocus(Qt.MouseFocusReason)
 
-    def delete_empty_item(self):
+    def delete_empty_item(self, *, lift_children=False):
         node = self.outline.nodes[self.edit_id]
-        if node.text or node.note or node.children or len(self.outline.nodes) == 1:
+        if node.children:
+            if lift_children:
+                first = self.outline.remove_empty_heading(node.id)
+                if first is not None:
+                    self.rebuild(first, cursor=0)
+                    self.window.changed()
+            return
+        if node.text or node.note or len(self.outline.nodes) == 1:
             return
         row = self.row_lookup[self.edit_id]
         neighbor = (self.rows[row - 1][0] if row > 0 else
@@ -599,7 +606,7 @@ class OutlineView(QAbstractScrollArea):
             self.window.mutate(lambda: self.outline.delete(node_id))
         elif (key in (Qt.Key_Backspace, Qt.Key_Delete) and mods == Qt.NoModifier
                 and editor is self.title_edit and not self.title_edit.text()):
-            self.delete_empty_item()
+            self.delete_empty_item(lift_children=key == Qt.Key_Backspace and not event.isAutoRepeat())
         elif key in (Qt.Key_Return, Qt.Key_Enter) and primary:
             self.window.mutate(lambda: self.outline.toggle_completed(node_id), node_id)
         elif key in (Qt.Key_Return, Qt.Key_Enter) and mods == Qt.ShiftModifier and editor is self.title_edit:
@@ -994,7 +1001,6 @@ class MainWindow(QMainWindow):
         self.linux_terminal_action = linux_menu.addAction("端末を開く", self.open_linux_terminal)
         self.linux_desktop_action = linux_menu.addAction("デスクトップへ", self.open_linux_desktop)
         self.wifi_controller = None
-        self.idle_dim_action = None
         self.lid_sleep_action = None
         if sys.platform.startswith('linux'):
             from .wifi_ui import WifiController
@@ -1008,9 +1014,6 @@ class MainWindow(QMainWindow):
             wake_supported = supported()
             if wake_supported:
                 from .lid_sleep import LidSleepGuard
-                self.idle_dim_action = view_menu.addAction("電池使用時、無操作1分で画面を暗くする")
-                self.idle_dim_action.setCheckable(True)
-                self.idle_dim_action.setChecked(self.settings.value("power/idle_dim", True, type=bool))
                 self.lid_sleep_action = view_menu.addAction("電池使用時、蓋を閉じたままならスリープを補助")
                 self.lid_sleep_action.setCheckable(True)
                 self.lid_sleep_action.setChecked(
@@ -1096,10 +1099,6 @@ class MainWindow(QMainWindow):
         self.brightness_controller.failed.connect(self._brightness_failed)
         self.brightness_controller.restoreFailed.connect(self._brightness_restore_failed)
         self.brightness_controller.changed.connect(self._brightness_changed)
-        if self.idle_dim_action is not None:
-            if self.idle_dim_action.isChecked():
-                self.sleep_controller.set_idle_dimmer(self.brightness_controller)
-            self.idle_dim_action.toggled.connect(self.set_idle_dim)
         from .linux_desktop import LinuxDesktopController
         self.desktop_controller = LinuxDesktopController(self)
         self.desktop_controller.failed.connect(self._desktop_failed)
@@ -1236,10 +1235,6 @@ class MainWindow(QMainWindow):
     def _restore_resume_focus(self):
         if self._resume_focus_pending and QApplication.applicationState() == Qt.ApplicationActive:
             self._restore_menu_focus()
-
-    def set_idle_dim(self, enabled):
-        self.settings.setValue("power/idle_dim", enabled)
-        self.sleep_controller.set_idle_dimmer(self.brightness_controller if enabled else None)
 
     def change_brightness(self, delta):
         if not self.view.composing:

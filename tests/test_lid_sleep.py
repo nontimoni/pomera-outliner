@@ -75,7 +75,6 @@ class LidTests(unittest.TestCase):
                                         clock=lambda: self.now, backend=self.backend)
         self.display = Mock()
         self.idle.set_minutes(1)
-        self.idle.set_idle_dimmer(self.display)
         self.guard = LidSleepGuard(self.idle, self.display, process_factory=Probe)
 
     def tearDown(self):
@@ -92,7 +91,6 @@ class LidTests(unittest.TestCase):
         self.assertTrue(self.guard.grace.isSingleShot())
         self.assertEqual(self.guard.grace.interval(), 12000)
         self.assertFalse(self.idle.timer.isActive())
-        self.assertFalse(self.idle.dim_timer.isActive())
 
     def expire(self):
         self.guard.grace.stop()
@@ -105,11 +103,10 @@ class LidTests(unittest.TestCase):
         self.assertIsNone(self.expire())
         self.guard.resumed()
         self.display.restore_after_wake.assert_not_called()
-        self.display.end_idle_dim.assert_not_called()
+        self.display.end_lid_dim.assert_not_called()
         self.guard._process.finish(b"open")
         self.display.restore_after_wake.assert_called_once()
         self.assertTrue(self.idle.timer.isActive())
-        self.assertTrue(self.idle.dim_timer.isActive())
         self.assertIsNone(self.expire())
         self.save.assert_not_called()
 
@@ -120,7 +117,7 @@ class LidTests(unittest.TestCase):
         self.display.begin_lid_dim.assert_called_once()
         self.guard.lid_closed()
         self.idle.record_activity()  # e.g. a window activation
-        self.display.end_idle_dim.assert_not_called()
+        self.display.end_lid_dim.assert_not_called()
         self.display.restore_after_wake.assert_not_called()
         self.backend.request_suspend.assert_not_called()
         self.expire().finish()
@@ -138,7 +135,7 @@ class LidTests(unittest.TestCase):
         self.idle.poll()
         self.backend.request_suspend.assert_called_once()
         self.display.restore_after_wake.assert_not_called()
-        self.display.end_idle_dim.assert_not_called()
+        self.display.end_lid_dim.assert_not_called()
         self.guard.lid_opened()
         self.display.restore_after_wake.assert_called_once()
         self.confirm_close()
@@ -147,7 +144,6 @@ class LidTests(unittest.TestCase):
 
     def test_missing_native_sleep_denial_and_duplicate_close_never_loop(self):
         self.idle.set_minutes(0)
-        self.idle.set_idle_dimmer(None)
         self.confirm_close()
         self.display.begin_lid_dim.assert_called_once()
         self.expire().finish()
@@ -222,7 +218,7 @@ class LidTests(unittest.TestCase):
         self.guard._process.finish(b"preparing")
         self.assertFalse(self.guard.grace.isActive())
         self.guard.suspending()
-        self.display.end_idle_dim.assert_not_called()
+        self.display.end_lid_dim.assert_not_called()
         self.display.restore_after_wake.assert_not_called()
         self.backend.request_suspend.assert_not_called()
         self.guard.resumed()

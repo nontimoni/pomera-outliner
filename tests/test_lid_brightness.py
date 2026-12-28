@@ -4,13 +4,11 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
-from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication
 
-from pomera import backlight_worker
 from pomera.brightness import BrightnessController
 
 
@@ -60,7 +58,7 @@ class LidBrightnessTests(unittest.TestCase):
         self.display.begin_lid_dim()
         self.level_is(41)
         self.assertFalse(self.display.timeout.isActive())
-        self.display.end_idle_dim()
+        self.display.end_lid_dim()
         self.finished(155)
         self.level.write_text("42")
         self.display.begin_lid_dim()
@@ -80,6 +78,8 @@ class LidBrightnessTests(unittest.TestCase):
                             (self.supply / "AC/online", "1"), (self.supply / "USB/online", "1"),
                             (self.supply / "BATTERY/present", "0"),
                             (self.supply / "BATTERY/status", "Charging"),
+                            (self.supply / "BATTERY/status", "Unknown"),
+                            (self.supply / "USB/online", None),
                             (self.supply / "BATTERY/status", None)):
             with self.subTest(path=path, value=value):
                 old = path.read_bytes()
@@ -91,65 +91,35 @@ class LidBrightnessTests(unittest.TestCase):
                 self.finished(155)
                 path.write_bytes(old)
 
-    def test_lid_deepens_in_flight_or_held_idle_dim_in_same_worker(self):
-        for wait_for_idle in (True, False):
-            self.display.begin_idle_dim()
-            process = self.display.process
-            if wait_for_idle:
-                self.level_is(78)
-            self.display.begin_lid_dim()
-            self.display.begin_lid_dim()
-            self.display.begin_idle_dim()
-            self.level_is(41)
-            self.assertIs(self.display.process, process)
-            self.assertFalse(self.display.timeout.isActive())
-            self.display.end_idle_dim()
-            self.finished(155)
-
-    def test_existing_idle_dim_at_minimum_keeps_original(self):
-        self.level.write_text("52")
-        self.display.begin_idle_dim()
+    def test_repeated_lid_close_uses_one_worker_and_keeps_the_original_level(self):
+        self.display.begin_lid_dim()
+        process = self.display.process
+        self.display.begin_lid_dim()
         self.level_is(41)
         self.display.begin_lid_dim()
-        self.display.end_idle_dim()
-        self.finished(52)
+        self.assertIs(self.display.process, process)
+        self.assertFalse(self.display.timeout.isActive())
+        self.display.end_lid_dim()
+        self.finished(155)
 
-    def test_lid_command_rechecks_battery_before_deepening_idle_dim(self):
-        # Drive both pipe reads synchronously so we can inspect the held level.
-        def commands():
-            self.assertEqual(self.level.read_text().strip(), "78")
-            (self.supply / "USB/online").write_text("1")
-            yield backlight_worker.LID_CLOSED
-            self.assertEqual(self.level.read_text().strip(), "78")
-            yield b""
+    def test_wake_restores_held_level_before_checking_for_a_blanked_display(self):
+        self.display.begin_lid_dim()
+        self.level_is(41)
+        self.display.restore_after_wake()
+        self.finished(155)
 
-        control = Mock()
-        control.read.side_effect = commands()
-        with patch("pomera.backlight_worker.select.select", return_value=([], [], [])):
-            backlight_worker.dim_until_input(self.root, control)
-        self.assertEqual(control.read.call_count, 2)
-        self.assertEqual(self.level.read_text().strip(), "155")
-
-    def test_external_level_wins_before_lid_closes_or_during_lid_dim(self):
-        for level in ("0", "17", "41", "175"):
-            self.level.write_text("155")
-            self.display.begin_idle_dim()
-            self.level_is(78)
-            self.level.write_text(level)
-            self.display.begin_lid_dim()
-            self.display.end_idle_dim()
-            self.finished(level)
+    def test_external_level_wins_during_lid_dim(self):
         for level in ("0", "17", "175"):
             self.level.write_text("155")
             self.display.begin_lid_dim()
             self.level_is(41)
             self.level.write_text(level)
-            self.display.end_idle_dim()
+            self.display.end_lid_dim()
             self.finished(level)
 
     def test_immediate_open_and_manual_input_cancel_stale_requests(self):
         self.display.begin_lid_dim()
-        self.display.end_idle_dim()
+        self.display.end_lid_dim()
         self.display.begin_lid_dim()
         self.finished(155)
         self.display.begin_lid_dim()

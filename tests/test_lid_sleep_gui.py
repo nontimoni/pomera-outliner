@@ -77,7 +77,7 @@ class LidSleepGuiTests(unittest.TestCase):
         self.window.settings.sync()
         settings = QSettings(self.window.settings.fileName(), QSettings.IniFormat)
         self.assertFalse(settings.value(LidSleepGuard.SETTING, True, type=bool))
-        self.assertTrue(self.window.idle_dim_action.isChecked())
+        self.assertFalse(any("無操作1分" in item.text() for item in view.actions()))
         self.monitor.lidClosed.emit()
         self.assertIsNone(self.guard._process)
         action.trigger()

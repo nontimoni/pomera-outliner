@@ -59,7 +59,7 @@ class LidSleepGuard(QObject):
         self._sleeping = False
         self._cancel()
         # A lid notification may be late, absent, or have preceded suspend.
-        # Hold before resetting idle time: that reset normally undims the LCD.
+        # Keep idle sleep paused until the current lid state is known.
         self.idle.hold_for_lid(self.enabled)
         self.idle.system_sleep_changed(False)
         if self.enabled:
@@ -103,7 +103,7 @@ class LidSleepGuard(QObject):
             if self._restore_pending:
                 self.display.restore_after_wake()
             else:
-                self.display.end_idle_dim()
+                self.display.end_lid_dim()
             self._restore_pending = False
 
     def _cancel(self):
@@ -173,4 +173,4 @@ class LidSleepGuard(QObject):
     def close(self):
         self._closed = True
         self._cancel()
-        self.display.end_idle_dim()
+        self.display.end_lid_dim()

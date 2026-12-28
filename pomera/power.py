@@ -8,7 +8,7 @@ import shutil
 import sys
 import time
 
-from PyQt5.QtCore import QEvent, QObject, QProcess, Qt, QTimer, pyqtSignal, pyqtSlot
+from PyQt5.QtCore import QEvent, QObject, QProcess, QTimer, pyqtSignal, pyqtSlot
 from PyQt5.QtWidgets import QApplication, QWidget
 
 
@@ -171,7 +171,6 @@ class IdleSleepController(QObject):
     failed = pyqtSignal(str)
     inputWhileClosed = pyqtSignal()
     SETTING = "power/idle_minutes"
-    DIM_SECONDS = 60
     # Keep enough heartbeats to detect missed resume notifications (a gap
     # over 10 seconds), but only check every second near the idle deadline.
     CHECK_SECONDS = 5
@@ -198,11 +197,6 @@ class IdleSleepController(QObject):
         self.timer = QTimer(self)
         self._sleeping = False
         self.lid_held = False
-        self._dimmer = None
-        self.dim_timer = QTimer(self)
-        self.dim_timer.setSingleShot(True)
-        self.dim_timer.setTimerType(Qt.PreciseTimer)
-        self.dim_timer.timeout.connect(self._dim_if_idle)
         self.timer.setInterval(1000 * self.CHECK_SECONDS)
         self.timer.timeout.connect(self._timer_tick)
         self._sync_timer()
@@ -237,29 +231,11 @@ class IdleSleepController(QObject):
         self._sync_timer()
 
     def hold_for_lid(self, held):
-        """Gate both idle timers, including callbacks already queued at resume."""
+        """Gate idle sleep, including callbacks already queued at resume."""
         if held != self.lid_held:
             self.lid_held = held
             self.record_activity()
             self._sync_timer()
-
-    def set_idle_dimmer(self, dimmer):
-        """Keep temporary dimming independent of the opt-in suspend setting."""
-        self.dim_timer.stop()
-        if self._dimmer is not None:
-            self._dimmer.end_idle_dim()
-        self._dimmer = dimmer
-        if dimmer is not None and not (self._sleeping or self._closed or self.lid_held):
-            self.dim_timer.start(1000 * self.DIM_SECONDS)
-
-    def _dim_if_idle(self):
-        if self._closed or self._sleeping or self.lid_held or self._busy or self._dimmer is None:
-            return
-        remaining = self.DIM_SECONDS - (self.clock() - self.last_activity)
-        if remaining > 0:
-            self.dim_timer.start(max(1, round(1000 * min(self.DIM_SECONDS, remaining))))
-        elif not self._blocked() and not (self.minutes and self.minutes * 60 <= self.DIM_SECONDS):
-            self._dimmer.begin_idle_dim()
 
     def _timer_tick(self):
         now = self.clock()
@@ -281,12 +257,6 @@ class IdleSleepController(QObject):
 
     def record_activity(self):
         self.last_activity = self.clock()
-        if self._dimmer is not None and not self._closed:
-            if self._sleeping or self.lid_held:
-                self.dim_timer.stop()
-            elif not self.dim_timer.isActive():
-                self._dimmer.end_idle_dim()
-                self.dim_timer.start(1000 * self.DIM_SECONDS)
         if self._attempted:
             # Once we tried to suspend, no timer is needed until input
             # resumes. A denied request must not itself cause another one.
@@ -390,7 +360,6 @@ class IdleSleepController(QObject):
 
     def close(self):
         self._closed = True
-        self.set_idle_dimmer(None)
         self.timer.stop()
         QApplication.instance().removeEventFilter(self)
         self.backend.close()

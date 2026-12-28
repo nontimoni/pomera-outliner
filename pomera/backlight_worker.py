@@ -13,7 +13,6 @@ import time
 
 
 POMERA_MINIMUM = 41
-LID_CLOSED = b"L"
 
 
 def stepped_value(current, maximum, delta_percent, minimum):
@@ -86,29 +85,23 @@ def _on_dm200_battery(root):
     return True
 
 
-def dim_until_input(root, control, *, lid=False):
-    """Hold one temporary reduction until EOF, even if idle becomes lid-closed."""
+def dim_while_closed(root, control):
+    """Keep a closed DM200 at the visible minimum until the editor closes the pipe."""
     root = Path(root)
     if not _on_dm200_battery(root):
         return
 
-    original = dimmed = None
+    original = None
 
     def dim(current, maximum, minimum, pomera):
-        nonlocal original, lid
-        if (not pomera or maximum != 255 or current <= minimum
-                or (dimmed is not None and current != dimmed)):
-            # Do not take ownership of a level set by another writer.
-            original = None
+        nonlocal original
+        if not pomera or maximum != 255 or current <= minimum:
             return current
         if select.select([control], [], [], 0)[0]:
-            # The lid can close while the idle worker is still starting.
-            if lid or control.read(1) != LID_CLOSED or select.select([control], [], [], 0)[0]:
-                return current
-            lid = True
-        if original is None:
-            original = current
-        return minimum if lid else max(minimum, (current + 1) // 2)
+            # The lid may already have reopened while this worker was starting.
+            return current
+        original = current
+        return minimum
 
     dimmed, upper = _update_direct(root, dim)
     if original is None:
@@ -119,27 +112,17 @@ def dim_until_input(root, control, *, lid=False):
         return original if pomera and maximum == upper and current == dimmed else current
 
     try:
-        # No timer or lock held while idle. EOF also covers an editor crash.
-        if control.read(1) == LID_CLOSED and not lid:
-            lid = True
-            if dimmed > POMERA_MINIMUM:
-                try:
-                    if _on_dm200_battery(root):
-                        dimmed, _ = _update_direct(root, dim)
-                except (OSError, ValueError):
-                    # Keep the earlier reduction until input or lid opening.
-                    pass
-            control.read(1)
+        # No timer or lock held while closed. EOF also covers an editor crash.
+        control.read(1)
     finally:
-        if original is not None:
-            for attempt in range(3):
-                try:
-                    _update_direct(root, restore)
-                    break
-                except BlockingIOError:
-                    if attempt == 2:
-                        raise
-                    time.sleep(0.05)
+        for attempt in range(3):
+            try:
+                _update_direct(root, restore)
+                break
+            except BlockingIOError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.05)
 
 
 def main(arguments=None):
@@ -148,15 +131,14 @@ def main(arguments=None):
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--change", type=int)
     action.add_argument("--restore", action="store_true")
-    action.add_argument("--idle-dim", action="store_true")
     action.add_argument("--lid-dim", action="store_true")
     parser.add_argument("--was-blank", action="store_true")
     args = parser.parse_args(arguments)
     if args.was_blank and not args.restore:
         parser.error("--was-blank requires --restore")
     try:
-        if args.idle_dim or args.lid_dim:
-            dim_until_input(args.root, sys.stdin.buffer, lid=args.lid_dim)
+        if args.lid_dim:
+            dim_while_closed(args.root, sys.stdin.buffer)
             return 0
         if args.restore:
             value, maximum = restore_direct(args.root, was_blank=args.was_blank)

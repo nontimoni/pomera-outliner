@@ -533,6 +533,23 @@ class Outline:
         self.selected_id = target if target in self.nodes else self.roots[0]
         return self.selected_id
 
+    def remove_empty_heading(self, node_id: str) -> Optional[str]:
+        """Lift the visible children into an empty heading's slot in one undo step."""
+        node = self.nodes[node_id]
+        if (node.text or node.note or not node.children or node.collapsed
+                or node_id == self.focus_id):
+            return None
+        siblings = self._siblings(node_id)
+        index = siblings.index(node_id)
+        self._record()
+        siblings[index:index + 1] = node.children
+        for child_id in node.children:
+            self.nodes[child_id].parent = node.parent
+        self.selected_id = node.children[0]
+        self._root_level_origins.pop(node_id, None)
+        del self.nodes[node_id]
+        return self.selected_id
+
     def merge_empty_parent(self, node_id: str) -> Optional[Tuple[str, int]]:
         """Reverse Enter at text start by filling its now-empty parent.
 

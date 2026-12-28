@@ -181,6 +181,92 @@ class EmptyItemDeletionTests(unittest.TestCase):
                         self.assertEqual(outline.roots, roots)
                         self.assert_title_focus(empty)
 
+    def test_backspace_removes_only_the_empty_parent_in_place(self):
+        for mode in ("horizontal", "vertical"):
+            for wrap in (False, True):
+                for nested in (False, True):
+                    with self.subTest(mode=mode, wrap=wrap, nested=nested):
+                        outline = Outline()
+                        outer = outline.roots[0]
+                        outline.set_text(outer, "章")
+                        before = outline.split_to_child(outer, 1) if nested else outer
+                        outline.set_text(before, "前")
+                        empty = outline.add_after(before)
+                        after = outline.add_after(empty, "後")
+                        first = outline.split_to_child(empty, 0)
+                        outline.set_text(first, "子1")
+                        second = outline.add_after(first, "子2")
+                        grandchild = outline.split_to_child(first, 2)
+                        outline.set_text(grandchild, "孫")
+                        outline.set_note(first, "子のノート")
+                        outline.toggle_completed(second)
+                        outline.set_collapsed(first, True)
+                        self.open_outline(mode, outline, empty)
+                        self.window.set_wrap_lines(wrap)
+                        original = outline.to_dict()
+
+                        self.key_at_focus(Qt.Key_Backspace)
+
+                        self.assertNotIn(empty, outline.nodes)
+                        self.assertEqual(outline.nodes[outer].children if nested else outline.roots,
+                                         [before, first, second, after])
+                        for item in (first, second):
+                            self.assertEqual(outline.nodes[item].parent, outer if nested else None)
+                        self.assertEqual(outline.nodes[first].children, [grandchild])
+                        self.assertEqual(outline.nodes[grandchild].parent, first)
+                        self.assertEqual(outline.nodes[grandchild].text, "孫")
+                        self.assertTrue(outline.nodes[first].collapsed)
+                        self.assertEqual(outline.nodes[first].note, "子のノート")
+                        self.assertTrue(outline.nodes[second].completed)
+                        self.assert_title_focus(first)
+                        self.assertEqual(self.window.view.title_edit.cursorPosition(), 0)
+                        changed = outline.to_dict()
+                        self.assertEqual(Outline.from_dict(changed).to_dict(), changed)
+                        self.key_at_focus(Qt.Key_Z, Qt.ControlModifier)
+                        self.assertEqual(outline.to_dict(), original)
+                        self.assert_title_focus(empty)
+                        self.key_at_focus(Qt.Key_Z, Qt.ControlModifier | Qt.ShiftModifier)
+                        self.assertEqual(outline.to_dict(), changed)
+                        self.assert_title_focus(first)
+
+    def test_backspace_on_only_root_after_erasing_its_last_character(self):
+        for mode in ("horizontal", "vertical"):
+            with self.subTest(mode=mode):
+                outline = Outline()
+                parent = outline.roots[0]
+                outline.set_text(parent, "親本文")
+                child = outline.split_to_child(parent, 1)
+                self.open_outline(mode, outline, parent)
+                self.window.view.title_edit.setCursorPosition(1)
+                self.key_at_focus(Qt.Key_Backspace)
+                self.assertEqual(outline.nodes[parent].text, "")
+                self.assert_title_focus(parent)
+                self.key_at_focus(Qt.Key_Backspace)
+                self.assertEqual(outline.roots, [child])
+                self.assertIsNone(outline.nodes[child].parent)
+                self.assertEqual(outline.nodes[child].text, "本文")
+                self.assert_title_focus(child)
+
+    def test_parent_with_note_zoom_root_preedit_and_forward_delete_are_protected(self):
+        for mode in ("horizontal", "vertical"):
+            for protected in ("note", "zoom", "preedit", "delete"):
+                with self.subTest(mode=mode, protected=protected):
+                    outline = Outline()
+                    parent = outline.roots[0]
+                    child = outline.split_to_child(parent, 0)
+                    outline.set_text(child, "子")
+                    if protected == "note":
+                        outline.set_note(parent, "親のノート")
+                    if protected == "zoom":
+                        outline.zoom(parent)
+                    self.open_outline(mode, outline, parent)
+                    if protected == "preedit":
+                        QApplication.sendEvent(self.app.focusWidget(), QInputMethodEvent("へんかん", []))
+                    original = outline.to_dict()
+                    self.key_at_focus(Qt.Key_Delete if protected == "delete" else Qt.Key_Backspace)
+                    self.assertEqual(outline.to_dict(), original)
+                    self.assert_title_focus(parent)
+
     def test_notes_hidden_children_and_note_editor_are_not_deleted(self):
         for mode in ("horizontal", "vertical"):
             for key in (Qt.Key_Backspace, Qt.Key_Delete):

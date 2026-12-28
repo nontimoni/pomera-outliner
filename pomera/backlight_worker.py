@@ -7,7 +7,9 @@ import argparse
 import fcntl
 import json
 from pathlib import Path
+import select
 import sys
+import time
 
 
 POMERA_MINIMUM = 41
@@ -70,17 +72,66 @@ def restore_direct(root, *, was_blank=False):
     return _update_direct(root, target)
 
 
+def dim_until_input(root, control):
+    """Hold a temporary DM200 brightness reduction only while the pipe is open."""
+    root = Path(root)
+    supplies = root.parent / "power_supply"
+    tree = root.parent.parent / "firmware/devicetree/base"
+    if b"kingjim,pomera-dm200" not in (tree / "compatible").read_bytes().split(b"\0"):
+        return
+    # Do not rely on a percentage or a stuck charge counter for this decision.
+    for field, expected in (("AC/online", "0"), ("USB/online", "0"),
+                            ("BATTERY/present", "1"), ("BATTERY/status", "Discharging")):
+        if (supplies / field).read_text(encoding="ascii").strip() != expected:
+            return
+
+    original = None
+
+    def dim(current, maximum, minimum, pomera):
+        nonlocal original
+        if (not pomera or maximum != 255 or current <= minimum
+                or select.select([control], [], [], 0)[0]):
+            return current
+        original = current
+        return max(minimum, (current + 1) // 2)
+
+    dimmed, upper = _update_direct(root, dim)
+    if original is None:
+        return
+
+    def restore(current, maximum, minimum, pomera):
+        # An external brightness adjustment, including blanking, takes priority.
+        return original if pomera and maximum == upper and current == dimmed else current
+
+    try:
+        # No timer or lock held while idle. EOF also covers an editor crash.
+        control.read(1)
+    finally:
+        for attempt in range(3):
+            try:
+                _update_direct(root, restore)
+                break
+            except BlockingIOError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.05)
+
+
 def main(arguments=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", required=True)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--change", type=int)
     action.add_argument("--restore", action="store_true")
+    action.add_argument("--idle-dim", action="store_true")
     parser.add_argument("--was-blank", action="store_true")
     args = parser.parse_args(arguments)
     if args.was_blank and not args.restore:
         parser.error("--was-blank requires --restore")
     try:
+        if args.idle_dim:
+            dim_until_input(args.root, sys.stdin.buffer)
+            return 0
         if args.restore:
             value, maximum = restore_direct(args.root, was_blank=args.was_blank)
         else:

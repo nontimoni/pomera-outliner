@@ -41,7 +41,8 @@ def private_dir(path):
     info = path.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
         raise SharingError('unsafe_directory')
-    path.chmod(0o700)
+    if stat.S_IMODE(info.st_mode) != 0o700:
+        path.chmod(0o700)
     return path
 
 

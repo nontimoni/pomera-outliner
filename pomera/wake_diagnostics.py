@@ -267,6 +267,8 @@ def snapshot(sys_root=Path("/sys"), proc_root=Path("/proc"), run=query, *, query
 
 class ActivityGate:
     """Only the first key after a wake notice or 10 seconds without input."""
+    AUTO_SNAPSHOT_IDLE_SECONDS = 60
+
     def __init__(self):
         self.last = None
         self.pending = None
@@ -283,6 +285,19 @@ class ActivityGate:
         self.last = now
         self.pending = None
         return reason
+
+    def classify(self, category, now, *, automatic, observing):
+        """Keep the first-key record even when no extra snapshots are needed."""
+        previous = self.last
+        reason = self.accept(category, now)
+        if reason is None:
+            return None, False
+        # Short writing pauses should not start two workers or postpone
+        # the next routine sample. Explicit wake signals still take priority.
+        capture = (not automatic or observing or reason != 'after_inactivity'
+                   or category == 'power' or previous is None
+                   or now - previous >= self.AUTO_SNAPSHOT_IDLE_SECONDS)
+        return reason, capture
 
 
 def screen_values(state):
@@ -702,10 +717,12 @@ def run_monitor(args):
                     observed = value.get('monotonic')
                     if not isinstance(observed, (int, float)):
                         continue
-                    reason = self.activity.accept(category, observed)
+                    reason, capture = self.activity.classify(
+                        category, observed, automatic=automatic, observing=recorder.incident is not None)
                     if reason:
                         self.note('first_input', category=category, reason=reason,
                                   observed_monotonic=observed)
+                    if capture:
                         self.take_snapshot('first_input')
                         QTimer.singleShot(1000, lambda: self.take_snapshot('first_input+1s'))
                 except (ValueError, AttributeError):

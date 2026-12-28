@@ -1101,6 +1101,26 @@ def result_paths(root):
             for session in sorted(sessions) for index in range(LIMIT)]
 
 
+def _same_collection_status(path, status):
+    """Reuse a private, valid status file until a field other than UTC changes."""
+    try:
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
+                stat.S_IMODE(info.st_mode) != 0o600):
+            return False
+        previous = read_json(path)
+        if not isinstance(previous, dict):
+            return False
+        stamp = previous.get('utc')
+        if not isinstance(stamp, str) or datetime.fromisoformat(stamp).tzinfo != timezone.utc:
+            return False
+        # JSON distinguishes false from zero, unlike Python dict equality.
+        return (json.dumps(previous, sort_keys=True, allow_nan=False) ==
+                json.dumps(dict(status, utc=stamp), sort_keys=True, allow_nan=False))
+    except (OSError, TraceError, ValueError, RecursionError):
+        return False
+
+
 def report_collection_status(root, failures=0):
     """Publish readiness once per state/version/session, without a sleep test."""
     if __package__:
@@ -1136,7 +1156,9 @@ def report_collection_status(root, failures=0):
                   helper_present=prepared, helper_diagnostic_protocol=1 if detail_ready else None, helper_detail_protocol=2 if detail_ready else None, imported_results=imported, import_failures=failures)
     if check:
         status['preflight'] = check
-    write_json(root / 'suspend-trace-status.json', status)
+    path = root / 'suspend-trace-status.json'
+    if not _same_collection_status(path, status):
+        write_json(path, status)
     # Finite states per active session/version. Repeated polling and
     # restarts reuse the same immutable incident, including after it was sent.
     if session:

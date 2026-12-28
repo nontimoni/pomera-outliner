@@ -23,6 +23,7 @@ class WrappedEditor(ThemedPlainTextEdit):
         self._setting = False
         self._processing_input = False
         self._last_text = ""
+        self._cached_block = None
         self.preedit = ""
         self.setFrameShape(QPlainTextEdit.NoFrame)
         self.setLineWrapMode(QPlainTextEdit.WidgetWidth)
@@ -31,11 +32,38 @@ class WrappedEditor(ThemedPlainTextEdit):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setUndoRedoEnabled(False)
         self.document().setDocumentMargin(0)
+        self.cursorPositionChanged.connect(self._cache_current_block)
         self.textChanged.connect(self._changed)
+
+    def _release_block(self):
+        block, self._cached_block = self._cached_block, None
+        if block is not None and block.isValid():
+            block.layout().setCacheEnabled(False)
+
+    def _cache_current_block(self):
+        # Qt can reuse shaped glyphs for caret positioning, scrolling and
+        # painting. Follow only the active paragraph, even in long notes.
+        if not self.hasFocus():
+            return
+        block = self.textCursor().block()
+        if block != self._cached_block:
+            self._release_block()
+            self._cached_block = block
+        # Replacing the text can create a new layout at the same block.
+        block.layout().setCacheEnabled(True)
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        self._cache_current_block()
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        self._release_block()
 
     def _changed(self):
         if self._processing_input:
             return
+        self._cache_current_block()
         text = self.text()
         if text != self._last_text:
             self._last_text = text
@@ -71,7 +99,10 @@ class WrappedEditor(ThemedPlainTextEdit):
         return self.toPlainText()
 
     def setDocument(self, document):
+        # setDocument can delete the old document and invalidate its handles.
+        self._release_block()
         super().setDocument(document)
+        self._cache_current_block()
         self._last_text = self.text()
 
     def setText(self, text):

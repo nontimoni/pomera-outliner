@@ -28,6 +28,48 @@ class AutomaticWakeTests(unittest.TestCase):
         self.assertEqual(gate.accept('power', 45), 'after_inactivity')
         self.assertIsNone(gate.accept('private text', 80))
 
+    def test_short_writing_pauses_keep_first_key_records_and_routine_samples(self):
+        gate = wake.ActivityGate()
+        cadence = wake.SnapshotCadence()
+        records, snapshots, periodic = [], [], []
+        # One hour, a key every twelve seconds, normal five-second control ticks.
+        for now in range(3600):
+            if now % 12 == 0:
+                reason, capture = gate.classify('ordinary', now, automatic=True, observing=False)
+                if reason:
+                    records.append(now)
+                if capture:
+                    snapshots.extend((now, now + 1))
+            if now in snapshots:
+                cadence.started(now)
+            if now % 5 == 0 and cadence.due(now, automatic=True, observing=False):
+                periodic.append(now)
+                cadence.started(now)
+        self.assertEqual(len(records), 300)
+        self.assertEqual(snapshots, [0, 1])
+        self.assertEqual(periodic, list(range(65, 3600, 60)))
+
+    def test_input_capture_preserves_diagnostic_and_long_idle_cases(self):
+        gate = wake.ActivityGate()
+        def key(now, category='ordinary', *, automatic=True, observing=False):
+            return gate.classify(category, now, automatic=automatic, observing=observing)
+
+        detail = ('after_inactivity', True)
+        self.assertEqual(key(0), detail)
+        self.assertEqual(key(9), (None, False))
+        self.assertEqual(key(19, 'shift'), ('after_inactivity', False))
+        self.assertEqual(key(78, 'modifier'), ('after_inactivity', False))
+        self.assertEqual(key(138), detail)
+        self.assertEqual(key(148, 'power'), detail)
+        self.assertEqual(key(158, observing=True), detail)
+        self.assertEqual(key(168, automatic=False), detail)
+        gate.arm('resume_notice')
+        self.assertEqual(key(169, 'private text'), (None, False))
+        self.assertEqual(key(170), ('resume_notice', True))
+        self.assertEqual(key(171), (None, False))
+        gate.arm('lid_open_notice')
+        self.assertEqual(key(172, 'shift'), ('lid_open_notice', True))
+
     def test_key_identity_collapses_before_logging(self):
         for symbol in (ord('a'), ord('z'), ord('1'), 0xFF0D, 0):
             self.assertEqual(inputs.category(symbol), 'ordinary')

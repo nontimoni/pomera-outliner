@@ -112,6 +112,7 @@ class BrightnessController(QObject):
         # A bounded queue preserves direction changes and endpoint clamping.
         if len(self.pending) >= MAX_PENDING:
             return False
+        self.end_idle_dim()
         self.pending.append(delta_percent)
         self._next()
         return True
@@ -132,6 +133,7 @@ class BrightnessController(QObject):
         """Restore a blanked display to half brightness; leave a lit one alone."""
         if self._closed or self._terminating or not self.supported:
             return False
+        self.end_idle_dim()
         # None denotes a conditional restore, serialized with brightness keys.
         if not self.pending or self.pending[-1] is not None:
             if len(self.pending) >= MAX_PENDING:
@@ -139,6 +141,18 @@ class BrightnessController(QObject):
             self.pending.append(None)
         self._next()
         return True
+
+    def begin_idle_dim(self):
+        """Start one conditional dim. Never queue a stale dim behind a key."""
+        if (self._closed or not self.platform.startswith("linux") or self._blanked
+                or self.process is not None or self.pending):
+            return
+        self._launch("idle", [str(self.worker_path), "--root", str(self.sysfs_root), "--idle-dim"])
+
+    def end_idle_dim(self):
+        if self.process is not None and self._phase == "idle" and not self.timeout.isActive():
+            self.process.closeWriteChannel()
+            self.timeout.start()
 
     def _next(self):
         if self._closed or self.process is not None or not self.pending:
@@ -166,10 +180,11 @@ class BrightnessController(QObject):
         process.readyReadStandardError.connect(lambda: self._read(process))
         process.finished.connect(lambda code, status: self._finished(process, code, status))
         process.errorOccurred.connect(lambda error: self._process_error(process, error))
-        self.timeout.start()
+        if phase != "idle":
+            self.timeout.start()
         # The packaged worker or existing image command, without a shell or
         # privilege prompt. Neither changes the caller's permissions.
-        process.start(sys.executable if phase == "direct" else self.executable, arguments)
+        process.start(sys.executable if phase in ("direct", "idle") else self.executable, arguments)
 
     def _read(self, process):
         if process is not self.process:
@@ -181,6 +196,12 @@ class BrightnessController(QObject):
 
     def _finished(self, process, code, status):
         if process is not self.process:
+            return
+        if self._phase == "idle":
+            # A missing supply or read-only backlight must not discard queued
+            # manual adjustments or interrupt the writer with a dialog.
+            self._release()
+            QTimer.singleShot(0, self._next)
             return
         if self._terminating:
             self._release()
@@ -236,7 +257,9 @@ class BrightnessController(QObject):
             detail = process.errorString()
             terminating = self._terminating
             self._release()
-            if not terminating:
+            if self._phase == "idle":
+                QTimer.singleShot(0, self._next)
+            elif not terminating:
                 self._fail("明るさの調整コマンドを起動できません。\n" + detail)
 
     def _timed_out(self):
@@ -248,11 +271,15 @@ class BrightnessController(QObject):
         # A driver-blocked process may not exit immediately after SIGKILL.
         # Keep its slot until finished, so a retry can never overlap it.
         process.kill()
-        self._fail("明るさの調整が時間内に完了しませんでした。")
+        if self._phase != "idle":
+            self._fail("明るさの調整が時間内に完了しませんでした。")
 
     def close(self):
         self._closed = True
         self.pending.clear()
+        if self.process is not None and self._phase == "idle":
+            self.end_idle_dim()
+            self.process.waitForFinished(350)
         self.timeout.stop()
         if self.process is not None:
             process, self.process = self.process, None

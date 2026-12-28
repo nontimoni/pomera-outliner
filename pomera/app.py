@@ -994,6 +994,7 @@ class MainWindow(QMainWindow):
         self.linux_terminal_action = linux_menu.addAction("端末を開く", self.open_linux_terminal)
         self.linux_desktop_action = linux_menu.addAction("デスクトップへ", self.open_linux_desktop)
         self.wifi_controller = None
+        self.idle_dim_action = None
         if sys.platform.startswith('linux'):
             from .wifi_ui import WifiController
             self.wifi_controller = WifiController(self)
@@ -1004,6 +1005,10 @@ class MainWindow(QMainWindow):
             self.wake_recording_action = linux_menu.addAction('復帰の自動記録')
             self.wake_recording_action.setCheckable(True)
             wake_supported = supported()
+            if wake_supported:
+                self.idle_dim_action = view_menu.addAction("電池使用時、無操作1分で画面を暗くする")
+                self.idle_dim_action.setCheckable(True)
+                self.idle_dim_action.setChecked(self.settings.value("power/idle_dim", True, type=bool))
             self.wake_recording_action.setEnabled(wake_supported)
             self.wake_recording_action.setChecked(wake_supported and enabled())
             self.wake_recording_action.toggled.connect(self.set_wake_recording)
@@ -1085,6 +1090,10 @@ class MainWindow(QMainWindow):
         self.brightness_controller.failed.connect(self._brightness_failed)
         self.brightness_controller.restoreFailed.connect(self._brightness_restore_failed)
         self.brightness_controller.changed.connect(self._brightness_changed)
+        if self.idle_dim_action is not None:
+            if self.idle_dim_action.isChecked():
+                self.sleep_controller.set_idle_dimmer(self.brightness_controller)
+            self.idle_dim_action.toggled.connect(self.set_idle_dim)
         from .linux_desktop import LinuxDesktopController
         self.desktop_controller = LinuxDesktopController(self)
         self.desktop_controller.failed.connect(self._desktop_failed)
@@ -1204,6 +1213,10 @@ class MainWindow(QMainWindow):
     def _restore_resume_focus(self):
         if self._resume_focus_pending and QApplication.applicationState() == Qt.ApplicationActive:
             self._restore_menu_focus()
+
+    def set_idle_dim(self, enabled):
+        self.settings.setValue("power/idle_dim", enabled)
+        self.sleep_controller.set_idle_dimmer(self.brightness_controller if enabled else None)
 
     def change_brightness(self, delta):
         if not self.view.composing:

@@ -152,7 +152,7 @@ class PromoteRootGuiTests(unittest.TestCase):
         with patch("pomera.app.sys.platform", platform):
             self.key_at_focus(Qt.Key_Left, modifiers)
 
-    def test_enter_chain_promotes_to_root_in_one_keypress(self):
+    def test_tab_enter_chain_promotes_to_root_in_one_keypress(self):
         for mode in ("horizontal", "vertical"):
             for platform in ("darwin", "linux"):
                 with self.subTest(mode=mode, platform=platform):
@@ -160,9 +160,13 @@ class PromoteRootGuiTests(unittest.TestCase):
                     root = outline.roots[0]
                     outline.set_text(root, "親")
                     self.open_outline(mode, outline)
+                    QTest.keyPress(self.app.focusWidget(), Qt.Key_Tab)
                     self.key_at_focus(Qt.Key_Return)
+                    QTest.keyRelease(self.app.focusWidget(), Qt.Key_Tab)
                     child = self.window.view.edit_id
+                    QTest.keyPress(self.app.focusWidget(), Qt.Key_Tab)
                     self.key_at_focus(Qt.Key_Return)
+                    QTest.keyRelease(self.app.focusWidget(), Qt.Key_Tab)
                     grandchild = self.window.view.edit_id
                     self.assertEqual(outline.nodes[grandchild].parent, child)
                     before = outline.to_dict()

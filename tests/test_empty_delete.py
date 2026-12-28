@@ -120,7 +120,7 @@ class EmptyItemDeletionTests(unittest.TestCase):
                         self.key_at_focus(Qt.Key_Z, Qt.ControlModifier)
                         self.assert_title_focus(child)
 
-    def test_enter_created_only_child_deletes_and_returns_to_parent(self):
+    def test_tab_enter_created_only_child_deletes_and_returns_to_parent(self):
         for mode in ("horizontal", "vertical"):
             for key in (Qt.Key_Backspace, Qt.Key_Delete):
                 with self.subTest(mode=mode, key=key):
@@ -132,7 +132,9 @@ class EmptyItemDeletionTests(unittest.TestCase):
                     event.setCommitString("。")
                     QApplication.sendEvent(self.app.focusWidget(), event)
                     self.app.processEvents()
+                    QTest.keyPress(self.app.focusWidget(), Qt.Key_Tab)
                     self.key_at_focus(Qt.Key_Return)
+                    QTest.keyRelease(self.app.focusWidget(), Qt.Key_Tab)
                     child = self.window.view.edit_id
                     self.assertEqual(outline.nodes[parent].children, [child])
                     self.assertEqual(outline.nodes[child].text, "")

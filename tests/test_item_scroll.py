@@ -463,7 +463,9 @@ class ItemScrollTests(unittest.TestCase):
         for i in range(18):
             current = self.view.edit_id
             self.view.title_edit.setCursorPosition(len(self.outline.nodes[current].text))
+            QTest.keyPress(self.view.title_edit, Qt.Key_Tab)
             self.key(Qt.Key_Return)
+            QTest.keyRelease(self.view.title_edit, Qt.Key_Tab)
             new_id = self.view.edit_id
             self.assertNotEqual(new_id, current)
             self.assertEqual(self.outline.nodes[new_id].parent, current)

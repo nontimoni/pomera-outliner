@@ -319,20 +319,24 @@ class Outline:
         self.selected_id = node.id
         return node.id
 
-    def split(self, node_id: str, position: int) -> str:
+    def split(self, node_id: str, position: int, *, selection_length: int = 0,
+              as_child: bool = False) -> str:
+        """Split the title in one undo step, leaving its original branch intact."""
         node = self.nodes[node_id]
         position = max(0, min(len(node.text), position))
         self._record()
-        new_node = Node(uuid4().hex, text=node.text[position:])
-        if node_id == self.focus_id or (
-            position == len(node.text) and node.children and not node.collapsed
-        ):
+        new_node = Node(uuid4().hex, text=node.text[position + max(0, selection_length):])
+        if as_child:
             new_node.parent = node_id
             node.children.insert(0, new_node.id)
+            node.collapsed = False
         else:
             new_node.parent = node.parent
             siblings = self._siblings(node_id)
             siblings.insert(siblings.index(node_id) + 1, new_node.id)
+            if node_id == self.focus_id:
+                # The new sibling lies just outside the current zoom scope.
+                self.focus_id = node.parent
         node.text = node.text[:position]
         self.nodes[new_node.id] = new_node
         self.selected_id = new_node.id
@@ -340,16 +344,7 @@ class Outline:
 
     def split_to_child(self, node_id: str, position: int) -> str:
         """Keep text before position and continue in a new first child."""
-        node = self.nodes[node_id]
-        position = max(0, min(len(node.text), position))
-        self._record()
-        child = Node(uuid4().hex, text=node.text[position:], parent=node_id)
-        node.text = node.text[:position]
-        node.children.insert(0, child.id)
-        node.collapsed = False
-        self.nodes[child.id] = child
-        self.selected_id = child.id
-        return child.id
+        return self.split(node_id, position, as_child=True)
 
     def indent(self, node_id: str) -> bool:
         siblings = self._siblings(node_id)

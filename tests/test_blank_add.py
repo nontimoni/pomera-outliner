@@ -120,9 +120,9 @@ class BlankSpaceEditingTests(unittest.TestCase):
                 self.key_at_focus(Qt.Key_Return)
                 next_id = self.window.view.edit_id
                 self.assertNotEqual(next_id, added)
-                self.assertEqual(outline.roots, original_roots + [added])
-                self.assertEqual(outline.nodes[added].children, [next_id])
-                self.assertEqual(outline.nodes[next_id].parent, added)
+                self.assertEqual(outline.roots, original_roots + [added, next_id])
+                self.assertEqual(outline.nodes[added].children, [])
+                self.assertIsNone(outline.nodes[next_id].parent)
                 self.assertEqual(outline.nodes[next_id].text, "")
 
     def test_undo_blank_creation_preserves_original_hidden_branches(self):

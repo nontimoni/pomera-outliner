@@ -62,19 +62,19 @@ class GuiTests(unittest.TestCase):
         self.type_text("前😀後")
         self.view.title_edit.setCursorPosition(utf16_position("前😀後", 2))
         self.key(Qt.Key_Return)
-        child = self.view.edit_id
-        self.assertEqual(self.outline.roots, [self.first])
+        sibling = self.view.edit_id
+        self.assertEqual(self.outline.roots, [self.first, sibling])
         self.assertEqual(self.outline.nodes[self.first].text, "前😀")
-        self.assertEqual(self.outline.nodes[self.first].children, [child])
-        self.assertEqual(self.outline.nodes[child].parent, self.first)
-        self.assertEqual(self.outline.nodes[child].text, "後")
+        self.assertEqual(self.outline.nodes[self.first].children, [])
+        self.assertIsNone(self.outline.nodes[sibling].parent)
+        self.assertEqual(self.outline.nodes[sibling].text, "後")
         self.key(Qt.Key_Z, Qt.ControlModifier)
         self.assertEqual(len(self.outline.nodes), 1)
         self.assertEqual(self.outline.nodes[self.first].text, "前😀後")
         self.key(Qt.Key_Z, Qt.ControlModifier | Qt.ShiftModifier)
         self.assertEqual(len(self.outline.nodes), 2)
-        self.assertEqual(self.outline.nodes[child].parent, self.first)
-        self.assertEqual(self.view.edit_id, child)
+        self.assertIsNone(self.outline.nodes[sibling].parent)
+        self.assertEqual(self.view.edit_id, sibling)
 
     def test_tab_indent_and_shift_tab_restore(self):
         self.type_text("parent")
@@ -137,9 +137,9 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(self.view.rows, [(parent, 0)])
         self.assertEqual(self.view.edit_id, parent)
         self.key(Qt.Key_Return)
-        child = self.view.edit_id
-        self.assertEqual(self.outline.nodes[child].parent, parent)
-        self.assertIn(child, self.view.row_lookup)
+        sibling = self.view.edit_id
+        self.assertEqual(self.outline.nodes[sibling].parent, self.outline.nodes[parent].parent)
+        self.assertEqual(self.view.rows, [(self.outline.nodes[parent].parent, 0), (parent, 1), (sibling, 1)])
         self.window.zoom_parent()
         self.assertIn(self.view.edit_id, self.view.row_lookup)
 

@@ -13,6 +13,7 @@ import time
 
 
 POMERA_MINIMUM = 41
+MANUAL_STEP_PERCENT = 5
 
 
 def stepped_value(current, maximum, delta_percent, minimum):
@@ -22,6 +23,11 @@ def stepped_value(current, maximum, delta_percent, minimum):
         raise ValueError("明るさの範囲が不正です。")
     if delta_percent == 0:
         return current
+    if abs(delta_percent) == MANUAL_STEP_PERCENT and maximum >= 100:
+        # Match the controller's rounded percentage. Adding 13/255 on every
+        # press would turn four steps from 50% into 71% instead of 70%.
+        percent = round(current * 100 / maximum) + delta_percent
+        return max(minimum, min(maximum, (maximum * percent + 50) // 100))
     step = max(1, (maximum * abs(delta_percent) + 50) // 100)
     return max(minimum, min(maximum, current + (step if delta_percent > 0 else -step)))
 

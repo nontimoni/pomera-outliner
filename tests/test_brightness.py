@@ -83,6 +83,42 @@ class BrightnessTests(unittest.TestCase):
         self.assertEqual(stepped_value(250, 255, 10, 41), 255)
         self.assertEqual(stepped_value(0, 255, 10, 41), 41)
 
+    def test_five_percent_steps_do_not_accumulate_rounding_errors(self):
+        for value in range(41, 256):
+            for delta in (-5, 5):
+                with self.subTest(value=value, delta=delta):
+                    result = stepped_value(value, 255, delta, 41)
+                    self.assertTrue(41 <= result <= 255)
+                    self.assertEqual(round(result * 100 / 255),
+                                     max(16, min(100, round(value * 100 / 255) + delta)))
+        self.assertEqual(stepped_value(5, 10, 5, 1), 6)
+        self.assertEqual(stepped_value(5, 10, -5, 1), 4)
+
+    def test_five_percent_direct_round_trip_and_blanking(self):
+        path = self.device(current=128)
+        controller = self.make_controller()
+        for delta in [5] * 10 + [-5] * 10:
+            self.assertTrue(controller.change(delta))
+        self.wait_idle()
+        self.assertEqual(self.changes, list(range(55, 101, 5)) + list(range(95, 49, -5)))
+        self.assertEqual((path / "brightness").read_text(), "128\n")
+        (path / "brightness").write_text("51")
+        for delta in (-5, -5, 5, 5):
+            controller.change(delta)
+        self.wait_idle()
+        self.assertEqual(self.changes[-4:], [16, 0, 16, 21])
+        self.assertFalse(self.errors)
+
+    def test_five_percent_command_round_trip(self):
+        script, state, log = self.command()
+        controller = self.make_controller(script)
+        for delta in (5, 5, 5, 5, -5, -5, -5, -5):
+            controller.change(delta)
+        self.wait_idle()
+        self.assertEqual(self.changes, [55, 60, 65, 70, 65, 60, 55, 50])
+        self.assertEqual(state.read_text(), "128")
+        self.assertFalse(self.errors)
+
     def test_rejects_bad_status_and_delta_without_writing(self):
         self.assertEqual(parse_status("128/255\n"), (128, 255))
         for value in ("128", "256/255", "4/0", "-1/255", "128/255\nextra", "4/9999999999"):

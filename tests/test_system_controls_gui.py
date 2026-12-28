@@ -94,14 +94,22 @@ class SystemControlsGuiTests(unittest.TestCase):
         for key in (Qt.Key_Up, Qt.Key_Down):
             QTest.keyClick(self.window.view.title_edit, key, Qt.ControlModifier | Qt.AltModifier)
             self.app.processEvents()
-        self.assertEqual(self.brightness.calls, [("change", 10), ("change", -10)])
+        self.assertEqual(self.brightness.calls, [("change", 5), ("change", -5)])
         self.assertEqual(self.window.outline.to_dict(), before)
         self.assertFalse(self.window.tab_strip.isVisible())
         self.assertFalse(self.window.footer.isVisible())
 
+    def test_brightness_menu_matches_five_percent_shortcuts(self):
+        actions = self.window.brightness_actions
+        self.assertEqual([a.text() for a in actions],
+                         ["画面を明るくする（5%）", "画面を暗くする（5%）"])
+        for action in actions:
+            action.trigger()
+        self.assertEqual(self.brightness.calls, [("change", 5), ("change", -5)])
+
     def test_brightness_does_not_interrupt_composition_or_repeat_error_dialogs(self):
         self.window.view.composing = True
-        self.window.change_brightness(10)
+        self.window.change_brightness(5)
         self.assertFalse(self.brightness.calls)
         self.window.view.composing = False
         self.brightness.failed.emit("permission denied")

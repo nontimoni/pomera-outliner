@@ -70,12 +70,13 @@ class OutlineTests(unittest.TestCase):
         self.assertEqual(outline.nodes[self.b].text, "第二章")
         self.assertNotIn(new_id, outline.nodes)
 
-    def test_enter_after_expanded_parent_creates_first_child(self):
+    def test_enter_after_expanded_parent_creates_sibling_after_branch(self):
         outline = self.outline
         outline.indent(self.c)
         new_id = outline.split(self.b, len(outline.nodes[self.b].text))
-        self.assertEqual(outline.nodes[self.b].children, [new_id, self.c])
-        self.assertEqual(outline.nodes[new_id].parent, self.b)
+        self.assertEqual(outline.nodes[self.b].children, [self.c])
+        self.assertIsNone(outline.nodes[new_id].parent)
+        self.assertEqual(outline.visible_rows()[-3:], [(self.b, 0), (self.c, 1), (new_id, 0)])
 
     def test_enter_after_collapsed_parent_creates_sibling(self):
         outline = self.outline
@@ -85,16 +86,19 @@ class OutlineTests(unittest.TestCase):
         self.assertEqual(outline.roots, [self.a, self.b, new_id])
         self.assertEqual(outline.nodes[self.b].children, [self.c])
 
-    def test_split_focused_title_keeps_new_child_visible(self):
+    def test_split_focused_title_reveals_sibling_and_undo_restores_focus(self):
         outline = self.outline
         outline.set_collapsed(self.b, True)
         outline.zoom(self.b)
         new_id = outline.split(self.b, 1)
-        self.assertEqual(outline.nodes[new_id].parent, self.b)
+        self.assertIsNone(outline.nodes[new_id].parent)
         self.assertEqual(outline.nodes[new_id].text, "二章")
-        self.assertEqual(outline.visible_rows(), [(self.b, 0), (new_id, 1)])
-        self.assertFalse(outline.outdent(new_id))
+        self.assertIsNone(outline.focus_id)
+        self.assertEqual(outline.visible_rows(), [(self.a, 0), (self.b, 0), (new_id, 0), (self.c, 0)])
         self.assertEqual(outline.selected_id, new_id)
+        self.assertTrue(outline.undo())
+        self.assertEqual(outline.focus_id, self.b)
+        self.assertEqual(outline.visible_rows(), [(self.b, 0)])
 
     def test_typing_is_coalesced_and_boundary_separates_history(self):
         outline = self.outline

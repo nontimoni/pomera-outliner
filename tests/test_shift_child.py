@@ -1,4 +1,4 @@
-"""Tab+Enter advances one page leader and performs Enter's split."""
+"""Tab+Enter advances one page leader and splits into a child; Enter adds a sibling."""
 import bisect
 import copy
 from contextlib import contextmanager
@@ -105,8 +105,23 @@ class TabEnterChildTests(unittest.TestCase):
             with self.subTest(mode=mode), self.fixture(mode) as window:
                 QTest.keyClick(window.view.title_edit, Qt.Key_Return)
                 self.app.processEvents()
-                self.assertEqual(window.outline.nodes[window.view.edit_id].parent, "3")
+                self.assertEqual(window.outline.nodes[window.view.edit_id].parent, "2")
+                self.assertEqual(window.outline.nodes["2"].children, ["3", window.view.edit_id])
                 self.assertEqual(self.leader(window), "0")
+
+    def test_keypad_enter_adds_sibling_unless_tab_is_held(self):
+        for mode in ("vertical", "horizontal"):
+            with self.subTest(mode=mode), self.fixture(mode) as window:
+                view, outline = window.view, window.outline
+                QTest.keyClick(view.title_edit, Qt.Key_Enter, Qt.KeypadModifier)
+                sibling = view.edit_id
+                self.assertEqual(outline.nodes["2"].children, ["3", sibling])
+                QTest.keyPress(view.title_edit, Qt.Key_Tab)
+                QTest.keyClick(view.title_edit, Qt.Key_Enter, Qt.KeypadModifier)
+                QTest.keyRelease(view.title_edit, Qt.Key_Tab)
+                self.app.processEvents()
+                self.assertEqual(outline.nodes[sibling].children, [view.edit_id])
+                self.assertEqual(outline.nodes[view.edit_id].parent, sibling)
 
     def test_shift_enter_opens_note_without_adding_or_advancing(self):
         for mode in ("vertical", "horizontal"):

@@ -240,7 +240,7 @@ class ScrollFoldKeyTests(unittest.TestCase):
                     patch.object(self.view, "pan_vertical") as pan:
                 self.key(Qt.Key_Up, Qt.ControlModifier | Qt.AltModifier)
                 self.key(Qt.Key_Down, Qt.ControlModifier | Qt.AltModifier)
-                self.assertEqual(brightness.call_args_list, [call(10), call(-10)])
+                self.assertEqual(brightness.call_args_list, [call(5), call(-5)])
                 pan.assert_not_called()
             self.assertFalse(self.outline.nodes[self.first].collapsed)
 

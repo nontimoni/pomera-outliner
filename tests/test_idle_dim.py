@@ -68,12 +68,12 @@ class OpenDisplayTests(unittest.TestCase):
         self.assertFalse(any(timer.isActive() for timer in self.sleep.findChildren(QTimer)))
         self.now += 60
         self.sleep.poll()
-        window.change_brightness(-10)
+        window.brightness_actions[1].trigger()
         self.now += 600
         self.sleep.poll()
         QTest.keyClick(window.view.title_edit, Qt.Key_B)
         self.assertEqual(window.view.title_edit.text(), "b")
-        self.assertEqual(self.display.method_calls, [call.change(-10)])
+        self.assertEqual(self.display.method_calls, [call.change(-5)])
         self.backend.request_suspend.assert_not_called()
 
     def test_configured_sleep_still_runs_at_its_deadline_without_dimming(self):

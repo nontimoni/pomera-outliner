@@ -160,7 +160,9 @@ class TailChildArrowTests(unittest.TestCase):
                 for _ in range(4):
                     self.key(window, repeat=True)
                 self.assertEqual(len(window.outline.nodes), 2)
+                QTest.keyPress(window.view.title_edit, Qt.Key_Tab)
                 QTest.keyClick(window.view.title_edit, Qt.Key_Return)
+                QTest.keyRelease(window.view.title_edit, Qt.Key_Tab)
                 second = window.view.edit_id
                 self.key(window, False)
                 for _ in range(4):

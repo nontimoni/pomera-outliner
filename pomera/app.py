@@ -80,7 +80,12 @@ class OutlineView(QAbstractScrollArea):
             widget.customContextMenuRequested.connect(lambda pos, widget=widget: self.context_menu(widget, pos))
             widget.hide()
         self.title_edit.textEdited.connect(lambda text: self.edited("text", text))
-        self.note_edit.textChanged.connect(lambda: self.edited("note", self.note_edit.toPlainText()))
+        # Custom editors publish committed text once, before their layout
+        # notification. Qt's raw textChanged can also fire for IME formatting.
+        if hasattr(self.note_edit, "textEdited"):
+            self.note_edit.textEdited.connect(lambda text: self.edited("note", text))
+        else:
+            self.note_edit.textChanged.connect(lambda: self.edited("note", self.note_edit.toPlainText()))
         self.title_edit.cursorPositionChanged.connect(self.ensure_caret)
         self.note_edit.cursorPositionChanged.connect(self.ensure_caret)
         self.rebuild()
@@ -2131,11 +2136,15 @@ class MainWindow(QMainWindow):
         self.breadcrumb.setToolTip(full)
         self.breadcrumb.setMinimumWidth(0)
 
-    def changed(self):
+    def changed(self, *, text_only=False):
+        # Further characters in the same unsaved field don't change the
+        # tab, bookmarks or actions. Avoid resolving the title on SD again.
+        refresh = not text_only or not self.dirty or self.notice is not None
         self.notice = None
         self.dirty = True
         self.timer.start()
-        self.update_status()
+        if refresh:
+            self.update_status()
 
     def update_status(self):
         if hasattr(self, 'bookmark_action'):

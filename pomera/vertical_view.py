@@ -66,6 +66,8 @@ class VerticalOutlineView(OutlineView):
         self._tab_held = False
         self._tab_used = False
         self._overflow_indicators = []
+        self._placed_fields = None
+        self._active_overflow = None
         super().__init__(window)
 
     def create_editors(self):
@@ -243,6 +245,7 @@ class VerticalOutlineView(OutlineView):
     def update_scrollbars(self, damage=None):
         previous = self._in_layout
         self._in_layout = True
+        offsets = self.offsets
         old_view = (self.horizontalScrollBar().value(), self.verticalScrollBar().value(), self.viewport().size())
         try:
             self._update_scroll_ranges()
@@ -250,11 +253,14 @@ class VerticalOutlineView(OutlineView):
                 self._scroll_to_caret()
             # Range clamps and caret following have now reached their final
             # values. Never resize at the intermediate, pre-scroll position.
-            self.position_editor()
+            # A staircase rebase can replace every offset even if the
+            # resulting page happens to have the same scrollbar values.
+            if self.position_editor(same_columns=damage is not None and offsets is self.offsets):
+                return
         finally:
             self._in_layout = previous
         new_view = (self.horizontalScrollBar().value(), self.verticalScrollBar().value(), self.viewport().size())
-        if damage is None or old_view != new_view:
+        if damage is None or offsets is not self.offsets or old_view != new_view:
             self.viewport().update()
         else:
             self.viewport().update(damage)
@@ -268,19 +274,49 @@ class VerticalOutlineView(OutlineView):
         note = QRect(int(title.left() - 10 - note_width), int(top), int(note_width), int(note_height))
         return title, note
 
-    def position_editor(self):
+    def position_editor(self, *, same_columns=False):
+        """Place both fields and return whether the backing page is unchanged."""
         if self.edit_id not in self.row_lookup or self.edit_id not in self.title_layouts:
-            return
+            return False
         # Reanchor paths change the horizontal origin inside a layout batch;
         # refresh here too, after that final origin has been chosen.
         self._update_vertical_pan_range()
         title, note = self.field_rects(self.row_lookup[self.edit_id])
+        viewport = self.viewport().rect()
         with self.title_edit.input_update_batch(), self.note_edit.input_update_batch():
-            self.title_edit.set_content_view(title, self.viewport().rect(), self.item_scroll(self.edit_id, "text"))
-            self.note_edit.set_content_view(note, self.viewport().rect(), self.item_scroll(self.edit_id, "note"))
+            self.title_edit.set_content_view(title, viewport, self.item_scroll(self.edit_id, "text"))
+            self.note_edit.set_content_view(note, viewport, self.item_scroll(self.edit_id, "note"))
+        fields = (self.edit_id, self.edit_field, title, note, viewport,
+                  self.horizontalScrollBar().value(), self.verticalScrollBar().value())
+        if same_columns and self._placed_fields == fields:
+            # The editor paints its own text and local scroll. Neither the
+            # backing column nor any other field moved, so only this field
+            # can have gained or lost an overflow arrow.
+            editor, frame = (self.title_edit, title) if self.edit_field == "text" else (self.note_edit, note)
+            directions = self._field_overflow(editor._layout(), frame, self.item_scroll(), viewport)
+            if directions == self._active_overflow:
+                return True
+        self._placed_fields = fields
         self.update_overflow_indicators()
+        return False
+
+    @staticmethod
+    def _field_overflow(layout, frame, scroll, viewport):
+        origin = QPoint(frame.left() + frame.width() - layout.width, frame.top() - scroll)
+        bounds = layout.text_bounds.translated(origin)
+        directions = set()
+        if not bounds.isEmpty():
+            if bounds.left() < viewport.left():
+                directions.add("left")
+            if bounds.right() > viewport.right():
+                directions.add("right")
+        visible = frame.intersected(viewport)
+        if not visible.isEmpty():
+            directions.update(layout.overflow_directions(QRectF(visible).translated(-origin)) & {"up", "down"})
+        return directions
 
     def update_overflow_indicators(self):
+        self._active_overflow = None
         viewport = self.viewport().rect()
         if viewport.width() < 12 or viewport.height() < 12:
             for marker in self._overflow_indicators:
@@ -306,18 +342,12 @@ class VerticalOutlineView(OutlineView):
                 layout = (self.title_layouts if field == "text" else self.note_layouts)[node_id]
                 if active and field == self.edit_field:
                     layout = (self.title_edit if field == "text" else self.note_edit)._layout()
-                origin = QPoint(frame.left() + frame.width() - layout.width,
-                                frame.top() - self.item_scroll(node_id, field))
-                bounds = layout.text_bounds.translated(origin)
-                if not bounds.isEmpty():
-                    if bounds.left() < viewport.left():
-                        horizontal.add("left")
-                    if bounds.right() > viewport.right():
-                        horizontal.add("right")
-                visible = frame.intersected(viewport)
-                if visible.isEmpty():
+                directions = self._field_overflow(layout, frame, self.item_scroll(node_id, field), viewport)
+                if active and field == self.edit_field:
+                    self._active_overflow = directions
+                horizontal.update(directions & {"left", "right"})
+                if not directions.intersection(("up", "down")):
                     continue
-                directions = layout.overflow_directions(QRectF(visible).translated(-origin))
                 x = max(0, min(viewport.width() - 10, frame.right() + 2))
                 background = self.item_background(node_id)
                 for direction in ("up", "down"):
@@ -673,7 +703,7 @@ class VerticalOutlineView(OutlineView):
         getattr(self.outline, "set_" + field)(self.edit_id, text)
         # VerticalEditor emits layoutChanged after the committed edit. Update
         # geometry there once, including IME-only changes which do not edit it.
-        self.window.changed()
+        self.window.changed(text_only=True)
         if self.edit_id == self.outline.focus_id:
             self.window.update_breadcrumbs()
 

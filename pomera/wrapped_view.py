@@ -3,7 +3,7 @@ import bisect
 import math
 
 from PyQt5.QtCore import QEvent, QPoint, QRect, QRectF, Qt, pyqtSignal
-from PyQt5.QtGui import QColor, QFont, QFontMetricsF, QKeyEvent, QPainter, QPolygon, QRegion, QTextCursor, QTextDocument, QTextOption
+from PyQt5.QtGui import QColor, QFont, QFontMetricsF, QInputMethodEvent, QKeyEvent, QPainter, QPolygon, QRegion, QTextCursor, QTextDocument, QTextOption
 from PyQt5.QtWidgets import QPlainTextEdit
 
 from .app import ITEM_GAP, OutlineView, python_position, utf16_position
@@ -72,13 +72,23 @@ class WrappedEditor(ThemedPlainTextEdit):
         self.layoutChanged.emit()
 
     def inputMethodEvent(self, event):
+        # A plain preedit changes the block layout but not the manuscript.
+        # Qt can emit textChanged even then. Re-read text for all edits,
+        # including replacement or composition over an existing selection.
+        may_edit = (event.commitString() or event.replacementStart() or event.replacementLength()
+                    or self.hasSelectedText()
+                    or any(a.type == QInputMethodEvent.Selection for a in event.attributes()))
         self.preedit = event.preeditString()
         self._processing_input = True
         try:
             super().inputMethodEvent(event)
         finally:
             self._processing_input = False
-        self._changed()
+        if may_edit:
+            self._changed()
+        else:
+            self._cache_current_block()
+            self.layoutChanged.emit()
 
     def keyPressEvent(self, event):
         # The input method receives keys before QWidget. A navigation key
@@ -179,6 +189,7 @@ class WrappedOutlineView(OutlineView):
         self._loaded_field = None
         self._tab_held = self._tab_used = False
         self._overflow_indicators = []
+        self._overflow_edges = None
         self._item_spacing = None
         self._pan_widths_source = None
         self._pan_widths_suffix = []
@@ -192,11 +203,11 @@ class WrappedOutlineView(OutlineView):
         for editor in (self.title_edit, self.note_edit):
             editor.setLineWrapMode(QPlainTextEdit.WidgetWidth if self.wrapped else QPlainTextEdit.NoWrap)
             editor.horizontalScrollBar().valueChanged.connect(self.remember_scroll)
-            editor.horizontalScrollBar().rangeChanged.connect(self.update_overflow_indicators)
+            # Qt grows the range *before* advancing its value, sometimes
+            # twice for one character. Let remember_scroll handle the final
+            # edges synchronously; only a range-only change needs this check.
+            editor.horizontalScrollBar().rangeChanged.connect(self._refresh_field_overflow, Qt.QueuedConnection)
         self.note_edit.setPlaceholderText("ノートを書く…（Escで本文に戻る）")
-        # Publish the committed note before layoutChanged; QPlainTextEdit's
-        # outer textChanged slots otherwise run after this editor's layout.
-        self.note_edit.textEdited.connect(lambda text: self.edited("note", text))
         self.title_edit.layoutChanged.connect(self.editor_layout_changed)
         self.note_edit.layoutChanged.connect(self.editor_layout_changed)
 
@@ -233,10 +244,13 @@ class WrappedOutlineView(OutlineView):
             height = editor.needed_height() + 4
             # The native editor already laid out the visible line, including
             # IME preedit. Don't build a second, hidden QTextDocument on
-            # every keystroke. Wrapped fields still need the target width
-            # before the editor has been placed after a resize.
-            if not self.wrapped and not self.loading and self._loaded_field == (node_id, field):
-                return max(minimum, height)
+            # every keystroke. A hidden or resizing wrapped field may
+            # not have settled at the target width yet.
+            if not self.loading and self._loaded_field == (node_id, field):
+                depth = self.rows[self.row_lookup[node_id]][1]
+                if not self.wrapped or (editor.isVisible()
+                        and editor.viewport().width() == self.field_width(depth, node_id)):
+                    return max(minimum, height)
         else:
             height = 0
         height = max(height, math.ceil(self.field_document(node_id, field).size().height()) + 8)
@@ -351,11 +365,14 @@ class WrappedOutlineView(OutlineView):
         self.note_edit.verticalScrollBar().setValue(0)
         self.update_overflow_indicators()
 
-    def ensure_caret(self, *_):
+    def ensure_caret(self, *_, after_layout=False):
         if self.loading or self._reflowing or self.edit_id not in self.row_lookup:
             return
         editor = self.title_edit if self.edit_field == "text" else self.note_edit
-        if editor.text() != getattr(self.outline.nodes[self.edit_id], self.edit_field):
+        text = getattr(self.outline.nodes[self.edit_id], self.edit_field)
+        # layoutChanged follows publication of the committed text. Only
+        # independent cursor signals can arrive before that publication.
+        if not after_layout and editor.text() != text:
             return  # Qt can emit cursorPositionChanged before the text change.
         editor.ensureCursorVisible()
         editor.verticalScrollBar().setValue(0)
@@ -393,17 +410,35 @@ class WrappedOutlineView(OutlineView):
                 bar.setValue(bar.value() + delta)
                 if leader == self.row_lookup[self.edit_id]:
                     bar.setValue(max(bar.value(), self.offsets[leader] - 16))
-        self.remember_scroll()
-        self.update_overflow_indicators()
+        self.remember_scroll(text=text)
 
-    def remember_scroll(self, *_):
+    def remember_scroll(self, *values, text=None):
         if self.loading or self._reflowing or self._loaded_field is None:
             return
         node_id, field = self._loaded_field
         editor = self.title_edit if field == "text" else self.note_edit
         self._item_scroll[node_id, field] = editor.horizontalScrollBar().value()
-        self._cursor_positions[node_id, field] = python_position(editor.text(), editor.cursorPosition())
-        self.update_overflow_indicators()
+        # Scrollbar signals don't move the insertion point. Convert from Qt
+        # offsets only on caret updates and when leaving a field.
+        if not values:
+            if text is None:
+                text = editor.text()
+            cursor = editor.textCursor()
+            self._cursor_positions[node_id, field] = len(text) if cursor.atEnd() else python_position(text, cursor.position())
+        self._refresh_field_overflow()
+
+    def _field_edges(self):
+        maximum = self.item_scroll_maximum()
+        scroll = min(self.item_scroll(), maximum)
+        return scroll > 0, scroll < maximum
+
+    def _refresh_field_overflow(self, *_):
+        # Qt emits range and value changes as the preedit grows. Within a
+        # stationary field only crossing a horizontal edge changes a hint.
+        # Position, page and theme changes still request a full refresh.
+        if (not self.loading and not self._reflowing and self._loaded_field is not None
+                and self._field_edges() != self._overflow_edges):
+            self.update_overflow_indicators()
 
     def item_scroll(self, node_id=None, field=None):
         return self._item_scroll.get((node_id or self.edit_id, field or self.edit_field), 0)
@@ -466,6 +501,7 @@ class WrappedOutlineView(OutlineView):
         if self.note_edit.preedit or self.note_edit.text() != node.note:
             self.note_edit.setText(node.note)
         self._loaded_field = (node_id, field)
+        self._overflow_edges = None
         previous = self._reflowing
         self._reflowing = True
         try:
@@ -567,6 +603,8 @@ class WrappedOutlineView(OutlineView):
     def update_overflow_indicators(self, *_):
         if not self.rows or self.loading:
             return
+        if self._loaded_field is not None:
+            self._overflow_edges = self._field_edges()
         colors = self.window.colors
         viewport = self.viewport().rect()
         sy = self.verticalScrollBar().value()
@@ -615,13 +653,21 @@ class WrappedOutlineView(OutlineView):
         if text == getattr(self.outline.nodes[self.edit_id], field):
             return
         getattr(self.outline, "set_" + field)(self.edit_id, text)
-        self.window.changed()
+        self.window.changed(text_only=True)
         if self.edit_id == self.outline.focus_id:
             self.window.update_breadcrumbs()
 
     def editor_layout_changed(self):
         if (self.loading or self._reflowing or self.edit_id not in self.row_lookup
                 or self.edit_id not in self.outline.nodes):
+            return
+        # The native editor paints its own committed and composing text.
+        # Keep the surrounding row intact unless the field itself resized;
+        # even a small height change inside the row padding can move a note.
+        editor = self.title_edit if self.edit_field == "text" else self.note_edit
+        padding = 4 if self.edit_field == "text" else 0
+        if editor.height() + padding == self.field_height(self.edit_id, self.edit_field):
+            self.ensure_caret(after_layout=True)
             return
         self._reflowing = True
         try:
@@ -639,7 +685,7 @@ class WrappedOutlineView(OutlineView):
             self.update_scrollbars(damage)
         finally:
             self._reflowing = False
-        self.ensure_caret()
+        self.ensure_caret(after_layout=True)
 
     def resizeEvent(self, event):
         self.widths = [self.node_width(node_id, depth) for node_id, depth in self.rows]

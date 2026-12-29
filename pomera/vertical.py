@@ -79,13 +79,16 @@ class VerticalGlyph:
     rect: QRectF
 
 
-# A deliberately narrow set of single-code-unit, full-cell characters.
-# Combining marks (including U+3099/309A), surrogates, variation selectors,
-# tabs and proportional Latin text always take Qt's grapheme path.
-_CELL_TEXT = re.compile(
-    r"[\n\u3000-\u3029\u3030-\u303f\u3041-\u3096\u309b-\u30ff"
-    r"\u3400-\u4dbf\u4e00-\u9fff\uff01-\uff60…‥―—〜]*"
+# Keep the fast paths restricted to standalone, single UTF-16 unit cells.
+# Combining marks (including U+3099/309A), surrogates, variation selectors
+# and CRLF still require Qt segmentation of the entire string.
+_FULL_CELLS = (
+    r"\u3000-\u3029\u3030-\u303f\u3041-\u3096\u309b-\u30ff"
+    r"\u3400-\u4dbf\u4e00-\u9fff\uff01-\uff60…‥―—〜"
 )
+_CELL_TEXT = re.compile(r"[\n" + _FULL_CELLS + r"]*")
+_MIXED_CELL_TEXT = re.compile(r"[\n" + _FULL_CELLS + r"]*[\t -~][\n\t -~" + _FULL_CELLS + r"]*")
+_CELL_RUNS = re.compile(r"[" + _FULL_CELLS + r"]+|[\n\t -~]")
 
 
 class _ColumnPositions:
@@ -147,17 +150,49 @@ class VerticalLayout:
                 self.text_bounds = self.text_bounds.united(bounds)
 
     def _layout_mixed(self, metrics, limit):
-        self._clusters = []
-        self.boundaries = [0]
+        # A pending IME consonant, a space or a digit need not trigger
+        # per-grapheme work for the Japanese text on either side.
+        simple = not self.text.isascii() and _MIXED_CELL_TEXT.fullmatch(self.text)
+        if simple:
+            self._clusters = self.text
+            self.boundaries = range(len(self.text) + 1)
+            items = ((m.group(), m.start(), m.end()) for m in _CELL_RUNS.finditer(self.text))
+        else:
+            self._clusters = []
+            self.boundaries = [0]
+            items = graphemes(self.text)
         self._column_starts = [0]
         offsets = [0.0]
         advances = {}
-        for cluster, _, end in graphemes(self.text):
-            self._clusters.append(cluster)
-            self.boundaries.append(end)
+        for cluster, start, end in items:
+            if simple:
+                index = start
+                if end - start > 1:
+                    # Only full-width cells are grouped. Keep fractional
+                    # offsets from the preceding proportional ASCII glyph.
+                    step = self.cell_height
+                    while index < end:
+                        base = offsets[-1]
+                        count = end - index
+                        if limit is not None:
+                            count = min(count, max(0, int((limit - base) // step)))
+                        if base:
+                            offsets.extend(base + k * step for k in range(1, count + 1))
+                        else:
+                            offsets.extend(range(step, (count + 1) * step, step))
+                        index += count
+                        if index < end:
+                            self._column_offsets.append(offsets)
+                            self._column_starts.append(index)
+                            offsets = [0.0]
+                    continue
+            else:
+                index = len(self._clusters)
+                self._clusters.append(cluster)
+                self.boundaries.append(end)
             if cluster in ("\n", "\r", "\r\n", "\u2029"):
                 self._column_offsets.append(offsets)
-                self._column_starts.append(len(self._clusters))
+                self._column_starts.append(index + 1)
                 offsets = [0.0]
                 continue
             if cluster == "\t":
@@ -172,7 +207,7 @@ class VerticalLayout:
                 advance = self.cell_height
             if limit is not None and offsets[-1] and offsets[-1] + advance > limit:
                 self._column_offsets.append(offsets)
-                self._column_starts.append(len(self._clusters) - 1)
+                self._column_starts.append(index)
                 offsets = [0.0]
             offsets.append(offsets[-1] + advance)
         self._column_offsets.append(offsets)
@@ -333,6 +368,7 @@ class VerticalEditor(QWidget):
         self._engine.document().setDocumentMargin(0)
         self._setting = False
         self._last_text = ""
+        self._painted_tail = None
         self._processing_input_method = False
         self._native_preedit = False
         self._pending_cursor = False
@@ -360,11 +396,11 @@ class VerticalEditor(QWidget):
         self._engine.cursorPositionChanged.connect(self._cursor_changed)
         self._engine.selectionChanged.connect(self.update)
 
-    def _text_changed(self):
+    def _text_changed(self, *, preedit_only=False):
         if self._processing_input_method:
             return
         with self.input_update_batch():
-            text = self.text()
+            text = self._last_text if preedit_only else self.text()
             # QTextDocument can notify for preedit formatting alone. Only
             # committed changes belong in save/undo transactions.
             if text != self._last_text:
@@ -377,8 +413,28 @@ class VerticalEditor(QWidget):
             if self._pending_cursor:
                 self._pending_cursor = False
                 self.cursorPositionChanged.emit()
-            self.update()
+            self._update_after_input()
             self._update_input_method()
+
+    def _update_after_input(self):
+        # Columns are anchored on the right. At the end of a manuscript,
+        # changing the preedit or appending/deleting a suffix leaves the
+        # earlier columns untouched. Include a neighbour for wrap boundaries,
+        # a combining character joining its base, and the previous caret.
+        previous = self._painted_tail
+        self._painted_tail = None
+        cursor = self.textCursor()
+        text = self._last_text
+        if (previous and text and not self._setting and not cursor.hasSelection()
+                and cursor.atEnd() and (text.startswith(previous) or previous.startswith(text))):
+            layout = self._layout()
+            end = min(cursor.position(), utf16_length(previous))
+            before = layout.caret(max(0, end - 1)).translated(self._text_origin(layout))
+            right = before.right() + layout.column_width
+            if 0 < right < self.width():
+                self.update(0, 0, right + 1, self.height())
+                return
+        self.update()
 
     def _cursor_changed(self):
         if not self._moving_column:
@@ -418,6 +474,8 @@ class VerticalEditor(QWidget):
             return self.text()
         position = self.cursorPosition()
         text = self.text()
+        if position == self.document().characterCount() - 1:
+            return text + self.preedit
         return utf16_slice(text, 0, position) + self.preedit + utf16_slice(text, position)
 
     def _layout(self, height=None):
@@ -441,8 +499,12 @@ class VerticalEditor(QWidget):
         visible = content_rect.intersected(viewport_rect)
         if visible.isEmpty():
             visible = QRect(0, 0, 0, 0)
+        offset = content_rect.topLeft() - visible.topLeft() - QPoint(0, offset_y)
+        if (self._content_width == content_rect.width() and self._content_offset == offset
+                and self.geometry() == visible):
+            return
         self._content_width = content_rect.width()
-        self._content_offset = content_rect.topLeft() - visible.topLeft() - QPoint(0, offset_y)
+        self._content_offset = offset
         self.setGeometry(visible)
         self.update()
         self._update_input_method()
@@ -474,6 +536,7 @@ class VerticalEditor(QWidget):
 
     def setText(self, text):
         self.reset_column_goal()
+        self._painted_tail = None
         self._setting = True
         self._native_preedit = False
         self.preedit = ""
@@ -547,6 +610,7 @@ class VerticalEditor(QWidget):
 
     def setDocument(self, document):
         """Use an existing plain-text document, including its undo history."""
+        self._painted_tail = None
         self._cache = None
         self.reset_column_goal()
         self._engine.setDocument(document)
@@ -690,9 +754,10 @@ class VerticalEditor(QWidget):
         # We paint the preedit ourselves. Sending each change of kana or
         # conversion candidate to the hidden horizontal editor also reshapes
         # the entire paragraph. Qt still owns all edits and selection changes.
-        if (event.commitString() or event.replacementStart() or event.replacementLength()
-                or self.hasSelectedText() or self._native_preedit
-                or any(attr.type == QInputMethodEvent.Selection for attr in self._preedit_attributes)):
+        forward = (event.commitString() or event.replacementStart() or event.replacementLength()
+                   or self.hasSelectedText() or self._native_preedit
+                   or any(attr.type == QInputMethodEvent.Selection for attr in self._preedit_attributes))
+        if forward:
             self._processing_input_method = True
             try:
                 self._engine.process_input_method(event)
@@ -700,7 +765,7 @@ class VerticalEditor(QWidget):
             finally:
                 self._processing_input_method = False
         # Commit/cursor/preedit notifications describe one atomic IME event.
-        self._text_changed()
+        self._text_changed(preedit_only=not forward)
         original.accept()
 
     def inputMethodQuery(self, query):
@@ -752,18 +817,23 @@ class VerticalEditor(QWidget):
         painter.setClipRect(visible)
         palette = self.palette()
         painter.fillRect(self.rect(), palette.color(QPalette.Base))
-        if not self.text() and not self.preedit:
+        self._painted_tail = None
+        if self.document().isEmpty() and not self.preedit:
             draw_vertical_text(painter, self.rect(), self._placeholder, self.font(), palette.color(QPalette.PlaceholderText))
         else:
             layout = self._layout()
             painter.translate(self._text_origin(layout))
             cursor = self.textCursor()
+            if cursor.atEnd() and not cursor.hasSelection():
+                self._painted_tail = self._last_text
             selection_start = self._display_position(cursor.selectionStart())
             selection_end = self._display_position(cursor.selectionEnd())
             pre_start = cursor.position()
             pre_end = pre_start + utf16_length(self.preedit)
+            font = self.font()
+            foreground = palette.color(QPalette.Text)
             for glyph in layout.glyphs_in_rect(painter.clipBoundingRect()):
-                color = palette.color(QPalette.Text)
+                color = foreground
                 selected = selection_start < glyph.end and selection_end > glyph.start
                 preedit = bool(self.preedit) and pre_start < glyph.end and pre_end > glyph.start
                 fmt = self._preedit_format(glyph.start - pre_start, glyph.end - pre_start) if preedit else None
@@ -775,7 +845,7 @@ class VerticalEditor(QWidget):
                         painter.fillRect(glyph.rect, fmt.background())
                     if fmt.hasProperty(QTextCharFormat.ForegroundBrush):
                         color = fmt.foreground().color()
-                _draw_glyph(painter, glyph, self.font(), color)
+                _draw_glyph(painter, glyph, font, color)
                 underline = preedit
                 if fmt is not None and fmt.hasProperty(QTextCharFormat.TextUnderlineStyle):
                     underline = fmt.fontUnderline()

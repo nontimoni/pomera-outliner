@@ -71,7 +71,7 @@ class PlainView(QAbstractScrollArea):
         if text != self.node.text:
             # Qt records incremental changes; avoid full manuscript snapshots.
             self.node.text = text
-            self.window.changed()
+            self.window.changed(text_only=True)
 
     def focus_editor(self):
         self.editor.setFocus(Qt.OtherFocusReason)

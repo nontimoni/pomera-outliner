@@ -72,9 +72,21 @@ def adjust_direct(root, delta_percent):
     return _update_direct(root, target)
 
 
-def restore_direct(root, *, was_blank=False):
+def wake_value(current, maximum, minimum, *, was_blank=False, preferred=None):
+    """Use the last successful manual setting on the same brightness scale."""
+    if preferred is not None and not was_blank:
+        level, upper = preferred
+        if upper == maximum and minimum <= level <= maximum:
+            return level
+    if was_blank or current == 0:
+        return max(minimum, (maximum + 1) // 2)
+    return current
+
+
+def restore_direct(root, *, was_blank=False, preferred=None):
     def target(current, maximum, minimum, pomera):
-        return max(minimum, (maximum + 1) // 2) if was_blank or current == 0 else current
+        return wake_value(current, maximum, minimum, was_blank=was_blank,
+                          preferred=preferred if pomera else None)
     return _update_direct(root, target)
 
 
@@ -138,16 +150,19 @@ def main(arguments=None):
     action.add_argument("--change", type=int)
     action.add_argument("--restore", action="store_true")
     action.add_argument("--lid-dim", action="store_true")
-    parser.add_argument("--was-blank", action="store_true")
+    restore = parser.add_mutually_exclusive_group()
+    restore.add_argument("--was-blank", action="store_true")
+    restore.add_argument("--preferred", type=int, nargs=2, metavar=("LEVEL", "MAXIMUM"))
     args = parser.parse_args(arguments)
-    if args.was_blank and not args.restore:
-        parser.error("--was-blank requires --restore")
+    if (args.was_blank or args.preferred is not None) and not args.restore:
+        parser.error("--was-blank and --preferred require --restore")
     try:
         if args.lid_dim:
             dim_while_closed(args.root, sys.stdin.buffer)
             return 0
         if args.restore:
-            value, maximum = restore_direct(args.root, was_blank=args.was_blank)
+            value, maximum = restore_direct(args.root, was_blank=args.was_blank,
+                                            preferred=args.preferred)
         else:
             if not -100 <= args.change <= 100:
                 raise ValueError("明るさの増減は-100〜100の整数で指定してください。")

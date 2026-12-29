@@ -15,7 +15,7 @@ import sys
 from PyQt5.QtCore import QObject, QProcess, QTimer, pyqtSignal
 
 from .backlight_worker import (POMERA_MINIMUM, adjust_direct, find_backlight,
-                               restore_direct, stepped_value)
+                               restore_direct, stepped_value, wake_value)
 
 MAX_PENDING = 100
 _closing_processes = set()
@@ -73,6 +73,7 @@ class BrightnessController(QObject):
         self.pending = deque()
         self._closed = False
         self._blanked = False
+        self._manual_level = None
         self._phase = None
         self._delta = 0
         self._target = self._maximum = 0
@@ -127,10 +128,14 @@ class BrightnessController(QObject):
 
     def _publish_value(self, value, maximum):
         self._blanked = value == 0
+        # Only a completed manual adjustment changes the preference. Lid
+        # dimming, failed writes and automatic restores must not replace it.
+        if self._delta is not None:
+            self._manual_level = (value, maximum) if value else None
         self.changed.emit(round(value * 100 / maximum))
 
     def restore_after_wake(self):
-        """Restore a blanked display to half brightness; leave a lit one alone."""
+        """Restore the manual level, or light an explicitly blanked LCD at half."""
         if self._closed or self._terminating or not self.supported:
             return False
         self.end_lid_dim()
@@ -164,6 +169,9 @@ class BrightnessController(QObject):
                 arguments.append("--restore")
                 if self._blanked:
                     arguments.append("--was-blank")
+                elif self._manual_level is not None:
+                    level, maximum = self._manual_level
+                    arguments.extend(["--preferred", str(level), str(maximum)])
             else:
                 arguments.extend(["--change", str(self._delta)])
             self._launch("direct", arguments)
@@ -226,8 +234,8 @@ class BrightnessController(QObject):
             try:
                 current, self._maximum = parse_status(output)
                 if self._delta is None:
-                    self._target = (max(POMERA_MINIMUM, (self._maximum + 1) // 2)
-                                    if self._blanked or current == 0 else current)
+                    self._target = wake_value(current, self._maximum, POMERA_MINIMUM,
+                                              was_blank=self._blanked, preferred=self._manual_level)
                 else:
                     self._target = stepped_value(current, self._maximum, self._delta, POMERA_MINIMUM)
             except ValueError as error:

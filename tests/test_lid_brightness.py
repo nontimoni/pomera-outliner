@@ -108,6 +108,19 @@ class LidBrightnessTests(unittest.TestCase):
         self.display.restore_after_wake()
         self.finished(155)
 
+    def test_manual_level_survives_lid_dim_and_driver_reset(self):
+        self.display.change(-5)
+        self.finished(143)
+        self.display.begin_lid_dim()
+        self.level_is(41)
+        self.level.write_text("255")
+        self.display.restore_after_wake()
+        self.finished(143)
+        self.display.begin_lid_dim()
+        self.level_is(41)
+        self.display.restore_after_wake()
+        self.finished(143)
+
     def test_external_level_wins_during_lid_dim(self):
         for level in ("0", "17", "175"):
             self.level.write_text("155")

@@ -203,6 +203,88 @@ class BrightnessTests(unittest.TestCase):
         self.wait_idle()
         self.assertEqual((path / "brightness").read_text(), "128\n")
 
+    def test_wake_reapplies_manual_level_after_driver_resets_and_skips_same_value(self):
+        level = self.device() / "brightness"
+        controller = self.make_controller()
+        controller.change(-5)
+        controller.change(-5)
+        self.wait_idle()
+        self.assertEqual(level.read_text(), "102\n")
+        for reset in (255, 0, 41, 128):
+            with self.subTest(reset=reset):
+                level.write_text(str(reset))
+                controller.restore_after_wake()
+                self.wait_idle()
+                self.assertEqual(level.read_text(), "102\n")
+                self.assertEqual(self.changes[-1], 40)
+        level.write_text("102")
+        controller.restore_after_wake()
+        self.wait_idle()
+        self.assertEqual(level.read_text(), "102")  # A write would add LF.
+        self.assertFalse(self.restore_errors)
+
+    def test_wake_preserves_exact_value_and_does_not_reuse_it_on_another_scale(self):
+        path = self.device(current=128)
+        level = path / "brightness"
+        controller = self.make_controller()
+        controller.change(10)
+        self.wait_idle()
+        self.assertEqual(level.read_text(), "154\n")  # Displayed 60% would round-trip to 153.
+        level.write_text("200")
+        controller.restore_after_wake()
+        self.wait_idle()
+        self.assertEqual(level.read_text(), "154\n")
+        (path / "max_brightness").write_text("1023")
+        level.write_text("690")
+        controller.restore_after_wake()
+        self.wait_idle()
+        self.assertEqual(level.read_text(), "690")
+        self.assertFalse(self.restore_errors)
+
+    def test_failed_adjustment_and_failed_restore_keep_last_successful_level(self):
+        level = self.device() / "brightness"
+        controller = self.make_controller()
+        controller.change(5)
+        self.wait_idle()
+        level.write_text("255")
+        with level.open("r") as other:
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            controller.change(-5)
+            self.wait_idle()
+            controller.restore_after_wake()
+            self.wait_idle()
+        self.assertEqual((len(self.errors), len(self.restore_errors)), (1, 1))
+        self.assertEqual(level.read_text(), "255")
+        controller.restore_after_wake()
+        self.wait_idle()
+        self.assertEqual(level.read_text(), "140\n")
+
+    def test_command_only_restores_before_applying_queued_adjustment(self):
+        script, state, log = self.command()
+        controller = self.make_controller(script)
+        controller.change(-5)
+        self.wait_idle()
+        state.write_text("255")
+        controller.restore_after_wake()
+        controller.change(-5)
+        controller.restore_after_wake()
+        self.wait_idle()
+        self.assertEqual(state.read_text(), "102")
+        self.assertEqual(log.read_text().splitlines(),
+                         ["status", "115", "status", "115", "status", "102", "status"])
+        self.assertEqual(self.changes, [45, 45, 40, 40])
+        self.assertFalse(self.restore_errors)
+
+    def test_other_linux_display_keeps_external_brightness(self):
+        level = self.device("intel_backlight", current=60, maximum=100) / "brightness"
+        controller = self.make_controller()
+        controller.change(-5)
+        self.wait_idle()
+        level.write_text("74")
+        controller.restore_after_wake()
+        self.wait_idle()
+        self.assertEqual(level.read_text(), "74")
+
     def test_command_only_restore_is_conditional_and_serialized(self):
         script, state, log = self.command(current=0)
         controller = self.make_controller(script)
